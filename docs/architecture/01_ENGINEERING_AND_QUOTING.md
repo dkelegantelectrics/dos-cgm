@@ -173,20 +173,23 @@ $\Delta Z=\text{leg}_a+\text{leg}_b$. Для межэтажных участко
 
 Альтернативные коммерческие предложения (`Classic` и `Hybrid KNX / DALI`) — отдельные проекты. Операция `Clone Project`:
 
-1. Копируется весь проект (этажи, комнаты, узлы, граф, смета, настройки) в новый `project_id`; все `id` внутренних сущностей получают новые `uuidv7`, внутренние ссылки переписываются.
+1. Копируется рабочее состояние проекта (этажи, комнаты, узлы, граф, настройки) в новый `project_id`; все `id` внутренних сущностей получают новые `uuidv7`, внутренние ссылки переписываются. Смета копии — ровно одна новая `quote_version` v1 в `DRAFT` (`frozen_at = NULL`); исторические замороженные версии источника (`SENT`, `APPROVED`, `REJECTED`, `EXPIRED`, `SUPERSEDED`) никогда не копируются.
 2. Источник и копия получают один `project_group_id` (запись `project_groups`; создаётся при первом клонировании).
 3. В копии выполняется `Purge Domain Containment & Wiring` по выбранным доменам.
 4. Выполняется пакетная конверсия узлов (`Classic` ↔ `Hybrid KNX / DALI`).
-5. **Блокировка подписания:** подписание договора по одному проекту группы переводит остальные в `SIGNING_LOCKED`; в группе не может быть двух `SIGNED`.
+5. **Блокировка подписания:** утверждение версии КП одного проекта группы (`SENT -> APPROVED` или прямое `DRAFT -> APPROVED`, разд. 9.4) в одной транзакции переводит этот проект в `signing_status = 'SIGNED'`, а остальные проекты с тем же `project_group_id` — в `SIGNING_LOCKED` (исходный статус сохраняется в `locked_from_status`); в группе не может быть двух `SIGNED`. Единственный переход снятия блокировки группы — `SIGNED -> CONTRACT_VOID`.
 
 **`Purge Domain Containment & Wiring`** — очистка кабелей и жил выбранных доменов в копии:
 
 | Объект | Действие при очистке домена $D$ |
 | :--- | :--- |
-| `conduit_wires` с `domain = D` | Удаляются |
-| Приватные `conduit_edges`, у которых все жилы принадлежат $D$ | Удаляются вместе с `conduit_wires` |
+| `conduit_wires` с `domain = D` | Удаляются (жилы/проводники домена) |
+| Приватные `conduit_edges`, у которых все жилы принадлежат $D$ (ответвления домена) | Удаляются вместе с `conduit_wires` |
+| Кольца `EXT_RING_10MM`, добавленные решателем под жилы домена $D$ | Удаляются из `backboxes` и BOM |
+| `resource_claims` домена $D$ | Удаляются; вкладки домена заново публикуют заявки после конверсии |
+| Дочерние модули домена $D$ внутри `LOCAL_ENCLOSURE` | Удаляются; корпус `LOCAL_ENCLOSURE` и модули других доменов сохраняются |
 | Общие носители: `trays` (лотки, короба), `risers`, транзитные `conduit_edges` с жилами нескольких доменов | **Геометрия сохраняется**; выгружаются только жилы домена $D$ |
-| `plan_nodes` домена $D$ | Сохраняются как пины (с типом узла и высотой), но получают `wiring_state = UNWIRED`; профиль обвязки сбрасывается до целевого конверсией |
+| `plan_nodes` домена $D$ | Сохраняются как функциональные пины (координаты `pos_x_px`/`pos_y_px`, комната, высота `z_top_mm`, тип узла) в состоянии `routing_state = 'UNROUTED'`, готовые к пакетной конверсии; профиль обвязки сбрасывается до целевого конверсией |
 | `openings`, `distribution_boards` (дерево) | Сохраняются; нагрузки `db_ways`, связанные с очищенными жилами, переходят в `UNASSIGNED` |
 
 После очистки решатель обязан выполнить повторные проверки на всех сохранённых общих носителях:
@@ -212,25 +215,28 @@ $\Delta Z=\text{leg}_a+\text{leg}_b$. Для межэтажных участко
 
 **Жизненный цикл `Clone` / `Convert` / `Sign`** (ASCII-таблица переходов; статусы проекта):
 
+Статус проекта живёт в `projects.signing_status` (ENUM `project_signing_status`: `OPEN`, `QUOTE_APPROVED`, `SIGNED`, `SIGNING_LOCKED`, `CONTRACT_VOID`, `ARCHIVED`) и `projects.locked_from_status` (заполнен ровно тогда, когда `signing_status = 'SIGNING_LOCKED'`). Статус версии КП — в `quote_versions.status` (разд. 9.4).
+
 | № | Событие | Из статуса | В статус | Guard | Эффект |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| T1 | `CREATE_PROJECT` | — | `DRAFT` | PDF загружен, калибровка выполнена | Создаётся граф и смета (`quote_versions` v1 в `DRAFT`) |
-| T2 | `APPROVE_QUOTE_VERSION` | `DRAFT` | `QUOTE_APPROVED` | Нет `ERROR`-тревог; `ESTIMATION_FEE_SKU` присутствует (разд. 2.6) | Версия неизменяема `[INV-03]`; формируются слепки `[CTR-02]`, `[CTR-03]` |
-| T3 | `CLONE_PROJECT` | `DRAFT`, `QUOTE_APPROVED` | источник без изменений; копия `DRAFT` | `SIGNED`-проект клонировать нельзя (`CLONE_OF_SIGNED_FORBIDDEN`) | Новый `project_id`; общий `project_group_id` |
-| T4 | `PURGE_DOMAIN` | `DRAFT` (копия) | `DRAFT` | Только проект, не имеющий `QUOTE_APPROVED` версий | Очистка кабелей/жил выбранных доменов |
-| T5 | `CONVERT_NODES` | `DRAFT` | `DRAFT` | Выполнен T4 для затрагиваемых доменов | Пакетная конверсия по таблице выше |
-| T6 | `SIGN_CONTRACT` | `QUOTE_APPROVED` | `SIGNED` | В группе нет другого `SIGNED` | Все остальные проекты группы → `SIGNING_LOCKED` |
-| T7 | `LOCK_SIBLING` | `DRAFT`, `QUOTE_APPROVED` | `SIGNING_LOCKED` | Событие T6 в группе | Подписание запрещено; просмотр и `Clone Project` разрешены |
-| T8 | `VOID_SIGNED_CONTRACT` | `SIGNED` | `CONTRACT_VOID` | `DIRECTOR`; работы не начаты (ни одной принятой стадии) | Проекты группы в `SIGNING_LOCKED` возвращаются в `DRAFT`/`QUOTE_APPROVED` (статус до блокировки хранится в `locked_from_status`) |
-| T9 | `ARCHIVE_PROJECT` | любой, кроме `SIGNED` | `ARCHIVED` | `DIRECTOR` | Только чтение |
+| T1 | `CREATE_PROJECT` | — | `OPEN` | PDF загружен, калибровка выполнена | Создаётся граф и смета (`quote_versions` v1 в `DRAFT`, `frozen_at = NULL`) |
+| T2 | `APPROVE_QUOTE_VERSION` | `OPEN` | `QUOTE_APPROVED` (промежуточный шаг транзакции) | Версия КП переходит `SENT -> APPROVED` или `DRAFT -> APPROVED` (разд. 9.4); нет `ERROR`-тревог; `ESTIMATION_FEE_SKU` присутствует (разд. 2.6) | Версия заморожена `[INV-03]`; формируются слепки `[CTR-01]`, `[CTR-02]`, `[CTR-03]` |
+| T3 | `SIGN_ON_APPROVAL` | `QUOTE_APPROVED` | `SIGNED` | Та же транзакция, что T2; в группе нет другого `SIGNED` | `project_groups.signed_project_id = project_id`; соседи группы — событие T5. Зафиксированная (committed) строка в `QUOTE_APPROVED` запрещена отложенным триггером `trg_projects_no_dangling_quote_approved` |
+| T4 | `CLONE_PROJECT` | `OPEN`, `SIGNING_LOCKED` | источник без изменений; копия `OPEN` | `SIGNED`-проект клонировать нельзя (`CLONE_OF_SIGNED_FORBIDDEN`) | Новый `project_id`; общий `project_group_id`; в копии ровно одна новая `quote_version` v1 в `DRAFT` (`frozen_at = NULL`); исторические замороженные версии источника не копируются |
+| T5 | `LOCK_SIBLING` | `OPEN` | `SIGNING_LOCKED` | Событие T3 в группе | `locked_from_status = 'OPEN'`; утверждение версий КП запрещено (`SIGNING_LOCKED_BY_SIBLING`); просмотр и `Clone Project` разрешены |
+| T6 | `PURGE_DOMAIN` | `OPEN` (копия) | `OPEN` | У проекта есть только версия `DRAFT` (нет замороженных версий) | Очистка кабелей/жил выбранных доменов |
+| T7 | `CONVERT_NODES` | `OPEN` | `OPEN` | Выполнен T6 для затрагиваемых доменов | Пакетная конверсия по таблице выше |
+| T8 | `VOID_SIGNED_CONTRACT` | `SIGNED` | `CONTRACT_VOID` | Только `DIRECTOR`; обязательный `reason`; ни одна полевая задача проекта не входила в `IN_PROGRESS`, `SUBMITTED` или принятые статусы (`ACCEPTED`, `MILESTONE_CLEARED`) — `projects.field_work_started_at IS NULL` по слепку `[CTR-05]` | Соседи группы из `SIGNING_LOCKED` возвращаются в сохранённый `locked_from_status`, `locked_from_status = NULL`; `project_groups.signed_project_id = NULL`; утверждённая версия КП остаётся замороженной |
+| T9 | `ARCHIVE_PROJECT` | `OPEN`, `SIGNING_LOCKED`, `CONTRACT_VOID` | `ARCHIVED` | `DIRECTOR` | Только чтение; `locked_from_status = NULL` |
 
-Запрещённые переходы: `SIGNING_LOCKED → SIGNED`, `SIGNED → DRAFT`, `ARCHIVED → *`. Уникальность `SIGNED` в группе обеспечивается частичным уникальным индексом по `(project_group_id) where status = 'SIGNED'` (DDL — разд. 14).
+Запрещённые переходы: `SIGNING_LOCKED → SIGNED`, `SIGNED → OPEN`, `CONTRACT_VOID →` любой кроме `ARCHIVED`, `ARCHIVED → *`. `CANCELLED_PRE_START` относится только к `cancellation_status` узлов, строк и задач и блокировку группы не снимает. Уникальность `SIGNED` в группе обеспечивается частичным уникальным индексом по `(project_group_id) where signing_status = 'SIGNED'` (DDL — разд. 14).
 
 | Alert-ключ | Уровень | Условие |
 | :--- | :--- | :--- |
 | `SIGNING_LOCKED_BY_SIBLING` | `ERROR` | Попытка подписания проекта, чей брат по группе уже `SIGNED` |
 | `CLONE_OF_SIGNED_FORBIDDEN` | `ERROR` | Клонирование подписанного проекта |
-| `PURGE_ON_APPROVED_QUOTE_FORBIDDEN` | `ERROR` | `PURGE_DOMAIN` на проекте с утверждённой версией |
+| `PURGE_ON_APPROVED_QUOTE_FORBIDDEN` | `ERROR` | `PURGE_DOMAIN` на проекте с замороженной версией (любой статус, кроме `DRAFT`) |
+| `CONTRACT_VOID_AFTER_FIELD_START` | `ERROR` | `VOID_SIGNED_CONTRACT` при `projects.field_work_started_at IS NOT NULL` |
 | `CONVERSION_MANUAL_DECISION_REQUIRED` | `WARNING` | Узел без однозначного соответствия в таблице конверсии |
 | `EMPTY_TRAY_SPUR` | `WARNING` | Ответвление лотка без жил после очистки (разд. 4.4) |
 
@@ -293,7 +299,7 @@ $\Delta Z=\text{leg}_a+\text{leg}_b$. Для межэтажных участко
 
 | Сущность | Что это | Ключевые поля |
 | :--- | :--- | :--- |
-| `catalog_item` | Элементарная единица материала, работы или услуги | `sku_code` (уникален в организации), `item_kind` (`MATERIAL`, `LABOR`, `SERVICE`), `cost_class`, `unit`, `purchase_cost_cents`, `sale_price_cents`, `norm_minutes_tenths`, `stage`, `work_category`, `cancellation_status` |
+| `catalog_item` | Элементарная единица материала, работы или услуги | `sku_code` (уникален в организации), `item_kind` (`MATERIAL`, `LABOR`, `SERVICE`), `cost_class`, `unit`, `purchase_cost_cents`, `sale_price_cents`, `norm_minutes_tenths`, `stage`, `catalog_sub_group`, `cancellation_status` |
 | `point_assembly` | Типовой сборочный узел точки на плане | `assembly_code`, `assembly_components[]` (`sku_code`, `qty`, `condition`), `stage_split`, `cancellation_status` |
 | `containment_assembly` | Погонная сборка линейной трассы (`Cable Tray`, `Trunking`) | `assembly_code`, `carrier_kind`, `width_mm`, `height_mm`, автодобор крепежа, фасонины (углы, тройники, переходы), перегородок `Divider` |
 
@@ -363,7 +369,7 @@ $\Delta Z=\text{leg}_a+\text{leg}_b$. Для межэтажных участко
 | :--- | :--- | :--- | :--- | :--- |
 | `CANCEL_BEFORE_START` | `ACTIVE` | `CANCELLED_PRE_START` | На сущности нет ни одного начатого/принятого этапа | Исключение из нарядов, закупки и ФОТ |
 | `ABANDON_IN_PLACE` | `ACTIVE` | `ABANDONED_IN_PLACE` | Хотя бы один этап начат или принят | Сохранение принятых и оплаченных ранних этапов; блокировка последующих; немедленное изъятие жил из общих транзитных труб |
-| `REINSTATE` | `CANCELLED_PRE_START` | `ACTIVE` | `DIRECTOR`; нет `quote_versions` с этой сущностью в `QUOTE_APPROVED` без новой версии | Возвращает в наряды и закупку; создаётся новая версия сметы |
+| `REINSTATE` | `CANCELLED_PRE_START` | `ACTIVE` | `DIRECTOR`; текущая версия сметы проекта — `DRAFT` (проект `OPEN`); ни одной начатой полевой задачи (`field_work_started_at IS NULL`) | Возвращает в граф, BOM и наряды черновика; жилы узла получают `conductor_disposition = 'ACTIVE_CONDUCTOR'` |
 | — | `ABANDONED_IN_PLACE` | — | Терминальное состояние | Возврат только через новую сущность |
 
 **Последствия:**
@@ -373,18 +379,22 @@ $\Delta Z=\text{leg}_a+\text{leg}_b$. Для межэтажных участко
 | Наряды (`field_tasks`) | Исключаются, [CTR-01] не включает задачу | Задачи ранних принятых этапов остаются в истории; последующие этапы помечаются `BLOCKED_ABANDONED` и не выдаются |
 | Закупка | Позиции исключаются из спецификаций | Закупается только то, что ещё нужно для сохраняемых этапов |
 | ФОТ и выплаты | Нет начислений | Принятые и оплаченные этапы остаются в ФОТ (`[CTR-04]`); неначатые — нет |
-| Жилы в общих транзитных трубах | Удаляются из графа | Мгновенно удаляются из списков протяжки (`conduit_pull_items`) и из пересчёта заполнения |
+| Жилы в общих транзитных трубах | Удаляются из графа | Две ветви по `pull_status` (ниже): `PURGED_UNPULLED` или `RETAINED_DEAD_ISOLATED` |
 | Смета | Строки уходят в `0`; в истории строка сохраняется с признаком отмены | Выполненная часть сохраняется строкой «выполнено», остальное — `0` |
 
-**Изъятие жил из общих труб.** Для каждого `conduit_wires` с `owner_entity` из отменяемого объекта:
+**Изъятие жил из общих труб при `ABANDONED_IN_PLACE`** (единое двухветочное физическое правило; то же правило исполняет `Pass 2`, шаг `S4.2`, разд. 11.5). Для каждого `conduit_wires` с `owner_node_id` отменяемого объекта колонка `conductor_disposition` (ENUM `conductor_disposition`: `ACTIVE_CONDUCTOR`, `PURGED_UNPULLED`, `RETAINED_DEAD_ISOLATED`) получает значение по состоянию протяжки `STAGE_3_CABLING`:
 
-1. `pull_status = PLANNED` → запись удаляется из `conduit_pull_items` и из заполнения немедленно (в той же транзакции).
-2. `pull_status = PULLED|VERIFIED` (жила физически в трубе) → запись получает `retention = DEAD_RETAINED`: исключается из списков протяжки, но остаётся в физическом заполнении; решатель выставляет `ABANDONED_CONDUCTOR_RETAINED_IN_FILL`; извлечение оформляется как отдельная задача `extra_work`.
-3. Пересчитываются $C_g$ и `fill` всех затронутых труб/лотков, повторно проверяются `TRAY_OVERFLOW`, `TRAY_UNDERUTILIZED`, `EMPTY_TRAY_SPUR`.
+| Ветвь | Условие | `conductor_disposition` | `pull-list` | Механическое заполнение `Conduit/Tray Fill` (`area_mm2`) | Группировка $C_g$ ($N_{\text{loaded}}$) | Диагностика |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| A | `pull_status = 'PLANNED'` (жила не протянута) | `PURGED_UNPULLED` | Немедленно удаляется из `conduit_pull_items` всех общих транзитных труб (та же транзакция) | Исключается | Исключается | `ABANDONED_CONDUCTOR_PURGED` (`INFO`) |
+| B | `pull_status IN ('PULLED', 'VERIFIED')` (жила физически в трубе) | `RETAINED_DEAD_ISOLATED` | Удаляется из активной очереди протяжки; в `Field PWA` и `Node X-Ray` помечается `DEAD_ISOLATE_BOTH_ENDS` (отключить и заизолировать в `Wago` с обоих концов, $I_b = 0\text{ A}$) | **Сохраняется**: жила занимает сечение трубы, пока не извлечена физически | **Исключается** из $N_{\text{loaded}}$ по `BS 7671` Appendix 4: $I_b = 0\text{ A}$ даёт нулевое тепло $I^2R$ | `ABANDONED_CONDUCTOR_RETAINED_IN_FILL` (`WARNING`) |
+
+После любой ветви пересчитываются $C_g$ и `fill` всех затронутых труб/лотков, повторно проверяются `TRAY_OVERFLOW`, `TRAY_UNDERUTILIZED`, `EMPTY_TRAY_SPUR`. Извлечение жилы ветви B оформляется отдельной задачей `extra_work`; после её приёмки жила уходит из заполнения.
 
 | Alert-ключ | Уровень | Условие |
 | :--- | :--- | :--- |
-| `ABANDONED_CONDUCTOR_RETAINED_IN_FILL` | `WARNING` | Жила `ABANDONED_IN_PLACE` физически осталась в трубе |
+| `ABANDONED_CONDUCTOR_PURGED` | `INFO` | Ветвь A: непротянутая жила `ABANDONED_IN_PLACE` удалена из `pull-list`, `fill` и $C_g$ |
+| `ABANDONED_CONDUCTOR_RETAINED_IN_FILL` | `WARNING` | Ветвь B: жила `ABANDONED_IN_PLACE` физически осталась в трубе (учитывается в `fill`, не учитывается в $C_g$) |
 | `CANCEL_PRE_START_AFTER_STAGE_STARTED` | `ERROR` | Попытка `CANCELLED_PRE_START` при начатом этапе |
 | `LATER_STAGE_ON_ABANDONED_FORBIDDEN` | `ERROR` | Попытка выдать/принять поздний этап на `ABANDONED_IN_PLACE` |
 | `SHARED_CONDUIT_PULL_LIST_STALE` | `ERROR` | Список протяжки содержит жилу объекта со статусом отмены |
@@ -496,7 +506,7 @@ $N=\sum_{\text{boxes}}\#\text{gangs}+\#\text{standalone accessories}$, где `g
 
 ### 3.3. Пять поясов высоты `Z`
 
-Пояс определяется по верхнему краю (`z_top_m`) прямоугольной коробки от чистого пола. Цвета задаются токенами `DESIGN.md`.
+Пять поясов применяются нативно к `TOP_OF_BOX_FFL`: пояс определяется по верхнему краю (`z_top_mm`) прямоугольного корпуса от чистого пола (`plan_nodes`, `distribution_boards`, узлы `LOCAL_ENCLOSURE`; везде `z_top_mm BETWEEN 0 AND 8000`). Цвета задаются токенами `DESIGN.md`.
 
 | Пояс | Диапазон `z_top`, mm | Токен | Оттенок | Типичное применение |
 | :--- | :--- | :--- | :--- | :--- |
@@ -504,9 +514,19 @@ $N=\sum_{\text{boxes}}\#\text{gangs}+\#\text{standalone accessories}$, где `g
 | 2 | `500–850` | `--z-band-2-low` | оранжевый | Розетки над тумбочками, духовка/варочная, низкие бра |
 | 3 | `900–1250` | `--z-band-3-hand` | зелёный | Стандартные выключатели, розетки фартука кухни и умывальников |
 | 4 | `1350–1750` | `--z-band-4-eye` | бирюзовый | Высокие выключатели, пульты `AC`, термостаты `HF`, выводы зеркал, розетки за настенным ТВ |
-| 5 | `1800+` | `--z-band-5-ceiling` | синий | Вытяжка, силовые выводы кондиционеров, моторы штор/рольставней, стеновые рекуператоры |
+| 5 | `1800+` | `--z-band-5-ceiling` | синий | Вытяжка, силовые выводы кондиционеров, моторы штор/рольставней |
 
 Значения в зазорах (`451–499`, `851–899`, `1251–1349`, `1751–1799`) относятся к ближайшему поясу по середине зазора: пояс 1 — `<= 474`, пояс 2 — `475–874`, пояс 3 — `875–1299`, пояс 4 — `1300–1774`, пояс 5 — `>= 1775`; попадание в зазор помечается `Z_IN_BAND_GAP` (`INFO`). Цвета в `.tsx` задаются только через `var(--z-band-N-*)` `[INV-09]`.
+
+**Круглые отверстия `CENTER_AXIS_FFL` (`z_center_mm`, штамп `CL`).** Отверстия `Openings & BWIC` хранят отметку оси, а не верха:
+
+| Отверстие (`opening_kind`) | Отметка | Штамп | Типичное применение |
+| :--- | :--- | :--- | :--- |
+| `WALL_HRV` | `z_center_mm` оси гильзы | `CL` | Стеновые рекуператоры (диаметр и высота — по паспорту прибора) |
+| `EXTRACTOR_FAN` | `z_center_mm` | `CL` | Вытяжные вентиляторы санузлов |
+| `RISER_SLEEVE`, `CONDUIT_PASSAGE`, `TRAY_PASSAGE`, `EXTERIOR_SERVICE_SLEEVE` | `z_center_mm` | `CL` | Гильзы стояков, проходы трасс и лотков, вводы `EV` / `PV` |
+
+В режиме раскраски `BY_HEIGHT_TOP_Z` (Z-band overlay) отверстие рисуется круглым маркером с пунктирной обводкой и штампом `CL`: пояс считается теми же границами, но по `z_center_mm` (колонка `openings.z_band`), а легенда показывает отдельную строку «ось `CL`», чтобы ось отверстия не смешивалась с верхом корпуса. Всплывающая подсказка выводит `CL = z_center_mm`, диаметр и `host_material`.
 
 ### 3.4. Три режима раскраски пинов холста
 
@@ -533,7 +553,7 @@ $N=\sum_{\text{boxes}}\#\text{gangs}+\#\text{standalone accessories}$, где `g
 
 1. `STAGE_1_BOXES` выдаётся с картой высот: каждая коробка помечена `z_top_m`, поясом и штампом `[‾‾]`.
 2. Для круглых отверстий (`Openings & BWIC`) выдаётся отметка `z_center_m` со штампом `CL`.
-3. Проверка лазером после штукатурки — блокирующий пункт `milestone_checklist` `STAGE_1_BOXES`; отклонение по высоте от задания `> 5 mm` — отклонение приёмки (допуск — `Rules Engine`, ключ `box_height_tolerance_mm`).
+3. Проверка лазером после штукатурки (`LASER_ALIGNMENT_CHECK`: веха `LASER_AFTER_PLASTER`, пункт `AXIS_MATCH_LASER`, `02`) — блокирующий пункт `milestone_checklist` `STAGE_1_BOXES`; отклонение по высоте от задания `> 5 mm` — отклонение приёмки (допуск — `Rules Engine`, ключ `box_height_tolerance_mm`).
 
 ### 3.7. Необязательный перевод «центр → верх» при импорте
 
@@ -556,7 +576,7 @@ $N=\sum_{\text{boxes}}\#\text{gangs}+\#\text{standalone accessories}$, где `g
 | Розеточный механизм | `socket_top_default_mm` |
 | Выключатель, диммер, панель | `switch_top_default_mm` |
 | Термостат `HF`, пульт `AC` | Пояс 4 (`1350–1750`), по умолчанию `1500` |
-| Мотор шторы/рольставни, рекуператор, вытяжка | Пояс 5 (`1800+`) по значению пользователя |
+| Мотор шторы/рольставни, коробка питания вытяжки | Пояс 5 (`1800+`) по значению пользователя; гильза `Wall HRV` — `CENTER_AXIS_FFL` (`z_center_mm`, разд. 3.3) |
 
 | Alert-ключ | Уровень | Условие |
 | :--- | :--- | :--- |
@@ -623,7 +643,7 @@ $$V_{suggest}=\sum_{i=a}^{b-1}\bigl(H_{ceil,i}+T_{slab,i}\bigr)+\text{tail}_{ris
 
 **Сегрегация.** Силовые (`LV_POWER`) и слаботочные/безопасные (`SELV_ELV`) жилы укладываются в **отдельные** стояки (разные трубы/лотки или разные отсеки одного лотка с `Divider`, разд. 4.4). Любая попытка поместить `SELV_ELV` жилу в стояк `LV_POWER` блокируется. `KNX TP` и `DALI` — класс `SELV_ELV`.
 
-**`Vertical Stairwell & Riser View`.** Автогенерируемый вертикальный лист шахты и лестниц: разрез по этажам с каждым стояком, отметками `z`, гильзами, транзитными маркерами, лотками шахты, стояками `SELV_ELV` и `LV_POWER`, заполнением и $C_g$ ключевых участков; лист входит в `Field Execution Pack` и `Client & Field Sheets` (разд. 9).
+**`Vertical Stairwell & Riser View`** (`vertical_riser_view`). Автогенерируемый вертикальный лист шахты и лестниц: разрез по этажам с каждым стояком, отметками `z`, гильзами, транзитными маркерами, лотками шахты, стояками `SELV_ELV` и `LV_POWER`, заполнением и $C_g$ ключевых участков; лист входит в `Field Execution Pack` и `Client & Field Sheets` (разд. 9).
 
 | Alert-ключ | Уровень | Условие |
 | :--- | :--- | :--- |
@@ -639,19 +659,21 @@ $$V_{suggest}=\sum_{i=a}^{b-1}\bigl(H_{ceil,i}+T_{slab,i}\bigr)+\text{tail}_{ris
 
 | Поле | Значения |
 | :--- | :--- |
-| `opening_kind` | `WALL_HRV`, `EXTRACTOR_FAN`, `RISER_SLEEVE`, `CONDUIT_PASSAGE`, `PV_EV_SLEEVE`, `OTHER` |
-| `wall_material` | `CONCRETE`, `BRICK`, `BLOCK`, `DRYWALL` |
+| `opening_kind` | `WALL_HRV`, `EXTRACTOR_FAN`, `RISER_SLEEVE`, `CONDUIT_PASSAGE`, `TRAY_PASSAGE`, `EXTERIOR_SERVICE_SLEEVE` (гильзы `EV` / `PV` и вводов) |
+| `host_material` | `REINFORCED_CONCRETE`, `MASONRY_BRICK` (кирпич и блок), `DRYWALL` |
 | `diameter_mm` | Диаметр отверстия |
 | `z_center_m` / `z_center_mm` | Ось от чистого пола |
 | `executed_by` | `BUILDER_BWIC` (по умолчанию) или `DK_INHOUSE` |
-| `owner_node_id` | Ссылка `1:1` на узел `WALL_RECUPERATOR`/`WC_EXTRACTOR_FAN` (для их отверстий) |
-| `status` | См. таблицу статусов ниже |
+| `linked_node_id` | Ссылка `1:1` на узел `WALL_RECUPERATOR`/`WC_EXTRACTOR_FAN` (для их отверстий) |
+| `status` | ENUM `opening_status` — все 7 состояний таблицы переходов ниже |
 
 **Режим `BUILDER_BWIC` (по умолчанию).** Отверстие выполняют строители. В смете строка `0.00 €` (`0 cents`), в `Domain 6` генерируется **`Builders-Work Schedule`**: перечень отверстий по этажам/комнатам с `z_center_m`, диаметром, материалом стены, привязкой к осям и штампом `CL`. На полевом этапе статус `BUILDER_HOLE_READY` ставится исполнителем после проверки отверстия (диаметр, положение, ось, отсутствие арматуры) с фото; слепок `[CTR-05]` передаёт `builder_hole_ready` в `Node 1`.
 
 **Режим `DK_INHOUSE` (платный SKU).** Собственное сверление выбирается как платный SKU (бетон/кирпич) `FIELD_LABOR` + расходники `MATERIAL_SUPPLY`. Допустимо **строго** при выполнении предиката:
 
-$$\text{DK\_INHOUSE\_ALLOWED}\iff \text{diameter\_mm}\le 32\ \wedge\ \text{wall\_material}\in\{\text{CONCRETE},\text{BRICK},\text{BLOCK}\}$$
+$$\text{DK\_INHOUSE\_ALLOWED}\iff \text{diameter\_mm}\le 32\ \wedge\ \text{host\_material}\in\{\text{REINFORCED\_CONCRETE},\text{MASONRY\_BRICK}\}$$
+
+Предикат принуждается одинаково в DDL `CHECK` (`openings`, разд. 14.3) и в Zod `.superRefine()` (`OpeningClaim`, разд. 11.3).
 
 Для `diameter_mm > 32` режим принудительно `BUILDER_BWIC`, выбор `DK_INHOUSE` блокируется. Для `DRYWALL` `DK_INHOUSE` не имеет платного SKU (вырез в ГКЛ входит в обычный труд `STAGE_1_BOXES`/`STAGE_2_CONTAINMENT`).
 
@@ -713,7 +735,7 @@ $$\text{fill}_{bps}=\left\lceil\frac{\sum_i A_i\cdot 10000}{A_{usable}}\right\rc
 | `TRAY_UNDERUTILIZED` | `WARNING` | `fill_bps < tray_underutilized_bps` **и** при следующем меньшем типоразмере `fill_bps <= tray_fill_max_bps` (т. е. лоток можно уменьшить) |
 | `EMPTY_TRAY_SPUR` | `WARNING` | Ответвление (`spur`) от `Drop Node` не содержит ни одной жилы |
 | `CONDUIT_FILL_EXCEEDED` | `ERROR` | `fill_bps > conduit_fill_max_bps` для трубы; решатель увеличивает диаметр (`16 → 20 → 25 → 32`) или добавляет параллельную трубу |
-| `CONDUIT_BENDS_EXCEEDED` | `WARNING` | Участок `>= conduit_long_run_mm` содержит более `conduit_max_bends_90` поворотов `90°` без протяжной коробки |
+| `CONDUIT_MAX_BENDS_EXCEEDED` | `WARNING` | Участок `>= conduit_long_run_mm` содержит более `conduit_max_bends_90` поворотов `90°` без протяжной коробки |
 
 **Перегородка `Divider` (`Band I` / `Band II`).** Силовые жилы (`Band II`: `230/400 V`, `LV_POWER`) и безопасные/слаботочные (`Band I`: `SELV_ELV`, `KNX`, `DALI`, данные, датчики, `LED_DC_LOW_VOLT`) в одном носителе разделяются продольной перегородкой:
 
@@ -890,7 +912,7 @@ $$M_{req}=\left\lceil\frac{\sum_j w_j\cdot(10000+2000)}{10000}\right\rceil\ \tex
 
 #### 4.5.7. Экспорт `ElectricalOM` для инженеров `ETEK` / `EAC`
 
-Из утверждённой версии сметы формируется пакет `ETEK / EAC Consulting Engineer Pack`:
+Из утверждённой версии сметы формируется пакет `ETEK / EAC Consulting Engineer Pack` (`electricalom_export`):
 
 | Документ | Содержание |
 | :--- | :--- |
@@ -903,7 +925,7 @@ $$M_{req}=\left\lceil\frac{\sum_j w_j\cdot(10000+2000)}{10000}\right\rceil\ \tex
 | Alert-ключ | Уровень | Условие |
 | :--- | :--- | :--- |
 | `ETEK_EXPORT_ERRORS_PENDING` | `ERROR` | Экспорт запрошен при непогашенных `ERROR`-тревогах щитов |
-| `ETEK_EXPORT_FROM_UNAPPROVED_VERSION` | `ERROR` | Экспорт из версии не в `QUOTE_APPROVED` |
+| `ETEK_EXPORT_FROM_UNAPPROVED_VERSION` | `ERROR` | Экспорт из версии сметы со статусом, отличным от `APPROVED` |
 
 ---
 
@@ -1076,25 +1098,25 @@ $$\Delta V_{mV}=\left\lceil\frac{20\cdot L_{eng,DC}[\text{mm}]\cdot I_{DC}[\text
 | Параметр | Правило |
 | :--- | :--- |
 | Якорь | `anchor_floor_index = start floor` (нижний этаж марша); драйвер и коллектор на этом этаже |
-| `step_count` | Число ступеней (`>= 1`) |
-| `step_length_mm` | Длина ленты на ступень |
-| `step_watts_per_m_x10` | Удельная мощность |
+| `step_count` | Число ступеней, `step_count BETWEEN 2 AND 80` (одинаково в Zod `StaircaseUnitSpecSchema` и DDL `staircase_units`) |
+| `step_strip_length_mm` | Длина ленты на ступень |
+| `watts_per_meter_x10` | Удельная мощность |
 | `tread_mm`, `riser_mm` | Проступь и подъём (для длины труб) |
-| `distribution_mode` | `FLEX_FAN` (веер гофры `Ø16 mm` от коллекторной коробки) или `TRUNKING_50X50` (пластиковый короб `50x50` под маршем) |
+| `distribution` | `FLEX_D16_FAN` (веер гофры `Ø16 mm` от коллекторной коробки) или `TRUNKING_50X50_SPINE` (пластиковый короб-хребет `50x50` под маршем) |
 | Драйвер | Встроенная карточка записи `led_drivers` (`driver_kind = STAIRCASE_UNIT`, `control_protocol = STAIR_CASCADE_SENSOR`) |
 | Датчики | Верхний и нижний датчики движения `S` |
 
-**Мощность узла.** $P_{step}=\lceil step\_length\cdot w_{x10}/10000\rceil$ Вт; $P_{unit}=step\_count\cdot P_{step}$; драйвер подбирается по разд. 5.2.2.
+**Мощность узла.** $P_{step}=\lceil step\_strip\_length\_mm\cdot w_{x10}/10000\rceil$ Вт; $P_{unit}=step\_count\cdot P_{step}$; драйвер подбирается по разд. 5.2.2.
 
-**Вариант `FLEX_FAN`.** От коллекторной коробки к каждой ступени идёт отдельная гофра `Ø16 mm` с DC-парой. Проверка площади коллектора:
+**Вариант `FLEX_D16_FAN`.** От коллекторной коробки к каждой ступени идёт отдельная гофра `Ø16 mm` с DC-парой. Проверка площади коллектора:
 
-$$A_{req}=\left\lceil\frac{n_{steps}\cdot a_{entry}(\varnothing16)\cdot(10000+2500)}{10000}\right\rceil\ \text{mm}^2,\qquad A_{collector}\ge A_{req}$$
+$$A_{req}=\left\lceil\frac{step\_count\cdot a_{entry}(\varnothing16)\cdot(10000+stair\_collector\_fill\_headroom\_bps)}{10000}\right\rceil\ \text{mm}^2,\qquad A_{collector}\ge A_{req}$$
 
-где $a_{entry}$ — площадь ввода гофры `Ø16` (`Rules Engine`, `collector_entry_area_mm2`, по умолчанию `400`). Если один коллектор не подходит, решатель выбирает больший типоразмер каталога; если и он мал — разбивает веер на $n_{collectors}=\lceil A_{req}/A_{max}\rceil$ коллекторов; если не удаётся (`> 2` коллекторов) — предлагает `TRUNKING_50X50`.
+где $a_{entry}$ — площадь ввода гофры `Ø16` (`Rules Engine`, `collector_entry_area_mm2`, по умолчанию `400`), `stair_collector_fill_headroom_bps` — запас заполнения коллектора из `rules_versions.parameters` (по умолчанию `2500`). Если один коллектор не подходит, решатель выбирает больший типоразмер каталога; если и он мал — разбивает веер на $n_{collectors}=\lceil A_{req}/A_{max}\rceil$ коллекторов; если не удаётся (`> 2` коллекторов) — предлагает `TRUNKING_50X50_SPINE`.
 
-Длина гофры к ступени $i$ (манхэттенская, вдоль марша): $L_i = L_{c\to 1} + (i-1)\cdot(tread+riser) + \text{tails}$, где хвосты — `tail_box_mm` у коллектора и `tail_fixture_mm` у ступени; закупочная длина — по $\times 11000/10000$.
+Длина гофры к ступени $i$ (манхэттенская, вдоль марша): $L_i = L_{c\to 1} + (i-1)\cdot(tread\_mm+riser\_mm) + \text{tails}$, где хвосты — `tail_box_mm` у коллектора и `tail_fixture_mm` у ступени; закупочная длина — по $\times 11000/10000$.
 
-**Вариант `TRUNKING_50X50`.** Пластиковый короб `50x50` прокладывается под маршем вдоль лестницы; от короба к каждой ступени — короткий отвод; длина короба $=\sum(tread+riser)\cdot n_{steps}$, плюс фасонина; заполнение — по формуле лотка (разд. 4.4).
+**Вариант `TRUNKING_50X50_SPINE`.** Пластиковый короб `50x50` прокладывается под маршем вдоль лестницы; от короба к каждой ступени — короткий отвод; длина короба $L_{spine}=step\_count\cdot(tread\_mm+riser\_mm)$, плюс фасонина; заполнение — по формуле лотка (разд. 4.4).
 
 **Падение DC.** Проверка выполняется по самой длинной ступени:
 
@@ -1104,7 +1126,7 @@ $$L_{eng,DC,max}=L_{eng}(\text{driver}\to\text{collector})+L_{eng}(\text{collect
 
 **Датчики.** Нижний датчик — на нижнем этаже. Верхний датчик находится на верхнем этаже; его **управляющая** (не силовая DC) связь идёт через стояк класса `SELV_ELV` или шину (разд. 4.2) — межэтажных **DC-линий** по-прежнему `0`.
 
-**Прогресс заполнения.** Индикатор в заголовке карточки: $\text{progress\_bps}=\lfloor\text{filled\_required}\cdot 10000/8\rfloor$ из `8` обязательных элементов (`step_count`, длина и мощность ступени, напряжение, `distribution_mode`, коллектор/короб, драйвер, оба датчика). Утверждение блокируется при `progress_bps < 10000`.
+**Прогресс заполнения.** Индикатор в заголовке карточки: $\text{progress\_bps}=\lfloor\text{filled\_required}\cdot 10000/8\rfloor$ из `8` обязательных элементов (`step_count`, длина и мощность ступени, напряжение, `distribution`, коллектор/короб, драйвер, оба датчика). Утверждение блокируется при `progress_bps < 10000`.
 
 | Alert-ключ | Уровень | Условие |
 | :--- | :--- | :--- |
@@ -1143,7 +1165,7 @@ $$L_{eng,DC,max}=L_{eng}(\text{driver}\to\text{collector})+L_{eng}(\text{collect
 
 #### 5.4.3. Изоляция нулей `RCBO` (`Anti-Borrowed-Neutral`)
 
-Каждая нагрузка жёстко привязана к `dbWayId`. Правило **`N1 != N2`**: нулевые жилы разных `RCBO` не объединяются.
+Каждая нагрузка жёстко привязана к `dbWayId`. Правило **`N1 != N2`** (`rcbo_neutral_isolation`): нулевые жилы разных `RCBO` не объединяются.
 
 $$\forall\, \text{box } b:\ \text{neutral\_groups}(b)=\bigl|\{\text{dbWayId}(w):w\in W_N(b)\}\bigr|$$
 
@@ -1269,7 +1291,7 @@ $$\Delta V_{ring}=\frac{(mV/A/m)\cdot I_b\cdot (L_{ring}/4)}{1000}\le 5\%\ (11.5
 
 **Бойлер.** Выделенная линия + `20A DP Isolator Switch` (при мощности до `4.6 kW`; при большей — `32A DP`).
 
-**Закладные под `EV` и `PV`.** Гильзы `Ø32–50 mm` (`PV_EV_SLEEVE`) закладываются в `STAGE_2_CONTAINMENT`; сеть `All Conduits` показывает трассу гильзы, высота — по оси (`CENTER_AXIS_FFL` для проходов через стену) или по верхнему краю бокса.
+**Закладные под `EV` и `PV`.** Гильзы `Ø32–50 mm` (`EXTERIOR_SERVICE_SLEEVE`) закладываются в `STAGE_2_CONTAINMENT`; сеть `All Conduits` показывает трассу гильзы, высота — по оси (`CENTER_AXIS_FFL` для проходов через стену) или по верхнему краю бокса.
 
 | Alert-ключ | Уровень | Условие |
 | :--- | :--- | :--- |
@@ -1288,14 +1310,14 @@ $$\Delta V_{ring}=\frac{(mV/A/m)\cdot I_b\cdot (L_{ring}/4)}{1000}\le 5\%\ (11.5
 
 ### 7.1. Что домен публикует в Pass 1 (`ResourceClaim`)
 
-| `claim_kind` | Источник | Что резервируется | Кто разрешает в Pass 2 |
+| `resource_claim_kind` | Источник | Что резервируется | Кто разрешает в Pass 2 |
 | :--- | :--- | :--- | :--- |
-| `BOX_VOLUME` | `Smart Relays (Shelly)` в подрозетнике | Глубина/объём коробки; `min_box_depth_mm` модуля; число транзитных `Wago 221` | Решатель: подбор `EXT_RING_10MM` (`0..2` шт.) |
-| `DONOR_CIRCUIT_LOAD` | Реле, мотор, драйвер, блок питания шины | Мощность и фаза на `dbWayId`-доноре | Решатель: нагрузка группы, `RCBO` neutral isolation |
-| `CABLE_RUN` | Любая связь `A -> B` (силовая, шинная, сигнальная) | Тип кабеля, сечение, число жил, категория `conduitCategory` | Решатель: трасса по `Trays + Risers + Conduits` |
-| `BUS_MEMBERSHIP` | Устройство `DALI` / `KNX` | `bus_segment_id`, ток шины `bus_current_ma`, адресный слот | Валидатор шины (разделы 7.3, 7.4) |
-| `ENCLOSURE_SLOT` | Устройство в `DB` или `LOCAL_ENCLOSURE` | Модули DIN-рейки `din_modules`, место клеммника | Решатель: габарит щита/мини-щита |
-| `OPENING` | Не используется доменом | — | (домен 1) |
+| `BOX_VOLUME_CLAIM` | `Smart Relays (Shelly)` в подрозетнике | Глубина/объём коробки; `min_box_depth_mm` модуля; число транзитных `Wago 221` | Решатель: подбор `EXT_RING_10MM` (`0..2` шт.) |
+| `DB_CIRCUIT_CLAIM` | Реле, мотор, драйвер, блок питания шины | Мощность и фаза на `dbWayId`-доноре; необязательный `local_isolator` | Решатель: нагрузка группы, `RCBO` neutral isolation, локальный изолятор |
+| `CABLE_RUN_CLAIM` | Любая связь `A -> B` (силовая, шинная, сигнальная) | Тип кабеля, сечение, число жил, категория `conduitCategory` | Решатель: трасса по `Trays + Risers + Conduits` |
+| `BUS_DEVICE_CLAIM` | Устройство `DALI` / `KNX` | `bus_segment_id`, ток шины `bus_current_ma`, адресный слот | Валидатор шины (разделы 7.3, 7.4) |
+| `ENCLOSURE_DIN_CLAIM` | Устройство в `DB` или `LOCAL_ENCLOSURE` | Модули DIN-рейки `din_modules_tenths`, тепловыделение `dissipation_mw`, диапазон `voltage_band` | Решатель: габарит и перегородка щита/мини-щита (S14.7) |
+| `OPENING_CLAIM` | Не используется доменом | — | (домен 1) |
 
 Домен не пишет в `plan_nodes` соседних доменов. Связь с осветительными постами (`Lighting & Switches`, профиль `Push + Smart Module in Box`, профиль `Bus (KNX / DALI)`) идёт только через идентификаторы `target_load_id` и `bus_segment_id` внутри `ResourceClaim`.
 
@@ -1335,7 +1357,7 @@ $$\Delta V_{ring}=\frac{(mV/A/m)\cdot I_b\cdot (L_{ring}/4)}{1000}\le 5\%\ (11.5
 2. **Одна труба на связь.** Силовая труба `DB -> мотор` и управляющая труба `DB -> пост` — отдельные `ConduitEdge`; объединение в одну трубу разрешено, только если оба участка совпадают по трассе, суммарная заполненность `fillRatio` в норме (раздел 12), а `Divider` не требуется (оба в категории `POWER_230V`).
 3. **Металлическая коробка.** Если подрозетник/коробка поста металлические, к управляющей трубе `DB -> пост` добавляется жила `E` (`4` жилы), а клемма заземления коробки подключается к `CPC` (см. раздел 10, `Wago 221` земля).
 4. **Хвосты.** Каждый конец трассы получает фиксированный хвост из `tail_lengths_m` (`Rules Engine`): `+1.50 m` в `DB`, `+0.30 m` в подрозетнике/изоляторе, `+0.40 m` у мотора; инженерная длина $L_{\text{eng}} = L_{\text{raw}} \times 1.05$ (раздел 9).
-5. **Донор питания.** Реле и мотор — `ResourceClaim` типа `DONOR_CIRCUIT_LOAD` на `dbWayId`. Если в одну коробку входят фазы от разных `RCBO`, нули разных групп не объединяются (`N1 != N2`), см. `RCBO` neutral isolation (раздел 10, Wago-нули).
+5. **Донор питания.** Реле и мотор — `ResourceClaim` типа `DB_CIRCUIT_CLAIM` на `dbWayId`. Если в одну коробку входят фазы от разных `RCBO`, нули разных групп не объединяются (`N1 != N2`), см. `RCBO` neutral isolation (раздел 10, Wago-нули).
 
 #### 7.2.3. Профиль `BACKBOX_RELAY_SWITCH` — подрозетник `48 mm + EXT_RING_10MM`
 
@@ -1380,7 +1402,7 @@ $$\Delta V_{ring}=\frac{(mV/A/m)\cdot I_b\cdot (L_{ring}/4)}{1000}\le 5\%\ (11.5
 
 1. Кронштейн — самостоятельный `catalog_item` с собственным `sku_code`, не включённый в цену реле: при выборе `PLUS_WITH_BRACKET` позиция кронштейна добавляется автоматически и отображается отдельной строкой BOM (`MATERIAL_SUPPLY`).
 2. Вариант выбирается инженером на карточке узла (`din_relay_variant`), по умолчанию — `NATIVE_PRO`.
-3. `ResourceClaim` типа `ENCLOSURE_SLOT` резервирует $m = \texttt{din\_modules}$ модулей рейки; решатель суммирует занятые модули щита и проверяет, что резерв `SPARE` (`2000 bps` от занятого, домен 1, `DB Boards & ETEK/EAC`) не нарушен: при переполнении — `DB_DIN_SLOTS_EXCEEDED`.
+3. `ResourceClaim` типа `ENCLOSURE_DIN_CLAIM` резервирует `din_modules_tenths` (десятые доли модуля) рейки; решатель (S14.7) суммирует занятые модули щита и проверяет, что резерв `SPARE` (`2000 bps` от занятого, домен 1, `DB Boards & ETEK/EAC`) не нарушен: при переполнении — `ENCLOSURE_DIN_OVERFLOW`.
 4. Нагрузка реле на `dbWayId`: мотор штор — отдельная группа `RCBO` (по умолчанию `6 A`/`10 A`) либо донор `Lighting`/`Sockets`; тип донора проверяется `RCBO` neutral isolation.
 5. Для `DB_DIN_RELAY_SWITCH` управляющая труба `DB -> пост` (`3` жилы) заканчивается на посту с механизмом `SHUTTER_UP_DN`; клавиша подключается как проходной контакт: общий `L1`, возвраты `S1-09`, `S2-09`.
 6. Для профилей `DB_DIN_RELAY_*` локальное отключение мотора обеспечивает **запираемый** `RCBO` выделенной группы шторы в `DB` с этикеткой `ISOLATE AT DB-xx WAY yy`; невыполнение условия даёт `SHADING_DB_WAY_NOT_LOCKABLE`.
@@ -1415,7 +1437,7 @@ $$\Delta V_{ring}=\frac{(mV/A/m)\cdot I_b\cdot (L_{ring}/4)}{1000}\le 5\%\ (11.5
 | `SHADING_SWITCH_REQUIRED` | `ERROR` | Профиль с выключателем без поста `SHUTTER_UP_DN` на плане |
 | `SHADING_CONDUCTOR_COUNT_MISMATCH` | `ERROR` | Число жил в трубе не совпадает с таблицей 7.2.2 |
 | `DIN_BRACKET_MISSING` | `ERROR` | `Plus 2PM` в `DB` без позиции `DIN_RAIL_BRACKET_SHELLY_PLUS` |
-| `DB_DIN_SLOTS_EXCEEDED` | `ERROR` | Нехватка модулей рейки с учётом `SPARE` |
+| `ENCLOSURE_DIN_OVERFLOW` | `ERROR` | Нехватка модулей рейки с учётом `SPARE` (S14.7) |
 | `BACKBOX_DEPTH_EXCEEDED` | `BLOCKER` | $D_{\text{req}} > 68$ |
 | `BACKBOX_THIN_WALL_CHECK` | `INFO` | Коробка с кольцом: проверка толщины стены на месте |
 | `SHADING_NEUTRAL_BORROWED` | `BLOCKER` | В коробке пересекаются нули разных `RCBO` |
@@ -1558,7 +1580,7 @@ ASCII-пример допустимой топологии (линия с кор
 
 #### 7.4.4. BOM `KNX`
 
-`KNX PSU`, кабель `2x2x0.8` (бухты — раздел 9), панели/датчики/термостаты, актуаторы (`DB` на DIN-рейке, `din_modules` в `ENCLOSURE_SLOT`), шинные коннекторы. Программирование — `ENGINEERING_SERVICE` (`EE`), нули центов в `1. BWP` и `2. Motivation` `[INV-08]`.
+`KNX PSU`, кабель `2x2x0.8` (бухты — раздел 9), панели/датчики/термостаты, актуаторы (`DB` на DIN-рейке, `din_modules_tenths` в `ENCLOSURE_DIN_CLAIM`), шинные коннекторы. Программирование — `ENGINEERING_SERVICE` (`EE`), нули центов в `1. BWP` и `2. Motivation` `[INV-08]`.
 
 ### 7.5. Гибридные профили управления
 
@@ -1590,7 +1612,7 @@ ASCII-пример допустимой топологии (линия с кор
 3. **`UFH Manifold`.** Узел типа `UFH Manifold` — `LOCAL_ENCLOSURE` с клапанными актуаторами `KNX`: на нём `230 V`-питание (через `FCU 3A` или от донора, если применимо), локальная ветвь шины `SELV_KNX` и датчик пола (категория `UFH_SENSOR`).
 4. **Профиль освещения.** Посты в гибриде имеют `switchingProfile = BUS_KNX_DALI`: силовые перемычки между постами не создаются, к посту идёт только шина (`SELV_KNX`), нагрузка — драйвер `DALI` или актуатор `KNX`.
 5. **Конверсия.** Пакетная конверсия узлов (`Classic` <-> `Hybrid KNX / DALI`) выполняется после `Clone Project` + `Purge Domain Containment & Wiring`: узлы получают профиль `BUS_KNX_DALI`, бесшинные силовые перемычки очищаются, шины и актуаторы добавляются, общая геометрия лотков сохраняется.
-6. **Раздельный подсчёт.** `ResourceClaim` `BUS_MEMBERSHIP` каждого устройства указывает `bus_type`, `bus_segment_id`, `bus_current_ma`, адресные слоты; решатель не допускает устройство без сегмента (`BUS_DEVICE_UNASSIGNED`, `ERROR`).
+6. **Раздельный подсчёт.** `ResourceClaim` `BUS_DEVICE_CLAIM` каждого устройства указывает `bus_type`, `bus_segment_id`, `bus_current_ma`, адресные слоты; решатель не допускает устройство без сегмента (`BUS_DEVICE_UNASSIGNED`, `ERROR`).
 
 ### 7.6. Универсальный узел `LOCAL_ENCLOSURE`
 
@@ -1608,8 +1630,8 @@ ASCII-пример допустимой топологии (линия с кор
 
 Правила:
 
-1. Заполнение: $\sum \texttt{din\_modules}_{\text{устройств}} \le \texttt{din\_modules}_{\text{ёмкость}} \times (10000 - \texttt{spare\_bps}) / 10000$, где `spare_bps = 2000` (резерв `SPARE`); превышение — `ENCLOSURE_CAPACITY_EXCEEDED` (`ERROR`).
-2. `LOCAL_ENCLOSURE` — полноценная вершина графа: через него могут проходить трубы `POWER_230V`, `SELV_KNX`, `DALI_BUS`; сегрегация применяется внутри бокса (клеммы шин отделены от силовых, `LOCAL_ENCLOSURE_SEGREGATION_REQUIRED` — информационная карточка при смешении).
+1. Заполнение: $\sum \texttt{din\_modules}_{\text{устройств}} \le \texttt{din\_modules}_{\text{ёмкость}} \times (10000 - \texttt{spare\_bps}) / 10000$, где `spare_bps = 2000` (резерв `SPARE`); превышение — `ENCLOSURE_DIN_OVERFLOW` (`ERROR`).
+2. `LOCAL_ENCLOSURE` — полноценная вершина графа: через него могут проходить трубы `POWER_230V`, `SELV_KNX`, `DALI_BUS`; сегрегация применяется внутри бокса: если в одном корпусе есть заявки `ENCLOSURE_DIN_CLAIM` и `BAND_I_ELV`, и `BAND_II_LV`, решатель выставляет `ENCLOSURE_DIVIDER_REQUIRED` и добавляет перегородку в BOM (S14.7).
 3. Принадлежность этапу: сборка и маркировка — `STAGE_4_DB_ENCLOSURES`; установка бокса в стене — `STAGE_1_BOXES`.
 4. Бокс без донора `230 V` при наличии в нём устройств с питанием — `ENCLOSURE_NO_POWER_DONOR` (`ERROR`).
 5. Если реле нельзя разместить в подрозетнике глубиной не более `68 mm` (`BACKBOX_DEPTH_EXCEEDED`), решатель предлагает перенос в ближайший `LOCAL_ENCLOSURE` или в `DB`.
@@ -1618,10 +1640,10 @@ ASCII-пример допустимой топологии (линия с кор
 
 | Группа | Коды |
 | :--- | :--- |
-| Реле | `SHADING_PROFILE_UNSET`, `SHADING_RELAY_COUNT_MISMATCH`, `SHADING_LOCAL_ISOLATION_MISSING`, `SHADING_DB_WAY_NOT_LOCKABLE`, `SHADING_SWITCH_REQUIRED`, `SHADING_CONDUCTOR_COUNT_MISMATCH`, `SHADING_NEUTRAL_BORROWED`, `DIN_BRACKET_MISSING`, `DB_DIN_SLOTS_EXCEEDED`, `BACKBOX_DEPTH_EXCEEDED`, `BACKBOX_THIN_WALL_CHECK` |
+| Реле | `SHADING_PROFILE_UNSET`, `SHADING_RELAY_COUNT_MISMATCH`, `SHADING_LOCAL_ISOLATION_MISSING`, `SHADING_DB_WAY_NOT_LOCKABLE`, `SHADING_SWITCH_REQUIRED`, `SHADING_CONDUCTOR_COUNT_MISMATCH`, `SHADING_NEUTRAL_BORROWED`, `DIN_BRACKET_MISSING`, `ENCLOSURE_DIN_OVERFLOW`, `BACKBOX_DEPTH_EXCEEDED`, `BACKBOX_THIN_WALL_CHECK` |
 | `DALI` | `DALI_ADDRESS_LIMIT_EXCEEDED`, `DALI_ADDRESS_NEAR_LIMIT`, `DALI_BUS_CURRENT_EXCEEDED`, `DALI_VOLTAGE_DROP_EXCEEDED`, `DALI_LENGTH_LIMIT_EXCEEDED`, `DALI_RING_TOPOLOGY_FORBIDDEN`, `DALI_LONG_STAR_FORBIDDEN`, `DALI_TREE_TOO_DEEP`, `DALI_MULTIPLE_PSU`, `DALI_PSU_MISSING`, `DALI_SEGMENT_DISCONNECTED`, `DALI_SEGREGATION_VIOLATION`, `DALI_CABLE_SECTION_UNSUPPORTED`, `DALI_DEVICE_CURRENT_UNKNOWN` |
 | `KNX` | `KNX_RING_TOPOLOGY_FORBIDDEN`, `KNX_DEVICE_LIMIT_EXCEEDED`, `KNX_DEVICE_NEAR_LIMIT`, `KNX_PSU_CURRENT_EXCEEDED`, `KNX_PSU_DISTANCE_EXCEEDED`, `KNX_DEVICE_DISTANCE_EXCEEDED`, `KNX_TOTAL_LENGTH_EXCEEDED`, `KNX_SEGREGATION_VIOLATION`, `KNX_CABLE_TYPE_UNSUPPORTED`, `KNX_PSU_MISSING`, `KNX_MULTIPLE_PSU`, `KNX_SEGMENT_DISCONNECTED` |
-| Гибрид / бокс | `BUS_DEVICE_UNASSIGNED`, `ENCLOSURE_CAPACITY_EXCEEDED`, `ENCLOSURE_NO_POWER_DONOR`, `LOCAL_ENCLOSURE_SEGREGATION_REQUIRED` |
+| Гибрид / бокс | `BUS_DEVICE_UNASSIGNED`, `ENCLOSURE_DIN_OVERFLOW`, `ENCLOSURE_NO_POWER_DONOR`, `ENCLOSURE_DIVIDER_REQUIRED` |
 
 Серьёзности: `BLOCKER` блокирует `Freeze` версии сметы (`DRAFT -> SENT`, раздел 9), `ERROR` блокирует выдачу `Field Execution Pack`, `WARN` и `INFO` не блокируют, но попадают в лист допущений.
 
@@ -1849,7 +1871,7 @@ export interface BomLine {
   sku_code: string | null;
   cost_class: CostClass;                 // ровно один класс на строку [INV-08]
   stage: StageKey;
-  work_category: string;                 // изоляция кармана 2. Motivation
+  catalog_sub_group: string | null;      // необязательная подметка каталога, только фильтр UI
   qty_milli: bigint;                     // количество в тысячных долях единицы
   unit: 'PCS' | 'M' | 'REEL' | 'STICK' | 'COIL' | 'SET' | 'H';
   material_purchase_cents: bigint;       // 0n для CLIENT_SUPPLIED и для не-MATERIAL_SUPPLY
@@ -1879,7 +1901,7 @@ export interface BomLine {
 
 Правила:
 
-1. `work_category` по умолчанию равна коду этапа строки (`stage`); `catalog_item.work_category` может сузить категорию. Узел 3 изолирует `2. Motivation` по `work_category` (см. `03`).
+1. Изоляция кармана `2. Motivation` в `Node 3` и в `[CTR-02]` идёт 1:1 по `stage` (общий ENUM `installation_stage`, `00_MASTER_CONTEXT` §4.3). `catalog_sub_group` — необязательная текстовая подметка каталога для фильтров UI; в расчётах карманов не участвует (см. `03`).
 2. `ENGINEERING_SERVICE` не имеет нормы: в `[CTR-02]` у такой строки `seeded_norm_minutes_tenths = 0` — карман `1. BWP` и `2. Motivation` получают `0` центов.
 3. Строка `CLIENT_SUPPLIED`: `material_purchase_cents = 0n`, `client_price_cents` материала `= 0n`, труд монтажа остаётся полным; в КП печатается автоматическая оговорка о разграничении гарантии.
 4. Строка с `cancellation_status = CANCELLED_PRE_START` исключается из BOM, нарядов, закупки и ФОТ; `ABANDONED_IN_PLACE` сохраняет принятые и оплаченные ранние этапы в истории и ФОТ, но блокирует последующие этапы строки и немедленно снимает жилы снятых связей из `conduit_pull_items` (раздел 10, транзит).
@@ -1948,7 +1970,7 @@ $$N = \sum_{b \in \text{backboxes}} \sum_{g \in \text{gangs}(b)} \mathbb{1}[g \t
                                         Node 3: 0. Materials + 1..7 pockets
 ```
 
-Сборка слепка `budget_allocation_snapshot` (`snapshot_schema_version = 1`) выполняется при переходе `DRAFT -> SENT`: каждая `BomLine` становится `lines[i]` с полями `cost_class`, `work_category`, `qty`, `client_price_cents`, `material_purchase_cents`, `client_supplied`, `seeded_norm_minutes_tenths`, `labor_rate_ref`; скидка директора — в `adjustments[]` (`kind = DIRECTOR_DISCOUNT`, `amount_cents`, обязательный `reason`). Строки `ENGINEERING_SERVICE` передаются с `seeded_norm_minutes_tenths = 0`.
+Сборка слепка `budget_allocation_snapshot` (`snapshot_schema_version = 1`) выполняется строго при переходе `SENT -> APPROVED` (или прямом `DRAFT -> APPROVED`, разд. 9.4): каждая `BomLine` становится `lines[i]` с полями `cost_class`, `stage`, `qty`, `client_price_cents`, `material_purchase_cents`, `client_supplied`, `seeded_norm_minutes_tenths`, `labor_rate_ref`; скидка директора — в `adjustments[]` (`kind = DIRECTOR_DISCOUNT`, `amount_cents`, обязательный `reason`). Строки `ENGINEERING_SERVICE` передаются с `seeded_norm_minutes_tenths = 0`.
 
 Формулы распределения по карманам (`0. Materials`, `1. BWP`, `2. Motivation`, `3. Buffer / AWP`, `4. Taxes`, `5. Engineering & Supervision`, `6. Company Expenses`, `7. Margin`) и правило остатка центов — **только в `03_MOTIVATION_AND_7POCKETS_LEDGER.md`** (Single-Home Rule); этот раздел не дублирует формул.
 
@@ -2124,35 +2146,33 @@ $$\text{Amount}_{MS1} = \left\lfloor \frac{T \cdot 4000}{10000} \right\rfloor, \
 
 ### 9.4. Жизненный цикл КП (FSM)
 
-Статус живёт в `quotes.status` (изменяемая строка с `row_version`), а неизменяемая копия расчёта — в `quote_versions` (`trg_quote_versions_immutable`, `[INV-03]`).
+Статус живёт в `quote_versions.status` (ENUM `quote_version_status`: `DRAFT`, `SENT`, `APPROVED`, `REJECTED`, `EXPIRED`, `SUPERSEDED`). Выход из `DRAFT` замораживает версию (`frozen_at`, `trg_quote_versions_immutable`, `[INV-03]`); далее меняется только `status` по таблице ниже. Статус проекта (`SIGNED`, `SIGNING_LOCKED`, `CONTRACT_VOID`) — в `projects.signing_status` (разд. 1.5).
 
 | Состояние | Описание | Допустимые события |
 | :--- | :--- | :--- |
-| `DRAFT` | Рабочая версия, правки допускаются | `SEND`, `DISCARD` |
-| `SENT` | Версия заморожена (`FROZEN`): создан `quote_versions` слепок; клиент получил КП | `APPROVE`, `REJECT`, `EXPIRE`, `REVISE`, `SIBLING_SIGNED` |
-| `APPROVED` | Клиент подписал; договор заключён | `SIBLING_LOCK_PROPAGATE` (на соседей группы) |
-| `REJECTED` | Клиент отказался | `REOPEN` (через `REVISE`) |
+| `DRAFT` | Рабочая версия, правки допускаются; `frozen_at IS NULL` | `SEND`, `APPROVE_DIRECT`, `DISCARD` |
+| `SENT` | Версия заморожена (`frozen_at IS NOT NULL`); клиент получил КП | `APPROVE`, `REJECT`, `EXPIRE`, `SUPERSEDE`, `REVISE` |
+| `APPROVED` | Клиент подписал; проект `SIGNED`, соседи группы `SIGNING_LOCKED` | — (терминальное) |
+| `REJECTED` | Клиент отказался | `REVISE` |
 | `EXPIRED` | Истёк срок `valid_until` | `REVISE` |
-| `SIGNING_LOCKED` | Подписание заблокировано: в группе `project_group_id` другой проект подписан | `RELEASE_GROUP_LOCK` |
+| `SUPERSEDED` | Отправлена версия `v(N+1)`; замороженный `payload` не меняется | — (терминальное) |
 
 | # | Из | Событие | Условие (guard) | В | Побочные эффекты |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| T1 | `DRAFT` | `SEND` | Нет `BLOCKER`-тревог (разделы 7, 8, 10, 12); пройдена проверка `0 + 7` замкнутости; роль `DIRECTOR`/`ESTIMATOR` | `SENT` | Создаётся `quote_versions` (`FROZEN`); вычисляется `payload_hash`; строятся слепки `[CTR-02]` и `[CTR-03]` в состоянии «черновых»; фиксируются `rules_version_id`, версия каталога |
-| T2 | `SENT` | `APPROVE` | Подпись клиента; `project_group_id` не заблокирован | `APPROVED` | Создаются `[CTR-01]`, `[CTR-02]`, `[CTR-03]` рабочие слепки; соседние проекты группы получают `SIBLING_SIGNED` |
-| T3 | `SENT` | `REJECT` | Клиент отклонил | `REJECTED` | Причина в аудит `reason` |
-| T4 | `SENT` | `EXPIRE` | Текущая дата $>$ `valid_until` (`quote_validity_days`, `Rules Engine`) | `EXPIRED` | Уведомление `ESTIMATOR` |
-| T5 | `SENT` | `REVISE` | Любая роль с правом `quote.%` | `DRAFT` | Создаётся новая версия `n+1`; старая `quote_versions` остаётся неизменяемой |
-| T6 | `REJECTED` | `REVISE` | — | `DRAFT` | Новая версия, история сохраняется |
-| T7 | `EXPIRED` | `REVISE` | Прайс обновляется в новой версии; платная пересчётная услуга (`ESTIMATION_FEE_SKU`) при смене PDF-ревизии | `DRAFT` | Новая версия |
-| T8 | `DRAFT` / `SENT` | `SIBLING_SIGNED` | В группе подписан другой проект | `SIGNING_LOCKED` | Запоминается `locked_from_status`; кнопка подписи недоступна |
-| T9 | `SIGNING_LOCKED` | `RELEASE_GROUP_LOCK` | Подписанный проект группы переведён в `CANCELLED_PRE_START`; `DIRECTOR` с `reason` | `locked_from_status` | Блокировка снимается, `audit` запись |
-| T10 | `DRAFT` | `DISCARD` | Нет утверждённых версий | (удаление черновика) | — |
+| T1 | `DRAFT` | `SEND` | Нет `BLOCKER`-тревог (разделы 7, 8, 10, 12); `graph_solves.status` `OK` или `WARN`; пройдена проверка `0 + 7` замкнутости; роль `DIRECTOR`/`ESTIMATOR` | `SENT` | `Historical Freeze`: `frozen_at`, `frozen_by`, `snapshot_hash`, `rules_version_id`, версия каталога; предыдущая версия сметы в `SENT` получает `SUPERSEDED` (T6). Слепки `[CTR-01..03]` не создаются |
+| T2 | `SENT` | `APPROVE` | Подпись клиента; `DIRECTOR` (`quote.approve`); проект не в `SIGNING_LOCKED`; в группе нет `SIGNED` | `APPROVED` | В одной транзакции: слепки `[CTR-01]`, `[CTR-02]` (`ApprovedEstimateSnapshot`), `[CTR-03]`; проект `OPEN -> QUOTE_APPROVED -> SIGNED`; соседи `project_group_id` → `SIGNING_LOCKED` (разд. 1.5) |
+| T3 | `DRAFT` | `APPROVE_DIRECT` | Условия T1 + T2 (подпись клиента на встрече без отправки) | `APPROVED` | Эффекты T1 (заморозка) + T2 (слепки, подписание, блокировка группы) |
+| T4 | `SENT` | `REJECT` | Клиент отклонил | `REJECTED` | Причина в аудит `reason` |
+| T5 | `SENT` | `EXPIRE` | Текущая дата $>$ `valid_until` (`quote_validity_days`, `Rules Engine`) | `EXPIRED` | Уведомление `ESTIMATOR` |
+| T6 | `SENT` | `SUPERSEDE` | Автоматически при T1 версии `v(N+1)` той же сметы | `SUPERSEDED` | Замороженный `payload` и `snapshot_hash` не изменяются |
+| T7 | `SENT` / `REJECTED` / `EXPIRED` | `REVISE` | Любая роль с правом `quote.%`; в смете нет другого `DRAFT`; при смене PDF-ревизии — платная пересчётная услуга `ESTIMATION_FEE_SKU` | новая версия `v(N+1)` в `DRAFT` | Исходная версия сохраняет свой статус и замороженный `payload`; `supersedes_version_id` указывает на неё |
+| T8 | `DRAFT` | `DISCARD` | Версия не выходила из `DRAFT` | (удаление черновика) | — |
 
-Запрещены: правки версии в состоянии `SENT`/`APPROVED` (изменения — только новой версией), подписание проекта в `SIGNING_LOCKED`, переход `APPROVED -> DRAFT`. Проверка группы выполняется в одной транзакции с `APPROVE`: подпись двух проектов группы одновременно невозможна (одновременная подпись — детерминированно выигрывает первая транзакция по `row_version`, вторая получает `SIGNING_LOCKED`).
+Запрещены: правки версии в любом статусе, кроме `DRAFT` (изменения — только новой версией), возврат любого статуса в `DRAFT`, утверждение версии проекта в `SIGNING_LOCKED` (`SIGNING_LOCKED_BY_SIBLING`). Блокировка и снятие блокировки группы живут только в `projects.signing_status`: единственный переход снятия — `SIGNED -> CONTRACT_VOID` (разд. 1.5, T8). Проверка группы выполняется в одной транзакции с `APPROVE`: одновременное утверждение двух проектов группы невозможно (детерминированно выигрывает первая транзакция, захватившая `project_groups ... for update`; вторая получает `SigningLockedError`).
 
 ### 9.5. `quote_versions` и `Historical Freeze`
 
-`quote_versions` хранит неизменяемый слепок на момент перехода `DRAFT -> SENT` `[INV-03]`:
+`quote_versions` хранит неизменяемый слепок на момент выхода из `DRAFT` (`DRAFT -> SENT` или прямое `DRAFT -> APPROVED`) `[INV-03]`; инвариант `CHECK ((status = 'DRAFT' AND frozen_at IS NULL) OR (status <> 'DRAFT' AND frozen_at IS NOT NULL))`:
 
 | Поле | Назначение |
 | :--- | :--- |
@@ -2163,7 +2183,7 @@ $$\text{Amount}_{MS1} = \left\lfloor \frac{T \cdot 4000}{10000} \right\rfloor, \
 | `snapshot_schema_version` | Версия схемы слепка |
 | `frozen_at`, `frozen_by` | Момент и автор заморозки |
 
-Правила: `UPDATE`/`DELETE` по `quote_versions` блокируются триггером `trg_quote_versions_immutable` (`HistoricalFreezeError`); изменение цен каталога влияет только на новые черновики; повторный расчёт той же версии воспроизводим побайтово ($\texttt{payload\_hash}$ совпадает) при тех же `rules_version_id` и версии каталога; смена PDF-ревизии плана требует `REVISE` и платной пересчётной услуги `ESTIMATION_FEE_SKU`.
+Правила: для версии вне `DRAFT` триггер `trg_quote_versions_immutable` блокирует `DELETE` и любой `UPDATE`, кроме смены `status` по таблице разд. 9.4 (`HistoricalFreezeError`); изменение цен каталога влияет только на новые черновики; повторный расчёт той же версии воспроизводим побайтово ($\texttt{payload\_hash}$ совпадает) при тех же `rules_version_id` и версии каталога; смена PDF-ревизии плана требует `REVISE` и платной пересчётной услуги `ESTIMATION_FEE_SKU`.
 
 ### 9.6. Алгоритм `compileBom`
 
@@ -2175,7 +2195,7 @@ $$\text{Amount}_{MS1} = \left\lfloor \frac{T \cdot 4000}{10000} \right\rfloor, \
 5. add auto lines: EXT_RING_10MM, DIN_RAIL_BRACKET_SHELLY_PLUS, sleeves, fasteners, Divider
 6. apply CLIENT_SUPPLIED zeroing; compute client_price_cents per rule from rules_snapshot
 7. count Total Modular Gangs / Accessories (9.1.4)
-8. build [CTR-02] payload; order lines by (stage, work_category, sku_code, line_id)
+8. build [CTR-02] payload; order lines by (stage, sku_code, line_id)
 9. emit { lines[], totals, alerts[] }  -- same input => byte-identical output
 ```
 
@@ -2546,7 +2566,7 @@ export interface BilingualHint {
 
 ## 11. `Two-Pass Shared Graph Bus` — формальная архитектура
 
-Раздел формализует `[INV-07]` из `00_MASTER_CONTEXT.md`. Шина состоит из двух строго разделённых проходов: **Pass 1** — каждая вкладка домена независимо превращает своё состояние в список `ResourceClaim`; **Pass 2** — единый `Unified Graph Solver` принимает объединённый отсортированный список заявок и за один детерминированный проход строит граф, прокладывает трассы, упаковывает жилы, проверяет заполнение и компилирует BOM. Решатель — чистая функция: одинаковый вход даёт побайтово одинаковый выход. ИИ в проходе не участвует `[INV-06]`.
+Раздел формализует `[INV-07]` из `00_MASTER_CONTEXT.md` (`code_key`: `two_pass_graph_bus`, решатель — `unified_graph_solver`). Шина состоит из двух строго разделённых проходов: **Pass 1** — каждая вкладка домена независимо превращает своё состояние в список `ResourceClaim`; **Pass 2** — единый `Unified Graph Solver` принимает объединённый отсортированный список заявок и за один детерминированный проход строит граф, прокладывает трассы, упаковывает жилы, проверяет заполнение и компилирует BOM. Решатель — чистая функция: одинаковый вход даёт побайтово одинаковый выход. ИИ в проходе не участвует `[INV-06]`.
 
 ### 11.1. Правило изоляции вкладок (Tab Isolation Rule)
 
@@ -2571,11 +2591,11 @@ export interface ClaimContext {
 
 | Домен | `DomainTabKey` (подвкладки) | Эмитируемые типы заявок |
 | :--- | :--- | :--- |
-| Domain 1 `Building & Backbone` | `FLOORS_SCALE`, `INTER_FLOOR_RISERS`, `OPENINGS_BWIC`, `CABLE_TRAYS_TRUNKING`, `DB_BOARDS_ETEK_EAC` | `OPENING_CLAIM`, `TRAY_DROP_CLAIM`, `DONOR_CIRCUIT_LOAD_CLAIM`, `BOX_VOLUME_CLAIM` (корпуса щитов), `CABLE_RUN_CLAIM` (питающие кабели щитов, стояки) |
-| Domain 2 `Lighting & Shading` | `LIGHTING_SWITCHES`, `LED_DRIVERS`, `STAIRCASE_LIGHTING`, `BLINDS_SHUTTERS` | `BOX_VOLUME_CLAIM`, `CABLE_RUN_CLAIM`, `DONOR_CIRCUIT_LOAD_CLAIM`, `ISOLATOR_CLAIM`, `BUS_DEVICE_CLAIM` (драйверы `DALI`) |
-| Domain 3 `Power & Mechanical` | `SOCKETS_DEDICATED_POWER`, `HVAC_BOILERS_UFH` | `BOX_VOLUME_CLAIM`, `CABLE_RUN_CLAIM`, `DONOR_CIRCUIT_LOAD_CLAIM`, `ISOLATOR_CLAIM`, `OPENING_CLAIM` (`Wall HRV`, вытяжные вентиляторы) |
-| Domain 4 `Smart & Bus` | `SMART_RELAYS_SHELLY`, `DALI_BUS`, `KNX_BUS`, `HYBRID_LOCAL_ENCLOSURE` | `BOX_VOLUME_CLAIM`, `BUS_DEVICE_CLAIM`, `CABLE_RUN_CLAIM`, `DONOR_CIRCUIT_LOAD_CLAIM` |
-| Domain 5 `ELV / Network` | `IT_WIFI`, `CCTV_ACCESS`, `COAX_TV` | `CABLE_RUN_CLAIM` (класс `SELV_ELV`), `BOX_VOLUME_CLAIM`, `DONOR_CIRCUIT_LOAD_CLAIM` (питание хабов) |
+| Domain 1 `Building & Backbone` | `FLOORS_SCALE`, `INTER_FLOOR_RISERS`, `OPENINGS_BWIC`, `CABLE_TRAYS_TRUNKING`, `DB_BOARDS_ETEK_EAC` | `OPENING_CLAIM`, `DB_CIRCUIT_CLAIM`, `ENCLOSURE_DIN_CLAIM` (аппараты щитов), `BOX_VOLUME_CLAIM` (корпуса щитов), `CABLE_RUN_CLAIM` (питающие кабели щитов, стояки). Лотки, стояки и `tray_drop_nodes` — геометрия носителей (вход `carriers` решателя, S1), а не заявки |
+| Domain 2 `Lighting & Shading` | `LIGHTING_SWITCHES`, `LED_DRIVERS`, `STAIRCASE_LIGHTING`, `BLINDS_SHUTTERS` | `BOX_VOLUME_CLAIM`, `CABLE_RUN_CLAIM`, `DB_CIRCUIT_CLAIM` (в т.ч. `local_isolator`), `BUS_DEVICE_CLAIM` (драйверы `DALI`), `ENCLOSURE_DIN_CLAIM` (реле и блоки питания на рейке) |
+| Domain 3 `Power & Mechanical` | `SOCKETS_DEDICATED_POWER`, `HVAC_BOILERS_UFH` | `BOX_VOLUME_CLAIM`, `CABLE_RUN_CLAIM`, `DB_CIRCUIT_CLAIM` (в т.ч. `local_isolator`), `OPENING_CLAIM` (`Wall HRV`, вытяжные вентиляторы) |
+| Domain 4 `Smart & Bus` | `SMART_RELAYS_SHELLY`, `DALI_BUS`, `KNX_BUS`, `HYBRID_LOCAL_ENCLOSURE` | `BOX_VOLUME_CLAIM`, `BUS_DEVICE_CLAIM`, `CABLE_RUN_CLAIM`, `DB_CIRCUIT_CLAIM`, `ENCLOSURE_DIN_CLAIM` |
+| Domain 5 `ELV / Network` | `IT_WIFI`, `CCTV_ACCESS`, `COAX_TV` | `CABLE_RUN_CLAIM` (класс `SELV_ELV`), `BOX_VOLUME_CLAIM`, `DB_CIRCUIT_CLAIM` (питание хабов), `ENCLOSURE_DIN_CLAIM` (`BAND_I_ELV`) |
 | Domain 6 `Estimate & Output` | `COMPILED_BOM_7_POCKETS`, `CLIENT_FIELD_SHEETS` | — (читает выход `Pass 2`) |
 
 Сводный вид всех труб (`ALL_CONDUITS`) — режим холста (`canvas layer`), а не вкладка: он рисует `conduit_edges` и `conduit_wires` из последнего `graph_solves`.
@@ -2618,13 +2638,17 @@ const ClaimBase = z.object({
   tab: DomainTabKey,
   owner_entity_id: Uuid,                 // plan_node / opening / tray / board / ...
   floor_id: Uuid,
-  ordinal: z.number().int().min(0),      // порядковый номер заявки внутри (tab, claim_type, owner)
+  ordinal: z.number().int().min(0),      // порядковый номер заявки внутри (tab, claim_kind, owner)
   cancellation_status: CancellationStatus.default('ACTIVE'),
 });
 
+export const ResourceClaimKind = z.enum([
+  'BOX_VOLUME_CLAIM', 'DB_CIRCUIT_CLAIM', 'CABLE_RUN_CLAIM', 'OPENING_CLAIM', 'BUS_DEVICE_CLAIM', 'ENCLOSURE_DIN_CLAIM',
+]);
+
 // --- Заявка на объём коробки и кольца ---------------------------------------------------
 export const BoxVolumeClaim = ClaimBase.extend({
-  claim_type: z.literal('BOX_VOLUME_CLAIM'),
+  claim_kind: z.literal('BOX_VOLUME_CLAIM'),
   box_id: Uuid,
   gangs: z.number().int().min(1).max(6),
   base_shell_mm: z.literal(38),          // глубина по умолчанию 38 + 10 = 48 mm
@@ -2640,9 +2664,9 @@ export const BoxVolumeClaim = ClaimBase.extend({
   z_top_mm: Mm,                          // TOP_OF_BOX_FFL
 });
 
-// --- Заявка на нагрузку и фазу донорского автомата DB -----------------------------------
-export const DonorCircuitLoadClaim = ClaimBase.extend({
-  claim_type: z.literal('DONOR_CIRCUIT_LOAD_CLAIM'),
+// --- Заявка на нагрузку, фазу и локальное отключение цепи DB --------------------------
+export const DbCircuitClaim = ClaimBase.extend({
+  claim_kind: z.literal('DB_CIRCUIT_CLAIM'),
   load_id: Uuid,
   donor_kind: z.enum(['DB_WAY', 'NODE_DONOR']),     // NODE_DONOR: питание от узла света/розеточной группы
   db_id: Uuid,
@@ -2653,11 +2677,20 @@ export const DonorCircuitLoadClaim = ClaimBase.extend({
   phase_hint: z.enum(['L1', 'L2', 'L3', '3P']).nullable(),
   phase_locked: z.boolean().default(false),         // ручная правка фазы
   load_kind: z.enum(['LIGHTING', 'SOCKET', 'DEDICATED', 'MOTOR', 'LED_PSU', 'ELV_HUB']),
+  local_isolator: z.object({                        // Mandatory Local Isolation (разд. 6.2.1), S13
+    appliance_node_id: Uuid,
+    appliance_kind: z.enum(['FIXED_APPLIANCE', 'WALL_RECUPERATOR', 'SHUTTER_MOTOR', 'AC_INDOOR',
+                            'LED_PSU_PERMANENT', 'KITCHEN_HOOD', 'WC_EXTRACTOR_FAN', 'BOILER', 'COOKER']),
+    ib_ma: Ma,
+    power_source: z.enum(['DEDICATED_DB_WAY', 'LIGHT_LINE', 'SOCKET_GROUP']),
+    existing_isolator_node_id: Uuid.nullable(),
+    exemption: z.enum(['NONE', 'WC_FAN_PERM_LIVE_GANG']).default('NONE'),
+  }).nullable().default(null),
 });
 
 // --- Заявка на кабельную трассу A -> B ---------------------------------------------------
 export const CableRunClaim = ClaimBase.extend({
-  claim_type: z.literal('CABLE_RUN_CLAIM'),
+  claim_kind: z.literal('CABLE_RUN_CLAIM'),
   run_id: Uuid,
   from_node_id: Uuid,
   to_node_id: Uuid,
@@ -2691,30 +2724,34 @@ export const CableRunClaim = ClaimBase.extend({
 
 // --- Заявка Openings & BWIC (ось центра трубы, CENTER_AXIS_FFL) ---------------------------
 export const OpeningClaim = ClaimBase.extend({
-  claim_type: z.literal('OPENING_CLAIM'),
+  claim_kind: z.literal('OPENING_CLAIM'),
   opening_id: Uuid,
-  kind: z.enum(['WALL_HRV', 'EXTRACT_FAN', 'RISER_SLEEVE', 'TRAY_PASS', 'CONDUIT_PASS', 'OTHER']),
+  kind: z.enum(['WALL_HRV', 'EXTRACTOR_FAN', 'RISER_SLEEVE', 'CONDUIT_PASSAGE', 'TRAY_PASSAGE', 'EXTERIOR_SERVICE_SLEEVE']),
   diameter_mm: z.number().int().positive(),
   z_center_mm: Mm,                                   // CENTER_AXIS_FFL, штамп CL
   executed_by: z.enum(['BUILDER_BWIC', 'DK_INHOUSE']),
-  host_material: z.enum(['CONCRETE', 'BRICK', 'BLOCK', 'DRYWALL']),
+  host_material: z.enum(['REINFORCED_CONCRETE', 'MASONRY_BRICK', 'DRYWALL']),
   linked_node_id: Uuid.nullable(),                   // связь 1:1 с Wall HRV / Extractor Fan
-}).refine(c => c.executed_by !== 'DK_INHOUSE' || c.diameter_mm <= 32, { message: 'OPENING_DK_INHOUSE_OVER_32' });
+}).superRefine((c, ctx) => {
+  if (c.executed_by !== 'DK_INHOUSE') return;
+  if (c.diameter_mm > 32) ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'OPENING_DK_INHOUSE_OVER_32' });
+  if (!['REINFORCED_CONCRETE', 'MASONRY_BRICK'].includes(c.host_material))
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'OPENING_INHOUSE_WALL_NOT_MASONRY' });
+});
 
-// --- Заявка на точку схода лотка (Drop Node) ----------------------------------------------
-export const TrayDropClaim = ClaimBase.extend({
-  claim_type: z.literal('TRAY_DROP_CLAIM'),
-  drop_node_id: Uuid,
-  tray_id: Uuid,
-  station_mm: Mm,                                    // положение вдоль оси лотка
-  target_node_id: Uuid,
-  accepts: z.array(CableClass).min(1),
-  spur_diameter_mm: z.union([z.literal(16), z.literal(20), z.literal(25), z.literal(32)]),
+// --- Заявка на DIN-рейку щита / LOCAL_ENCLOSURE (модули, тепло, диапазон) ----------------
+export const EnclosureDinClaim = ClaimBase.extend({
+  claim_kind: z.literal('ENCLOSURE_DIN_CLAIM'),
+  enclosure_node_id: Uuid,                           // distribution_board.anchor_node_id или LOCAL_ENCLOSURE
+  device_key: z.string(),
+  din_modules_tenths: z.number().int().positive(),   // 10 = 1 модуль 18 mm
+  dissipation_mw: z.number().int().nonnegative(),    // тепловыделение аппарата, mW
+  voltage_band: z.enum(['BAND_I_ELV', 'BAND_II_LV']),
 });
 
 // --- Заявка шинного устройства DALI / KNX -------------------------------------------------
 export const BusDeviceClaim = ClaimBase.extend({
-  claim_type: z.literal('BUS_DEVICE_CLAIM'),
+  claim_kind: z.literal('BUS_DEVICE_CLAIM'),
   device_id: Uuid,
   bus_kind: z.enum(['DALI', 'KNX']),
   node_id: Uuid,
@@ -2725,39 +2762,25 @@ export const BusDeviceClaim = ClaimBase.extend({
   psu_rating_ma: Ma.nullable(),                                  // KNX PSU
 });
 
-// --- Заявка локального изолятора ----------------------------------------------------------
-export const IsolatorClaim = ClaimBase.extend({
-  claim_type: z.literal('ISOLATOR_CLAIM'),
-  appliance_node_id: Uuid,
-  appliance_kind: z.enum(['FIXED_APPLIANCE', 'WALL_RECUPERATOR', 'SHUTTER_MOTOR', 'AC_INDOOR',
-                          'LED_PSU_PERMANENT', 'KITCHEN_HOOD', 'WC_EXTRACTOR_FAN', 'BOILER', 'COOKER']),
-  watts: z.number().int().nonnegative(),
-  ib_ma: Ma,
-  power_source: z.enum(['DEDICATED_DB_WAY', 'LIGHT_LINE', 'SOCKET_GROUP']),
-  existing_isolator_node_id: Uuid.nullable(),
-  exemption: z.enum(['NONE', 'WC_FAN_PERM_LIVE_GANG']).default('NONE'),
-});
-
-export const ResourceClaim = z.union([
-  BoxVolumeClaim, DonorCircuitLoadClaim, CableRunClaim, OpeningClaim,
-  TrayDropClaim, BusDeviceClaim, IsolatorClaim,
+export const ResourceClaim = z.union([            // OpeningClaim содержит superRefine, поэтому union, а не discriminatedUnion
+  BoxVolumeClaim, DbCircuitClaim, CableRunClaim, OpeningClaim, BusDeviceClaim, EnclosureDinClaim,
 ]);
 export type ResourceClaim = z.infer<typeof ResourceClaim>;
 ```
 
-Заявка со статусом `cancellation_status != 'ACTIVE'` участвует в `Pass 2` особым образом: `CANCELLED_PRE_START` исключается из графа, BOM и нарядов; `ABANDONED_IN_PLACE` исключается из `pull-list` и из объёма протяжки, но её геометрия и уже принятые этапы сохраняются в истории (шаг S4 алгоритма).
+Заявка со статусом `cancellation_status != 'ACTIVE'` участвует в `Pass 2` особым образом: `CANCELLED_PRE_START` исключается из графа, BOM и нарядов; `ABANDONED_IN_PLACE` исключается из активного `pull-list` и обрабатывается двухветочным правилом `conductor_disposition` (разд. 2.4; шаг S4.2): непротянутые жилы — `PURGED_UNPULLED`, протянутые — `RETAINED_DEAD_ISOLATED`; геометрия и уже принятые этапы сохраняются в истории.
 
 ### 11.4. Идентификаторы заявок и детерминированный порядок
 
 1. **`claim_id`** вычисляется, а не генерируется случайно:
 
 ```
-canonical = canonical_json({ k: claim_type, n: ordinal, o: owner_entity_id, p: project_id, t: tab })
+canonical = canonical_json({ k: claim_kind, n: ordinal, o: owner_entity_id, p: project_id, t: tab })
 claim_id  = "CLM-" + crockford_base32( first_16_bytes( SHA-256(canonical) ) )      -- 26 символов
 ```
 Пересборка тех же вкладок даёт те же `claim_id`; изменение владельца или порядкового номера даёт новый.
-2. **Ранг типа заявки** (`claim_type_rank`): `BOX_VOLUME_CLAIM = 10`, `OPENING_CLAIM = 20`, `TRAY_DROP_CLAIM = 30`, `BUS_DEVICE_CLAIM = 40`, `DONOR_CIRCUIT_LOAD_CLAIM = 50`, `ISOLATOR_CLAIM = 60`, `CABLE_RUN_CLAIM = 70`.
-3. **Ключ сортировки** шины: `(claim_type_rank, floor_index, tab_rank, owner_entity_id, ordinal, claim_id)`, где `tab_rank` — позиция `DomainTabKey` в перечислении выше; сравнение строк — побайтовое (`UTF-8`), `floor_index` — целое со знаком.
+2. **Ранг типа заявки** (`claim_kind_rank`, по `resource_claim_kind`): `BOX_VOLUME_CLAIM = 10`, `OPENING_CLAIM = 20`, `BUS_DEVICE_CLAIM = 30`, `ENCLOSURE_DIN_CLAIM = 40`, `DB_CIRCUIT_CLAIM = 50`, `CABLE_RUN_CLAIM = 60`.
+3. **Ключ сортировки** шины: `(claim_kind_rank, floor_index, tab_rank, owner_entity_id, ordinal, claim_id)`, где `tab_rank` — позиция `DomainTabKey` в перечислении выше; сравнение строк — побайтовое (`UTF-8`), `floor_index` — целое со знаком.
 4. Дубль `claim_id` → `CLAIM_DUPLICATE_ID` (блокирующая ошибка). Нарушение схемы → `CLAIM_SCHEMA_INVALID`.
 5. `claims_hash = SHA-256( canonical_json( sorted_claims ) )`; он входит в `input_hash` решения (11.6).
 
@@ -2804,11 +2827,12 @@ SOLVE(input):
      1.3  length_mm(e): горизонталь = |dx| + |dy| (манхэттен) через scalePxPerMeter этажа, округление ceil до mm;
                          вертикаль = Δz по слою: FLOOR_RED -> z_top_mm узла;  CEILING_BLUE -> ceilingHeight - z_top_mm
      1.4  OPENING_CLAIM связывается с рёбрами, пересекающими перекрытие или стену: ребро получает opening_node
-          (RISER_SLEEVE, TRAY_PASS, CONDUIT_PASS); если связь отсутствует у WALL_HRV/EXTRACT_FAN -> OPENING_LINK_MISSING
+          (RISER_SLEEVE, CONDUIT_PASSAGE, TRAY_PASSAGE, EXTERIOR_SERVICE_SLEEVE); если связь отсутствует у WALL_HRV/EXTRACTOR_FAN -> OPENING_LINK_MISSING
      1.5  ABANDONED_IN_PLACE-носители остаются в графе с флагом frozen=true (геометрия сохраняется)
 
  S2  ЛОКАЛЬНЫЕ ПРОВЕРКИ ЗАЯВОК (до маршрутизации)
-     2.1  OPENING_CLAIM: executed_by = DK_INHOUSE и diameter_mm > 32 -> OPENING_DK_INHOUSE_OVER_32 (blocking)
+     2.1  OPENING_CLAIM: executed_by = DK_INHOUSE и diameter_mm > 32 -> OPENING_DK_INHOUSE_OVER_32 (blocking);
+          executed_by = DK_INHOUSE и host_material NOT IN (REINFORCED_CONCRETE, MASONRY_BRICK) -> OPENING_INHOUSE_WALL_NOT_MASONRY (blocking)
      2.2  LED: драйвер и лента на разных этажах (cable_run.dc, driver.floor != strip.floor) -> LED_DRIVER_CROSS_FLOOR
      2.3  LED: headroom: selected_driver_W * 1000 < total_strip_mW * (10000 + headroom_bps) / 10000 -> LED_HEADROOM_INSUFFICIENT
      2.4  LED: длина куска ленты > 5000 mm (24 V) / 3000 mm (12 V) / 10000 mm (48 V) и feed_points < 2 -> LED_DOUBLE_FEED_REQUIRED
@@ -2837,8 +2861,15 @@ SOLVE(input):
  S4  РАЗВЁРТКА ЖИЛ И ОТМЕНА
      4.1  для каждого run r и каждого edge e на r.route: wires(e) += expand(r.conductors, e)
           ComputedWire: tagCode, role, dbWayId, gaugeMm2 = csa_x10 / 10, bsColor по таблице раздела 12.1
-     4.2  если r.cancellation_status = ABANDONED_IN_PLACE: жилы остаются в wires(e), но wire.cancellation_status =
-          ABANDONED_IN_PLACE -> исключаются из pull-list и из S7..S9 (fill, Cg), ALERT ABANDONED_CONDUCTOR_PURGED (info)
+     4.2  если r.cancellation_status = ABANDONED_IN_PLACE (единое правило разд. 2.4), для каждой жилы w:
+          A) w.pull_status = PLANNED -> w.conductor_disposition := PURGED_UNPULLED:
+             удалить из wires(e) и pull-list; исключить из S6 (fill area_mm2) и S8 (Cg);
+             ALERT ABANDONED_CONDUCTOR_PURGED (info)
+          B) w.pull_status IN (PULLED, VERIFIED) -> w.conductor_disposition := RETAINED_DEAD_ISOLATED:
+             удалить из активного pull-list; флаг DEAD_ISOLATE_BOTH_ENDS (Field PWA, Node X-Ray; I_b = 0 A);
+             ОСТАВИТЬ в S6 (механическое заполнение area_mm2);
+             ИСКЛЮЧИТЬ из N_loaded в S8 (Cg, BS 7671 Appendix 4: I_b = 0 A -> нет тепла I^2R);
+             ALERT ABANDONED_CONDUCTOR_RETAINED_IN_FILL (warning)
      4.3  PASS_THROUGH: для каждого пересекаемого промежуточного этажа добавляется транзитный маркер (transit=true)
           с теми же жилами; вертикаль учитывается ровно один раз (RiserSpec.vertical_length_mm)
 
@@ -2870,7 +2901,7 @@ SOLVE(input):
  S7  ПОВОРОТЫ (Bends)
      7.1  bends90(e) := max(e.bends90Count, derived_bends(e)),  derived_bends = число углов полилинии >= 60 градусов
                         + число переходов горизонталь <-> вертикаль
-     7.2  если bends90(e) > 2 и length_mm(e) > long_run_mm (10000) и нет pull_box на ребре -> CONDUIT_BENDS_EXCEEDED
+     7.2  если bends90(e) > 2 и length_mm(e) > long_run_mm (10000) и нет pull_box на ребре -> CONDUIT_MAX_BENDS_EXCEEDED
           (warning, в BOM предлагается протяжная коробка: PULL_BOX_REQUIRED)
 
  S8  ГРУППИРОВКА C_g И ТОКОНЕСУЩАЯ СПОСОБНОСТЬ
@@ -2914,19 +2945,24 @@ SOLVE(input):
      12.4 BLINDS_SHUTTERS: донор мотора != донор поста при общем N -> RCBO_NEUTRAL_CONFLICT
 
  S13 ЛОКАЛЬНЫЕ ИЗОЛЯТОРЫ
-     13.1 для каждой IsolatorClaim i без existing_isolator_node_id и exemption = NONE:
-            watts <= 690  -> FCU_3A_SW ;  watts <= 2990 -> FCU_13A_SW ; иначе DP по ib_ma:
+     13.1 для каждой DbCircuitClaim c с local_isolator i, где i.existing_isolator_node_id = null и i.exemption = NONE:
+            c.watts <= 690  -> FCU_3A_SW ;  c.watts <= 2990 -> FCU_13A_SW ; иначе DP по i.ib_ma:
             ib <= 20000 -> DP_20A ;  ib <= 32000 -> DP_32A ;  иначе DP_45A
             BOM += isolator; INFO LOCAL_ISOLATOR_AUTO_ADDED
      13.2 exemption = WC_FAN_PERM_LIVE_GANG: изолятор не добавляется, проверить наличие клавиши L_perm (иначе LOCAL_ISOLATOR_MISSING)
 
  S14 ЩИТЫ: НАГРУЗКА И БАЛАНС ФАЗ
-     14.1 load(way) := Σ watts * diversity_bps / 10000 по DONOR_CIRCUIT_LOAD_CLAIM; Ib := load * 1000 / 230 [mA]
+     14.1 load(way) := Σ watts * diversity_bps / 10000 по DB_CIRCUIT_CLAIM; Ib := load * 1000 / 230 [mA]
      14.2 Ib > rating * 1000 -> DB_WAY_OVERLOAD (blocking)
      14.3 3P_TPN: BALANCE_PHASES(ways, manualPhaseOverrides) (см. ниже) -> phase per way, imbalance_bps
      14.4 imbalance_bps > thresholds.phase_imbalance_limit_bps -> PHASE_IMBALANCE (warning)
      14.5 SPARE: spare_ways := ceil( used_ways * 2000 / 10000 ) (запас 2000 bps)
      14.6 габарит ниши щита: данные для ручной проверки; ALERT DB_NICHE_SIZE_MANUAL_CHECK (warning) до ручного подтверждения
+     14.7 ENCLOSURE_DIN_CLAIM: для каждого корпуса X (DB или LOCAL_ENCLOSURE) по заявкам c с c.enclosure_node_id = X:
+            used_tenths := Σ c.din_modules_tenths;  cap_tenths := din_modules_capacity(X) * 10
+            used_tenths * (10000 + spare_bps) > cap_tenths * 10000 (spare_bps = 2000) -> ENCLOSURE_DIN_OVERFLOW (blocking)
+            Σ c.dissipation_mw > enclosure_dissipation_limit_mw(X) (Rules Engine) -> ENCLOSURE_DIN_OVERFLOW (blocking)
+            {c.voltage_band} = {BAND_I_ELV, BAND_II_LV} -> ENCLOSURE_DIVIDER_REQUIRED (warning); BOM += перегородка DIN
 
  S15 ШИНЫ DALI / KNX
      15.1 DALI: |devices| <= 64, Σ bus_current_ma <= 250, dV_bus <= 2000 mV, топология: линия или маловетвистое дерево;
@@ -3011,7 +3047,7 @@ SOLVE(input):
                                     v
                     +-------------------------------+
                     |  Shared Graph Bus             |
-                    |  sort(claim_type_rank, floor, |
+                    |  sort(claim_kind_rank, floor, |
                     |       tab_rank, owner, ord)   |
                     |  claims_hash / input_hash     |
                     +---------------+---------------+
@@ -3049,7 +3085,7 @@ SOLVE(input):
 | `TRAY_OVERFLOW` | `ERROR` | Pass 2 / S6.5 | да | Заполнение лотка или короба выше предела |
 | `TRAY_UNDERUTILIZED` | `WARN` | Pass 2 / S6.5 | нет | Магистральный носитель заполнен ниже порога |
 | `EMPTY_TRAY_SPUR` | `WARN` | Pass 2 / S6.5 | нет | Ответвление `Drop Node` без кабелей |
-| `CONDUIT_BENDS_EXCEEDED` | `WARN` | Pass 2 / S7 | нет | Более двух поворотов `90°` на длинном участке без протяжной коробки |
+| `CONDUIT_MAX_BENDS_EXCEEDED` | `WARN` | Pass 2 / S7 | нет | Более двух поворотов `90°` на длинном участке без протяжной коробки |
 | `PULL_BOX_REQUIRED` | `WARN` | Pass 2 / S7.2 | нет | Рекомендация протяжной коробки в BOM |
 | `CG_DERATING_FAIL` | `ERROR` | Pass 2 / S8 | да | `I_z` с учётом $C_a$ и $C_g$ ниже защиты при максимальном сечении |
 | `CG_OUT_OF_TABLE` | `ERROR` | Pass 2 / S8.2 | да | Число цепей вне таблицы $C_g$ |
@@ -3067,6 +3103,7 @@ SOLVE(input):
 | `PHASE_IMBALANCE` | `WARN` | Pass 2 / S14.4 | нет | Небаланс фаз выше порога |
 | `DB_NICHE_SIZE_MANUAL_CHECK` | `WARN` | Pass 2 / S14.6 | нет | Габарит ниши щита требует ручного подтверждения |
 | `OPENING_DK_INHOUSE_OVER_32` | `ERROR` | Pass 1 и S2.1 | да | `DK_INHOUSE` допустим только при `diameter_mm <= 32` |
+| `OPENING_INHOUSE_WALL_NOT_MASONRY` | `ERROR` | Pass 1 и S2.1 | да | `DK_INHOUSE` допустим только при `host_material IN ('REINFORCED_CONCRETE', 'MASONRY_BRICK')` |
 | `OPENING_LINK_MISSING` | `ERROR` | Pass 2 / S1.4 | да | `Wall HRV` или вентилятор без связи `1:1` с `Openings & BWIC` |
 | `LED_DRIVER_CROSS_FLOOR` | `ERROR` | Pass 2 / S2.2 | да | Драйвер не на этаже своей ленты |
 | `LED_HEADROOM_INSUFFICIENT` | `ERROR` | Pass 2 / S2.3 | да | Запас мощности драйвера ниже `2500 bps` |
@@ -3080,7 +3117,10 @@ SOLVE(input):
 | `KNX_PSU_CURRENT` | `ERROR` | Pass 2 / S15.2 | да | $\sum I_{dev} > I_{PSU}$ |
 | `KNX_LENGTH_LIMIT` | `ERROR` | Pass 2 / S15.2 | да | Превышены `350 / 700 / 1000 m` |
 | `KNX_RING_FORBIDDEN` | `ERROR` | Pass 2 / S15.2 | да | Кольцо на шине `KNX` |
-| `ABANDONED_CONDUCTOR_PURGED` | `INFO` | Pass 2 / S4.2 | нет | Жилы `ABANDONED_IN_PLACE` исключены из `pull-list` |
+| `ABANDONED_CONDUCTOR_PURGED` | `INFO` | Pass 2 / S4.2 | нет | Ветвь A: непротянутые жилы `ABANDONED_IN_PLACE` (`PURGED_UNPULLED`) исключены из `pull-list`, `fill` и $C_g$ |
+| `ABANDONED_CONDUCTOR_RETAINED_IN_FILL` | `WARNING` | Pass 2 / S4.2 | нет | Ветвь B: протянутые жилы (`RETAINED_DEAD_ISOLATED`) остаются в `fill`, исключены из $N_{\text{loaded}}$ для $C_g$ |
+| `ENCLOSURE_DIN_OVERFLOW` | `ERROR` | Pass 2 / S14.7 | да | $\sum$ `din_modules_tenths` с резервом `SPARE` или $\sum$ `dissipation_mw` превышают ёмкость корпуса (`DB` / `LOCAL_ENCLOSURE`) |
+| `ENCLOSURE_DIVIDER_REQUIRED` | `WARNING` | Pass 2 / S14.7 | нет | В одном корпусе есть `ENCLOSURE_DIN_CLAIM` с `BAND_I_ELV` и `BAND_II_LV`; перегородка добавлена в BOM |
 | `TAB_IMPORT_VIOLATION` | `ERROR` | CI `arch-lint` | да (сборка) | Импорт соседней вкладки |
 
 Пороговые значения (`phase_imbalance_limit_bps`, `tray_underutilized_bps`, `long_run_mm`, `tray_fill_limit_bps`) читаются из `rules_snapshot` `[CTR-08]` (ключи `solver_thresholds.*`); физические таблицы — из `cy_bs7671.ts` (раздел 12).
@@ -3379,7 +3419,7 @@ export const areaE4Mm2 = (dCmm: number): number => divFloor(dCmm * dCmm * 7854, 
 export const fillBps = (sumAreaE4: number, innerCmm: number): number => divFloor(sumAreaE4 * 10000, areaE4Mm2(innerCmm));
 ```
 
-**Повороты.** Более двух поворотов `90°` на участке длиннее `LONG_RUN_MM` (`10000 mm`) без протяжной коробки → `CONDUIT_BENDS_EXCEEDED`. Два поворота `45°` считаются за один `90°`; перегиб `180°` — за два.
+**Повороты.** Более двух поворотов `90°` на участке длиннее `LONG_RUN_MM` (`10000 mm`) без протяжной коробки → `CONDUIT_MAX_BENDS_EXCEEDED`. Два поворота `45°` считаются за один `90°`; перегиб `180°` — за два.
 
 **Объём коробок для `EXT_RING_10MM`** (`mm³`, принадлежит модулю): площадь внутреннего пространства поста — `70 x 70 mm = 4900 mm²`; глубина `38 + 10 = 48 mm`, каждое кольцо `EXT_RING_10MM` добавляет `10 mm` (`58 / 68 mm`).
 
@@ -3416,7 +3456,7 @@ export const SPARE_WAYS_BPS = 2000 as const;
 
 ### 12.8. Хвосты, запасы и длины (ссылка на раздел 1)
 
-Формулы длин ($L_{raw}$, $L_{eng}$, $L_{bom}$) определены в разделе 1. Типизированные значения читаются из `rules_snapshot` `[CTR-08]` (ключи `tail_lengths_m` и `waste_factors_bps`, в решателе — в `mm` и `bps`); модуль хранит только посевные значения для тестов и начальной миграции `Rules Engine`.
+Формулы длин ($L_{raw}$, $L_{eng}$, $L_{bom}$ — целые `mm`, `l_bom_mm`) определены в разделе 1. Типизированные значения читаются из `rules_snapshot` `[CTR-08]` (ключи `tail_lengths_m` и `waste_factors_bps`, в решателе — в `mm` и `bps`); модуль хранит только посевные значения для тестов и начальной миграции `Rules Engine`.
 
 ```ts
 export interface LengthFormulaConfig {
@@ -3597,6 +3637,7 @@ export type InstallationStage =
 
 export type CostClass = 'MATERIAL_SUPPLY' | 'FIELD_LABOR' | 'ENGINEERING_SERVICE';
 export type CancellationStatus = 'ACTIVE' | 'CANCELLED_PRE_START' | 'ABANDONED_IN_PLACE';
+export type ConductorDisposition = 'ACTIVE_CONDUCTOR' | 'PURGED_UNPULLED' | 'RETAINED_DEAD_ISOLATED';
 
 export type EarthingSystem = 'TT_CYPRUS_EAC' | 'TN_C_S' | 'TN_S';
 export type ElvTopologyPolicy = 'RESIDENTIAL_FLEX' | 'COMMERCIAL_STAR_STRUCTURED';
@@ -3661,7 +3702,8 @@ export type PullStatus = 'PLANNED' | 'PULLED' | 'VERIFIED';
 
 ```ts
 // @contract [CTR-01]
-export type SigningStatus = 'OPEN' | 'SIGNED' | 'SIGNING_LOCKED';
+export type SigningStatus = 'OPEN' | 'QUOTE_APPROVED' | 'SIGNED' | 'SIGNING_LOCKED' | 'CONTRACT_VOID' | 'ARCHIVED';
+export type QuoteVersionStatus = 'DRAFT' | 'SENT' | 'APPROVED' | 'REJECTED' | 'EXPIRED' | 'SUPERSEDED';
 
 export interface ProjectGroup {
   id: string;
@@ -3682,6 +3724,7 @@ export interface ProjectElectricalConfig {
   projectId: string;
   projectGroupId: string | null;           // Clone Project: общий идентификатор группы альтернатив
   signingStatus: SigningStatus;
+  lockedFromStatus: SigningStatus | null;  // заполнен только при signingStatus = 'SIGNING_LOCKED'
   rulesVersionId: string;
   earthingSystem: EarthingSystem;          // по умолчанию 'TT_CYPRUS_EAC'
   elvTopologyPolicy: ElvTopologyPolicy;    // гибкий каскад по этажам (дом) или звезда в серверную (офис)
@@ -3808,6 +3851,7 @@ export interface ComputedWire {
   gaugeMm2: 1.0 | 1.5 | 2.5 | 4.0 | 6.0 | 10.0;
   bsColor: BsColor;
   cancellationStatus: CancellationStatus;  // ABANDONED_IN_PLACE исключает жилу из pull-list
+  conductorDisposition: ConductorDisposition;  // разд. 2.4: PURGED_UNPULLED вне fill и Cg; RETAINED_DEAD_ISOLATED в fill, вне Cg
   transit?: boolean;                       // PASS_THROUGH на промежуточном этаже
   claimId?: string;
 }
@@ -3907,6 +3951,7 @@ export interface DbCircuitWay {
 
 ```ts
 // @contract [CTR-01]
+import { z } from 'zod';
 export type LedDriverKind = 'STRIP_ZONE' | 'STAIRCASE_UNIT';
 export type LedMountingZone = 'CENTRAL_PSU_CABINET' | 'LOCAL_SERVICE_HATCH' | 'FURNITURE_NICHE';
 export type LedControlProtocol =
@@ -3929,15 +3974,30 @@ export interface LedDriverSpec {
 
 export interface StaircaseUnitSpec {
   anchorFloorId: string;                   // нижний (стартовый) этаж марша, без поштучных пинов ступеней
-  stepCount: number;
+  stepCount: number;                       // 2..80 (StaircaseUnitSpecSchema, DDL)
   stepStripLengthMm: number;
+  treadMm: number;
+  riserMm: number;
   wattsPerMeterX10: 48 | 96 | 144 | 192 | 240;
-  distribution: 'FLEX_D16_FAN' | 'TRUNKING_50X50';
+  distribution: 'FLEX_D16_FAN' | 'TRUNKING_50X50_SPINE';
   flexDiameterMm: 16;                      // пучок Ø16 mm flex conduit к каждой ступени
   collectorBoxNodeId?: string;             // коллекторная коробка достаточной площади (вводов >= stepCount + 1)
   sensors: { lowerNodeId?: string; upperNodeId?: string };
   progress: { stepsFlexPulled: number; stepsStripInstalled: number };   // проекция из [CTR-05]
 }
+
+export const StaircaseUnitSpecSchema = z.object({  // валидация карточки Staircase Unit (разд. 5.3)
+  anchorFloorId: z.string().uuid(),
+  stepCount: z.number().int().min(2).max(80),
+  stepStripLengthMm: z.number().int().positive(),
+  treadMm: z.number().int().positive(),
+  riserMm: z.number().int().positive(),
+  wattsPerMeterX10: z.union([z.literal(48), z.literal(96), z.literal(144), z.literal(192), z.literal(240)]),
+  distribution: z.enum(['FLEX_D16_FAN', 'TRUNKING_50X50_SPINE']),
+  flexDiameterMm: z.literal(16),
+  collectorBoxNodeId: z.string().uuid().optional(),
+}).refine(s => s.distribution !== 'FLEX_D16_FAN' || s.collectorBoxNodeId !== undefined,
+          { message: 'STAIR_COLLECTOR_AREA_INSUFFICIENT' });
 
 export interface LedStripZoneSpec {
   circuitLabel: string;                    // '18в', '13', '4'
@@ -4049,9 +4109,11 @@ export interface SavedPreset {
 
 ```ts
 // @contract [CTR-01] [CTR-05]
-export type OpeningKind = 'WALL_HRV' | 'EXTRACT_FAN' | 'RISER_SLEEVE' | 'TRAY_PASS' | 'CONDUIT_PASS' | 'OTHER';
+export type OpeningKind = 'WALL_HRV' | 'EXTRACTOR_FAN' | 'RISER_SLEEVE' | 'CONDUIT_PASSAGE' | 'TRAY_PASSAGE' | 'EXTERIOR_SERVICE_SLEEVE';
 export type OpeningExecutor = 'BUILDER_BWIC' | 'DK_INHOUSE';
-export type OpeningFieldStatus = 'PLANNED' | 'BUILDER_HOLE_READY' | 'DRILLED_BY_DK' | 'VERIFIED';
+export type OpeningHostMaterial = 'REINFORCED_CONCRETE' | 'MASONRY_BRICK' | 'DRYWALL';
+export type OpeningStatus = 'PLANNED' | 'IN_BUILDERS_SCHEDULE' | 'BUILDER_HOLE_READY' | 'HOLE_REJECTED'
+  | 'DK_INHOUSE_PLANNED' | 'DK_INHOUSE_DONE' | 'CANCELLED';
 
 export interface OpeningSpec {
   id: string;
@@ -4061,11 +4123,11 @@ export interface OpeningSpec {
   diameterMm: number;                      // DK_INHOUSE допустим только при <= 32
   heightDatum: OpeningHeightDatum;         // 'CENTER_AXIS_FFL'
   pos: { xPx: number; yPx: number; zCenterM: number };      // ось центра трубы, штамп CL
-  hostMaterial: 'CONCRETE' | 'BRICK' | 'BLOCK' | 'DRYWALL';
+  hostMaterial: OpeningHostMaterial;
   executedBy: OpeningExecutor;             // по умолчанию 'BUILDER_BWIC' (0 центов в смете)
   inhouseSkuId: string | null;             // платный SKU бетон / кирпич при DK_INHOUSE
   linkedNodeId: string | null;             // связь 1:1 с Wall HRV / Extractor Fan
-  fieldStatus: OpeningFieldStatus;         // BUILDER_HOLE_READY — подтверждает Node 2
+  status: OpeningStatus;                   // BUILDER_HOLE_READY — подтверждает Node 2 ([CTR-05])
   cancellationStatus: CancellationStatus;
 }
 
@@ -4146,9 +4208,9 @@ export interface QuoteAdjustment {
 }
 
 // ResourceClaim — дискриминированное объединение Pass 1 (схемы Zod: раздел 11.3)
-export type ClaimType =
-  | 'BOX_VOLUME_CLAIM' | 'DONOR_CIRCUIT_LOAD_CLAIM' | 'CABLE_RUN_CLAIM' | 'OPENING_CLAIM'
-  | 'TRAY_DROP_CLAIM' | 'BUS_DEVICE_CLAIM' | 'ISOLATOR_CLAIM';
+export type ResourceClaimKind =
+  | 'BOX_VOLUME_CLAIM' | 'DB_CIRCUIT_CLAIM' | 'CABLE_RUN_CLAIM' | 'OPENING_CLAIM'
+  | 'BUS_DEVICE_CLAIM' | 'ENCLOSURE_DIN_CLAIM';
 export type { ResourceClaim } from '@dos/claims';
 
 export interface GraphSolveSummary {
@@ -4173,7 +4235,7 @@ export interface GraphSolveSummary {
 1. Каждая таблица: `id uuid primary key default public.gen_uuid_v7()`, `organization_id uuid not null references organizations(id)`, `created_at timestamptz not null default now()`, на изменяемых таблицах — `row_version bigint not null default 1` (увеличивает триггер `fn_bump_row_version`). `ENABLE` + `FORCE ROW LEVEL SECURITY` на каждой таблице, 0-секундный kill-switch — `auth_guard.session_is_live()` в каждой политике `[INV-02]`.
 2. Деньги — `bigint` в `*_cents`, доли — `integer` в `*_bps`, нормы — `integer` в `*_tenths`; типов `numeric` и `float` нет `[INV-01]`. Длины и высоты — целые `mm` (`z_top_m` -> `z_top_mm`, `z_center_m` -> `z_center_mm`, `external_tail_m` -> `external_tail_mm`, `vertical_length_m` -> `vertical_length_mm`).
 3. Таблицы с `*_cents` отделены от инженерных таблиц: `catalog_item_prices`, `catalog_item_costs`, `quote_line_prices`, `quote_line_costs`, `quote_version_totals`, `quote_adjustments`. Роли без права на деньги получают `0 rows` при прямом `SELECT` и работают через `ENGINEERING_VIEW` над таблицами без денег `[INV-04]`.
-4. Внешние ключи на другие узлы запрещены: допустимы только `organizations(id)`, `employees(id)` (`Node 5`) и `projects(id)`. Идентификаторы `Rules Engine` (`rules_version_id`) хранятся как `uuid` без внешнего ключа.
+4. Внешние ключи на другие узлы запрещены: допустимы только `organizations(id)`, `employees(id)` (`Node 5`), `projects(id)` и `rules_versions(id)` (`Rules Engine`). Ссылки `rules_version_id` в `projects`, `graph_solves`, `quote_versions` и `node1_snapshots` — явный `REFERENCES public.rules_versions(id) ON DELETE RESTRICT`: активированная версия правил неизменяема и не удаляется `[INV-03]`.
 5. Предполагаются функции общего блока `auth_guard` базовой миграции: `auth_guard.current_org_id()`, `auth_guard.has_perm(text)`, `auth_guard.session_is_live()`.
 
 Ключи прав `auth_guard.has_perm()`, используемые `Node 1`:
@@ -4226,13 +4288,13 @@ create or replace function public.fn_backboxes_valid(b jsonb) returns boolean la
        or (e->>'effectiveDepthMm')::int is distinct from 48 + 10 * (e->>'extRingsCount')::int));
 $$;
 
--- Перечисления (Node 1 — дом словарей стадий, cost_class и cancellation_status)
-create type installation_stage as enum ('STAGE_1_BOXES','STAGE_2_CONTAINMENT','STAGE_3_CABLING',
-  'STAGE_4_DB_ENCLOSURES','STAGE_5_SECOND_FIX','STAGE_6_TESTING_EAC');
-create type cost_class as enum ('MATERIAL_SUPPLY','FIELD_LABOR','ENGINEERING_SERVICE');
-create type cancellation_status as enum ('ACTIVE','CANCELLED_PRE_START','ABANDONED_IN_PLACE');
+-- Перечисления Node 1. Общие ENUM узлов объявлены один раз в преамбуле 00_MASTER_CONTEXT §4.3:
+-- Shared ENUM installation_stage declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM cost_class declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM cancellation_status declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM conductor_disposition declared in 00_MASTER_CONTEXT §4.3
 create type height_datum as enum ('TOP_OF_BOX_FFL','CENTER_AXIS_FFL');
-create type project_signing_status as enum ('OPEN','SIGNED','SIGNING_LOCKED');
+create type project_signing_status as enum ('OPEN','QUOTE_APPROVED','SIGNED','SIGNING_LOCKED','CONTRACT_VOID','ARCHIVED');
 create type earthing_system as enum ('TT_CYPRUS_EAC','TN_C_S','TN_S');
 create type elv_topology_policy as enum ('RESIDENTIAL_FLEX','COMMERCIAL_STAR_STRUCTURED');
 create type plan_color_mode as enum ('BY_SYSTEM','BY_HEIGHT_TOP_Z','BY_DB_CIRCUIT');
@@ -4249,10 +4311,11 @@ create type plan_node_kind as enum (
   'SWITCH_POST','LIGHT_GROUP','LED_DRIVER_UNIT','LED_STRIP_ZONE','SOCKET_OUTLET','LOCAL_ISOLATOR','FIXED_APPLIANCE',
   'WC_EXTRACTOR_FAN','SHUTTER_MOTOR','AC_INDOOR','AC_WALL_PANEL','WALL_RECUPERATOR','UFH_THERMOSTAT','ELV_ENDPOINT',
   'LOCAL_ENCLOSURE','STAIRCASE_UNIT','UFH_MANIFOLD','BUS_DEVICE','NETWORK_HUB','PULL_BOX','DB_ANCHOR');
-create type opening_kind as enum ('WALL_HRV','EXTRACT_FAN','RISER_SLEEVE','TRAY_PASS','CONDUIT_PASS','OTHER');
+create type opening_kind as enum ('WALL_HRV','EXTRACTOR_FAN','RISER_SLEEVE','CONDUIT_PASSAGE','TRAY_PASSAGE','EXTERIOR_SERVICE_SLEEVE');
 create type opening_executor as enum ('BUILDER_BWIC','DK_INHOUSE');
-create type opening_field_status as enum ('PLANNED','BUILDER_HOLE_READY','DRILLED_BY_DK','VERIFIED');
-create type opening_host_material as enum ('CONCRETE','BRICK','BLOCK','DRYWALL');
+create type opening_status as enum ('PLANNED','IN_BUILDERS_SCHEDULE','BUILDER_HOLE_READY','HOLE_REJECTED',
+  'DK_INHOUSE_PLANNED','DK_INHOUSE_DONE','CANCELLED');
+create type opening_host_material as enum ('REINFORCED_CONCRETE','MASONRY_BRICK','DRYWALL');
 create type led_driver_kind as enum ('STRIP_ZONE','STAIRCASE_UNIT');
 create type led_mounting_zone as enum ('CENTRAL_PSU_CABINET','LOCAL_SERVICE_HATCH','FURNITURE_NICHE');
 create type led_control_protocol as enum ('SWITCHED_230V','PHASE_CUT_TRIAC','DALI_DT6_DT8','PWM_DC_CONTROLLER','STAIR_CASCADE_SENSOR');
@@ -4260,14 +4323,14 @@ create type conduit_layer as enum ('FLOOR_RED','CEILING_BLUE');
 create type conduit_material as enum ('FLEX_CORRUGATED','RIGID_PVC');
 create type conduit_category as enum ('POWER_230V','LED_DC_LOW_VOLT','ELV_DATA','SELV_KNX','DALI_BUS','AC_PANEL_DEDICATED','UFH_SENSOR');
 create type cable_class as enum ('LV_POWER','SELV_ELV');
-create type wire_role as enum ('PERM_LIVE','NEUTRAL','CPC_EARTH','SWITCHED_LIVE','STRAPPER_2W','PUSH_SIGNAL','MOTOR_DIR','LED_DC_FEED','BUS_PAIR');
-create type bs_color as enum ('BROWN','BLACK_SLEEVED_BROWN','GREY_SLEEVED_BROWN','BLUE','GREEN_YELLOW','DC_RED_BLACK');
-create type pull_status as enum ('PLANNED','PULLED','VERIFIED');
+-- Shared ENUM wire_role declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM bs_color declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM pull_status declared in 00_MASTER_CONTEXT §4.3
 create type bus_kind as enum ('DALI','KNX');
-create type claim_type as enum ('BOX_VOLUME_CLAIM','OPENING_CLAIM','TRAY_DROP_CLAIM','BUS_DEVICE_CLAIM',
-  'DONOR_CIRCUIT_LOAD_CLAIM','ISOLATOR_CLAIM','CABLE_RUN_CLAIM');
+create type resource_claim_kind as enum ('BOX_VOLUME_CLAIM','DB_CIRCUIT_CLAIM','CABLE_RUN_CLAIM','OPENING_CLAIM',
+  'BUS_DEVICE_CLAIM','ENCLOSURE_DIN_CLAIM');
 create type solve_status as enum ('OK','WARN','BLOCKED');
-create type quote_version_status as enum ('DRAFT','APPROVED');
+create type quote_version_status as enum ('DRAFT','SENT','APPROVED','REJECTED','EXPIRED','SUPERSEDED');
 create type adjustment_kind as enum ('DIRECTOR_DISCOUNT');
 create type snapshot_kind as enum ('TASK_PROJECTION','BUDGET_ALLOCATION','BILLING');   -- [CTR-01] [CTR-02] [CTR-03]
 ```
@@ -4295,13 +4358,16 @@ create table projects (
   name text not null,
   client_display_name text not null,
   signing_status project_signing_status not null default 'OPEN',
+  locked_from_status project_signing_status,               -- статус до SIGNING_LOCKED (разд. 1.5)
+  field_work_started_at timestamptz,                       -- из [CTR-05]: первая задача вошла в IN_PROGRESS
+  contract_void_reason text,
   regulatory_profile_id text not null default 'CY_BS7671',
   earthing_system earthing_system not null default 'TT_CYPRUS_EAC',
   elv_topology_policy elv_topology_policy not null default 'RESIDENTIAL_FLEX',
   plan_color_mode plan_color_mode not null default 'BY_SYSTEM',
   backbox_height_datum height_datum not null default 'TOP_OF_BOX_FFL' check (backbox_height_datum = 'TOP_OF_BOX_FFL'),
   opening_height_datum height_datum not null default 'CENTER_AXIS_FFL' check (opening_height_datum = 'CENTER_AXIS_FFL'),
-  rules_version_id uuid not null,                          -- слепок [CTR-08], без внешнего ключа
+  rules_version_id uuid not null references public.rules_versions(id) on delete restrict,   -- слепок [CTR-08]
   length_formula jsonb not null,                           -- LengthFormulaConfig (раздел 12.8)
   standard_socket_top_mm integer not null default 350 check (standard_socket_top_mm between 0 and 1250),
   standard_switch_top_mm integer not null default 1000 check (standard_switch_top_mm between 0 and 1750),
@@ -4309,7 +4375,11 @@ create table projects (
   created_at timestamptz not null default now(),
   row_version bigint not null default 1,
   unique (organization_id, code),
-  check (signing_status <> 'SIGNING_LOCKED' or project_group_id is not null)
+  check (signing_status <> 'SIGNING_LOCKED' or project_group_id is not null),
+  check ((signing_status = 'SIGNING_LOCKED' and locked_from_status is not null)
+      or (signing_status <> 'SIGNING_LOCKED' and locked_from_status is null)),
+  check (locked_from_status is null or locked_from_status in ('OPEN','QUOTE_APPROVED')),
+  check (signing_status <> 'CONTRACT_VOID' or length(btrim(contract_void_reason)) >= 3)
 );
 alter table project_groups add constraint fk_project_groups_signed
   foreign key (signed_project_id) references projects(id) deferrable initially deferred;
@@ -4327,8 +4397,8 @@ create table floors (
   name text not null,
   pdf_page_ref integer not null check (pdf_page_ref >= 0),
   raster_dpi smallint not null default 150 check (raster_dpi in (150, 300)),
-  scale_milli_px_per_m integer not null check (scale_milli_px_per_m > 0),   -- scalePxPerMeter * 1000
-  scale_calibration jsonb not null,                        -- { p1Px, p2Px, knownDistanceMm }
+  scale_milli_px_per_m integer not null check (scale_milli_px_per_m > 0),   -- scalePxPerMeter * 1000; копия последней floor_calibrations
+  scale_calibration jsonb not null,                        -- { p1Px, p2Px, knownDistanceMm } последней floor_calibrations
   default_ceiling_height_mm integer not null check (default_ceiling_height_mm between 1800 and 8000),
   external_tail_mm integer not null default 0 check (external_tail_mm >= 0),
   enabled_modules text[] not null default '{}' check (enabled_modules <@ array['SMART_RELAY','DALI','KNX']),
@@ -4337,6 +4407,27 @@ create table floors (
   unique (project_id, floor_index),
   unique (id, project_id)
 );
+
+-- @invariant [INV-01] [INV-02] [INV-03]
+-- Калибровка масштаба по двум точкам (разд. 1.3): append-only, повторная калибровка — новая строка
+create table floor_calibrations (
+  id uuid primary key default public.gen_uuid_v7(),
+  organization_id uuid not null references organizations(id),
+  project_id uuid not null references projects(id) on delete cascade,
+  floor_id uuid not null,
+  point_a_x_px integer not null check (point_a_x_px >= 0),
+  point_a_y_px integer not null check (point_a_y_px >= 0),
+  point_b_x_px integer not null check (point_b_x_px >= 0),
+  point_b_y_px integer not null check (point_b_y_px >= 0),
+  measured_distance_mm integer not null check (measured_distance_mm > 0),
+  px_per_meter_micros bigint not null check (px_per_meter_micros > 0),   -- scalePxPerMeter * 1 000 000
+  calibrated_by uuid not null references employees(id),
+  calibrated_at timestamptz not null default now(),
+  created_at timestamptz not null default now(),
+  foreign key (floor_id, project_id) references floors (id, project_id) on delete cascade,
+  check (point_a_x_px <> point_b_x_px or point_a_y_px <> point_b_y_px)
+);
+create index ix_floor_calibrations_floor on floor_calibrations (floor_id, calibrated_at desc);
 
 create table rooms (
   id uuid primary key default public.gen_uuid_v7(),
@@ -4363,7 +4454,7 @@ create table catalog_items (
   name text not null,
   cost_class cost_class not null,
   stage installation_stage,
-  work_category text not null default '',
+  catalog_sub_group text,                                   -- только фильтр UI; изоляция 2. Motivation — по stage
   uom catalog_uom not null default 'PCS',
   norm_minutes_tenths integer not null default 0 check (norm_minutes_tenths >= 0),
   client_supplied boolean not null default false,          -- вариант SKU «поставка заказчика»
@@ -4376,7 +4467,6 @@ create table catalog_items (
   unique (id, client_supplied, cost_class),
   check (cost_class = 'ENGINEERING_SERVICE' or stage is not null),
   check (cost_class = 'FIELD_LABOR' or norm_minutes_tenths = 0),
-  check (cost_class <> 'FIELD_LABOR' or length(btrim(work_category)) > 0),
   check (sku_code <> 'ESTIMATION_FEE_SKU' or cost_class = 'ENGINEERING_SERVICE'),
   check (not client_supplied or cost_class = 'MATERIAL_SUPPLY'),
   check (not client_supplied or warranty_clause_key is not null)
@@ -4495,9 +4585,9 @@ create table distribution_boards (
   spd_connection text check (spd_connection in ('3+1','4+0')),
   spd_backup_mcb_a smallint check (spd_backup_mcb_a in (32,40,63)),
   height_datum height_datum not null default 'TOP_OF_BOX_FFL' check (height_datum = 'TOP_OF_BOX_FFL'),
-  z_top_mm integer not null check (z_top_mm between 0 and 3000),
-  z_band smallint generated always as (case when z_top_mm <= 475 then 1 when z_top_mm <= 875 then 2
-                                            when z_top_mm <= 1300 then 3 when z_top_mm <= 1775 then 4 else 5 end) stored,
+  z_top_mm integer not null check (z_top_mm between 0 and 8000),
+  z_band smallint generated always as (case when z_top_mm < 475 then 1 when z_top_mm < 875 then 2
+                                            when z_top_mm < 1300 then 3 when z_top_mm < 1775 then 4 else 5 end) stored,
   niche_width_mm integer, niche_height_mm integer, niche_depth_mm integer,   -- ручной контроль габарита ниши
   niche_confirmed_by uuid references employees(id),
   din_smart_modules jsonb not null default '[]',
@@ -4555,8 +4645,8 @@ create table plan_nodes (
   pos_x_px integer not null, pos_y_px integer not null,
   height_datum height_datum not null default 'TOP_OF_BOX_FFL' check (height_datum = 'TOP_OF_BOX_FFL'),
   z_top_mm integer not null check (z_top_mm between 0 and 8000),
-  z_band smallint generated always as (case when z_top_mm <= 475 then 1 when z_top_mm <= 875 then 2
-                                            when z_top_mm <= 1300 then 3 when z_top_mm <= 1775 then 4 else 5 end) stored,
+  z_band smallint generated always as (case when z_top_mm < 475 then 1 when z_top_mm < 875 then 2
+                                            when z_top_mm < 1300 then 3 when z_top_mm < 1775 then 4 else 5 end) stored,
   external_tail_mm integer check (external_tail_mm >= 0),   -- граничный пин
   db_id uuid references distribution_boards(id),
   db_way_id uuid references db_ways(id),
@@ -4567,6 +4657,7 @@ create table plan_nodes (
   load_spec jsonb,
   network_hub_spec jsonb,
   cancellation_status cancellation_status not null default 'ACTIVE',
+  routing_state text not null default 'ROUTED' check (routing_state in ('ROUTED','UNROUTED')),   -- UNROUTED после Purge Domain (разд. 1.5)
   created_at timestamptz not null default now(),
   row_version bigint not null default 1,
   unique (id, project_id),
@@ -4637,8 +4728,10 @@ create table staircase_units (
   driver_kind led_driver_kind not null default 'STAIRCASE_UNIT' check (driver_kind = 'STAIRCASE_UNIT'),
   step_count smallint not null check (step_count between 2 and 80),
   step_strip_length_mm integer not null check (step_strip_length_mm > 0),
+  tread_mm integer not null check (tread_mm > 0),
+  riser_mm integer not null check (riser_mm > 0),
   watts_per_meter_x10 smallint not null check (watts_per_meter_x10 in (48,96,144,192,240)),
-  distribution text not null check (distribution in ('FLEX_D16_FAN','TRUNKING_50X50')),
+  distribution text not null check (distribution in ('FLEX_D16_FAN','TRUNKING_50X50_SPINE')),
   flex_diameter_mm smallint not null default 16 check (flex_diameter_mm = 16),
   collector_box_node_id uuid references plan_nodes(id),
   lower_sensor_node_id uuid references plan_nodes(id),
@@ -4660,7 +4753,7 @@ create table graph_solves (
   input_hash text not null check (input_hash ~ '^[0-9a-f]{64}$'),
   output_hash text not null check (output_hash ~ '^[0-9a-f]{64}$'),
   solver_version text not null,
-  rules_version_id uuid not null,
+  rules_version_id uuid not null references public.rules_versions(id) on delete restrict,
   status solve_status not null,
   alerts jsonb not null default '[]' check (jsonb_typeof(alerts) = 'array'),
   outputs jsonb not null,                                   -- computed_edges, computed_wires, boxes, boards, bus_segments, isolators, bom, explain_index
@@ -4677,13 +4770,18 @@ create table resource_claims (
   project_id uuid not null references projects(id),
   solve_id uuid not null references graph_solves(id),
   claim_id text not null check (claim_id ~ '^CLM-[0-9A-HJKMNP-TV-Z]{26}$'),
-  claim_type claim_type not null,
+  claim_kind resource_claim_kind not null,
   tab claim_tab_key not null,
   owner_entity_id uuid not null,
   floor_id uuid not null,
   ordinal integer not null check (ordinal >= 0),
   cancellation_status cancellation_status not null default 'ACTIVE',
-  payload jsonb not null check (payload->>'claim_type' = claim_type::text),
+  payload jsonb not null check (payload->>'claim_kind' = claim_kind::text),
+  -- ENCLOSURE_DIN_CLAIM: обязательные поля паспорта аппарата на рейке
+  check (claim_kind <> 'ENCLOSURE_DIN_CLAIM' or (
+         payload ? 'enclosure_node_id' and (payload->>'din_modules_tenths')::int > 0
+         and (payload->>'dissipation_mw')::int >= 0
+         and (payload->>'voltage_band') in ('BAND_I_ELV','BAND_II_LV'))),
   claim_hash text not null check (claim_hash ~ '^[0-9a-f]{64}$'),
   created_at timestamptz not null default now(),
   unique (solve_id, claim_id)
@@ -4721,23 +4819,23 @@ create table openings (
   diameter_mm integer not null check (diameter_mm > 0),
   height_datum height_datum not null default 'CENTER_AXIS_FFL' check (height_datum = 'CENTER_AXIS_FFL'),
   z_center_mm integer not null check (z_center_mm between 0 and 8000),
-  z_band smallint generated always as (case when z_center_mm <= 475 then 1 when z_center_mm <= 875 then 2
-                                            when z_center_mm <= 1300 then 3 when z_center_mm <= 1775 then 4 else 5 end) stored,
+  z_band smallint generated always as (case when z_center_mm < 475 then 1 when z_center_mm < 875 then 2
+                                            when z_center_mm < 1300 then 3 when z_center_mm < 1775 then 4 else 5 end) stored,
   pos_x_px integer not null, pos_y_px integer not null,
   host_material opening_host_material not null,
   executed_by opening_executor not null default 'BUILDER_BWIC',
   inhouse_sku_id uuid references catalog_items(id),         -- платный SKU при DK_INHOUSE
   linked_node_id uuid references plan_nodes(id),            -- связь 1:1 с Wall HRV / Extractor Fan
-  field_status opening_field_status not null default 'PLANNED',   -- [CTR-05]
+  status opening_status not null default 'PLANNED',         -- FSM разд. 4.3; BUILDER_HOLE_READY из [CTR-05]
   cancellation_status cancellation_status not null default 'ACTIVE',
   created_at timestamptz not null default now(),
   row_version bigint not null default 1,
-  -- собственное сверление строго до 32 mm включительно
-  check (executed_by <> 'DK_INHOUSE' or diameter_mm <= 32),
+  -- собственное сверление строго до 32 mm включительно и только в бетоне / кирпиче (не DRYWALL)
+  check (executed_by <> 'DK_INHOUSE' or (diameter_mm <= 32 and host_material in ('REINFORCED_CONCRETE','MASONRY_BRICK'))),
   check ((executed_by = 'DK_INHOUSE') = (inhouse_sku_id is not null)),
-  check (kind not in ('WALL_HRV','EXTRACT_FAN') or linked_node_id is not null),
-  check (field_status <> 'BUILDER_HOLE_READY' or executed_by = 'BUILDER_BWIC'),
-  check (field_status <> 'DRILLED_BY_DK' or executed_by = 'DK_INHOUSE')
+  check (kind not in ('WALL_HRV','EXTRACTOR_FAN') or linked_node_id is not null),
+  check (status not in ('IN_BUILDERS_SCHEDULE','BUILDER_HOLE_READY','HOLE_REJECTED') or executed_by = 'BUILDER_BWIC'),
+  check (status not in ('DK_INHOUSE_PLANNED','DK_INHOUSE_DONE') or executed_by = 'DK_INHOUSE')
 );
 create unique index uq_openings_linked_node on openings (linked_node_id) where linked_node_id is not null;
 
@@ -4816,9 +4914,12 @@ create table conduit_wires (
   transit boolean not null default false,                   -- PASS_THROUGH на промежуточном этаже
   claim_id text,
   cancellation_status cancellation_status not null default 'ACTIVE',
+  conductor_disposition public.conductor_disposition not null default 'ACTIVE_CONDUCTOR',   -- разд. 2.4, Pass 2 S4.2
   created_at timestamptz not null default now(),
   row_version bigint not null default 1,
-  check (role <> 'NEUTRAL' or db_way_id is not null)        -- нуль всегда привязан к своей цепи RCBO
+  check (role <> 'NEUTRAL' or db_way_id is not null),       -- нуль всегда привязан к своей цепи RCBO
+  check ((cancellation_status = 'ACTIVE') = (conductor_disposition = 'ACTIVE_CONDUCTOR')),
+  check (cancellation_status <> 'CANCELLED_PRE_START' or conductor_disposition = 'PURGED_UNPULLED')
 );
 
 -- Шины DALI / KNX (результат Pass 2, шаг S15)
@@ -4847,7 +4948,7 @@ create index ix_node1_project_floor on plan_nodes (project_id, floor_id);
 create index ix_conduit_edges_project on conduit_edges (project_id, floor_id);
 create index ix_conduit_wires_edge on conduit_wires (conduit_edge_id);
 create index ix_conduit_wires_active on conduit_wires (conduit_edge_id) where cancellation_status = 'ACTIVE';
-create index ix_resource_claims_solve on resource_claims (solve_id, claim_type);
+create index ix_resource_claims_solve on resource_claims (solve_id, claim_kind);
 create index ix_graph_solves_project on graph_solves (project_id, created_at desc);
 ```
 
@@ -4873,7 +4974,7 @@ create table quote_versions (
   quote_id uuid not null references quotes(id),
   version_no integer not null check (version_no >= 1),
   status quote_version_status not null default 'DRAFT',
-  rules_version_id uuid not null,                           -- [CTR-08], без внешнего ключа
+  rules_version_id uuid not null references public.rules_versions(id) on delete restrict,   -- [CTR-08]
   graph_solve_id uuid references graph_solves(id),
   snapshot_schema_version integer not null default 1,
   total_modular_gangs integer not null default 0 check (total_modular_gangs >= 0),   -- Total Modular Gangs / Accessories: N pcs
@@ -4885,10 +4986,11 @@ create table quote_versions (
   created_at timestamptz not null default now(),
   row_version bigint not null default 1,
   unique (quote_id, version_no),
-  check ((status = 'APPROVED') = (frozen_at is not null)),
-  check (status <> 'APPROVED' or (graph_solve_id is not null and snapshot_hash is not null and frozen_by is not null))
+  check ((status = 'DRAFT' and frozen_at is null) or (status <> 'DRAFT' and frozen_at is not null)),
+  check (status = 'DRAFT' or (graph_solve_id is not null and snapshot_hash is not null and frozen_by is not null))
 );
--- одновременно существует не более одного черновика на смету
+-- одновременно существует не более одного черновика на смету; предыдущая SENT-версия получает SUPERSEDED
+-- в trg_quote_versions_sign_on_approval при отправке v(N+1)
 create unique index uq_quote_versions_one_draft on quote_versions (quote_id) where status = 'DRAFT';
 
 -- @invariant [INV-01] [INV-04]
@@ -4913,7 +5015,7 @@ create table quote_lines (
   line_no integer not null check (line_no >= 1),
   stage installation_stage,
   cost_class cost_class not null,
-  work_category text not null default '',
+  catalog_sub_group text,                                   -- только фильтр UI; изоляция 2. Motivation — по stage
   catalog_item_id uuid references catalog_items(id),
   point_assembly_id uuid references point_assemblies(id),
   sku_code text not null,
@@ -4934,7 +5036,6 @@ create table quote_lines (
   unique (id, client_supplied, cost_class),
   check (cost_class = 'ENGINEERING_SERVICE' or stage is not null),
   check (cost_class = 'FIELD_LABOR' or norm_minutes_tenths = 0),
-  check (cost_class <> 'FIELD_LABOR' or length(btrim(work_category)) > 0),
   check (not is_manual or cost_class = 'FIELD_LABOR'),
   check (not client_supplied or cost_class = 'MATERIAL_SUPPLY'),
   check (catalog_item_id is null or point_assembly_id is null)
@@ -4993,7 +5094,7 @@ create table node1_snapshots (
   quote_version_id uuid not null references quote_versions(id),
   kind snapshot_kind not null,
   snapshot_schema_version integer not null default 1,
-  rules_version_id uuid not null,
+  rules_version_id uuid not null references public.rules_versions(id) on delete restrict,
   payload jsonb not null,
   payload_hash text not null check (payload_hash ~ '^[0-9a-f]{64}$'),
   supersedes_snapshot_id uuid references node1_snapshots(id),
@@ -5012,10 +5113,11 @@ create unique index uq_node1_snapshots_current on node1_snapshots (quote_version
 create or replace function public.fn_quote_versions_approve_gate() returns trigger language plpgsql as $$
 declare s solve_status;
 begin
-  if old.status = 'DRAFT' and new.status = 'APPROVED' then
+  -- Historical Freeze: выход из DRAFT (DRAFT -> SENT или DRAFT -> APPROVED)
+  if old.status = 'DRAFT' and new.status in ('SENT','APPROVED') then
     select status into s from graph_solves where id = new.graph_solve_id;
     if s is null or s = 'BLOCKED' then
-      raise exception 'QuoteApprovalBlocked: graph_solves.status must be OK or WARN' using errcode = 'P0001';
+      raise exception 'QuoteFreezeBlocked: graph_solves.status must be OK or WARN' using errcode = 'P0001';
     end if;
     new.frozen_at := now();
   end if;
@@ -5026,10 +5128,20 @@ create trigger trg_quote_versions_approve_gate before update on quote_versions
 
 create or replace function public.fn_quote_versions_immutable() returns trigger language plpgsql as $$
 begin
-  if old.status = 'APPROVED' then
-    raise exception 'HistoricalFreezeError: quote_versions % is APPROVED', old.id using errcode = 'P0001';
+  if old.status = 'DRAFT' then
+    if tg_op = 'DELETE' then return old; end if;
+    if new.status not in ('DRAFT','SENT','APPROVED') then
+      raise exception 'QuoteTransitionError: DRAFT -> % is not allowed', new.status using errcode = 'P0001';
+    end if;
+    return new;
   end if;
-  if tg_op = 'DELETE' then return old; end if;
+  -- замороженная версия: разрешена только смена status из SENT
+  if tg_op = 'DELETE'
+     or old.status <> 'SENT'
+     or new.status not in ('APPROVED','REJECTED','EXPIRED','SUPERSEDED')
+     or (to_jsonb(new) - 'status' - 'row_version') is distinct from (to_jsonb(old) - 'status' - 'row_version') then
+    raise exception 'HistoricalFreezeError: quote_versions % is frozen (%)', old.id, old.status using errcode = 'P0001';
+  end if;
   return new;
 end $$;
 create trigger trg_quote_versions_immutable before update or delete on quote_versions
@@ -5039,8 +5151,8 @@ create trigger trg_quote_versions_immutable before update or delete on quote_ver
 create or replace function public.fn_guard_version_child() returns trigger language plpgsql as $$
 declare v_id uuid := (case when tg_op = 'DELETE' then to_jsonb(old) else to_jsonb(new) end ->> 'quote_version_id')::uuid;
 begin
-  if exists (select 1 from quote_versions where id = v_id and status = 'APPROVED') then
-    raise exception 'HistoricalFreezeError: % belongs to an APPROVED quote version', tg_table_name using errcode = 'P0001';
+  if exists (select 1 from quote_versions where id = v_id and status <> 'DRAFT') then
+    raise exception 'HistoricalFreezeError: % belongs to a frozen quote version', tg_table_name using errcode = 'P0001';
   end if;
   if tg_op = 'DELETE' then return old; end if;
   return new;
@@ -5049,8 +5161,8 @@ create or replace function public.fn_guard_line_child() returns trigger language
 declare l_id uuid := (case when tg_op = 'DELETE' then to_jsonb(old) else to_jsonb(new) end ->> 'quote_line_id')::uuid;
 begin
   if exists (select 1 from quote_lines l join quote_versions v on v.id = l.quote_version_id
-             where l.id = l_id and v.status = 'APPROVED') then
-    raise exception 'HistoricalFreezeError: % belongs to an APPROVED quote version', tg_table_name using errcode = 'P0001';
+             where l.id = l_id and v.status <> 'DRAFT') then
+    raise exception 'HistoricalFreezeError: % belongs to a frozen quote version', tg_table_name using errcode = 'P0001';
   end if;
   if tg_op = 'DELETE' then return old; end if;
   return new;
@@ -5084,14 +5196,35 @@ create trigger trg_graph_solves_immutable before update or delete on graph_solve
   for each row execute function public.fn_forbid_mutation();
 create trigger trg_resource_claims_immutable before update or delete on resource_claims
   for each row execute function public.fn_forbid_mutation();
+create trigger trg_floor_calibrations_immutable before update or delete on floor_calibrations
+  for each row execute function public.fn_forbid_mutation();
 
--- Взаимное исключение подписания проектов одной группы альтернатив
+-- Взаимное исключение подписания проектов одной группы альтернатив (разд. 1.5)
 create or replace function public.fn_projects_signing_lock() returns trigger language plpgsql as $$
 declare g project_groups%rowtype;
 begin
-  if new.signing_status = 'SIGNED' and old.signing_status is distinct from 'SIGNED' then
-    if old.signing_status = 'SIGNING_LOCKED' then
-      raise exception 'SigningLockedError: project % is locked by a signed sibling', old.id using errcode = 'P0001';
+  if new.signing_status is not distinct from old.signing_status then return new; end if;
+  if old.signing_status = 'ARCHIVED' then
+    raise exception 'SigningTransitionError: ARCHIVED is final' using errcode = 'P0001';
+  elsif old.signing_status = 'CONTRACT_VOID' and new.signing_status <> 'ARCHIVED' then
+    raise exception 'SigningTransitionError: CONTRACT_VOID -> % is not allowed', new.signing_status using errcode = 'P0001';
+  end if;
+
+  if old.signing_status = 'SIGNING_LOCKED' and new.signing_status in ('OPEN','QUOTE_APPROVED') then
+    if current_setting('dos.group_unlock', true) is distinct from 'on'          -- только из T8 соседа
+       or new.signing_status is distinct from old.locked_from_status then
+      raise exception 'SigningLockedError: unlock only via SIGNED -> CONTRACT_VOID' using errcode = 'P0001';
+    end if;
+    return new;
+  end if;
+
+  if new.signing_status = 'QUOTE_APPROVED' then                  -- T2: промежуточный шаг транзакции утверждения
+    if old.signing_status <> 'OPEN' then
+      raise exception 'SigningLockedError: project % is %', old.id, old.signing_status using errcode = 'P0001';
+    end if;
+  elsif new.signing_status = 'SIGNED' then                       -- T3
+    if old.signing_status <> 'QUOTE_APPROVED' then
+      raise exception 'SigningLockedError: SIGNED requires QUOTE_APPROVED, got %', old.signing_status using errcode = 'P0001';
     end if;
     if new.project_group_id is not null then
       select * into g from project_groups where id = new.project_group_id for update;
@@ -5099,28 +5232,104 @@ begin
         raise exception 'SigningLockedError: group % already has a signed project', g.id using errcode = 'P0001';
       end if;
       update project_groups set signed_project_id = new.id where id = g.id;
-      update projects set signing_status = 'SIGNING_LOCKED'
+      update projects set locked_from_status = signing_status, signing_status = 'SIGNING_LOCKED'   -- T5
        where project_group_id = g.id and id <> new.id and signing_status = 'OPEN';
     end if;
-  elsif old.signing_status = 'SIGNED' and new.signing_status <> 'SIGNED' then
-    raise exception 'SigningLockedError: a signed project is final' using errcode = 'P0001';
-  elsif old.signing_status = 'SIGNING_LOCKED' and new.signing_status <> 'SIGNING_LOCKED' then
-    raise exception 'SigningLockedError: a locked project cannot change signing status' using errcode = 'P0001';
+  elsif new.signing_status = 'SIGNING_LOCKED' then               -- T5 только из триггера соседа
+    if old.signing_status <> 'OPEN' or new.locked_from_status is distinct from old.signing_status then
+      raise exception 'SigningLockedError: invalid lock of project %', old.id using errcode = 'P0001';
+    end if;
+  elsif new.signing_status = 'CONTRACT_VOID' then                -- T8: единственное снятие блокировки группы
+    if old.signing_status <> 'SIGNED' then
+      raise exception 'SigningTransitionError: CONTRACT_VOID requires SIGNED' using errcode = 'P0001';
+    end if;
+    if not auth_guard.has_perm('quote.sign') then
+      raise exception 'ContractVoidForbidden: DIRECTOR only' using errcode = '42501';
+    end if;
+    if old.field_work_started_at is not null then
+      raise exception 'CONTRACT_VOID_AFTER_FIELD_START: field work started at %', old.field_work_started_at using errcode = 'P0001';
+    end if;
+    if new.project_group_id is not null then
+      update project_groups set signed_project_id = null where id = new.project_group_id;
+      perform set_config('dos.group_unlock', 'on', true);
+      update projects set signing_status = locked_from_status, locked_from_status = null
+       where project_group_id = new.project_group_id and id <> new.id and signing_status = 'SIGNING_LOCKED';
+      perform set_config('dos.group_unlock', 'off', true);
+    end if;
+  elsif new.signing_status = 'ARCHIVED' then                     -- T9
+    if old.signing_status in ('SIGNED','QUOTE_APPROVED') then
+      raise exception 'SigningTransitionError: % cannot be archived', old.signing_status using errcode = 'P0001';
+    end if;
+    new.locked_from_status := null;
+  else
+    raise exception 'SigningTransitionError: % -> % is not allowed', old.signing_status, new.signing_status using errcode = 'P0001';
   end if;
   return new;
 end $$;
 create trigger trg_projects_signing_lock before update of signing_status on projects
   for each row execute function public.fn_projects_signing_lock();
 
--- Отмена узла: ABANDONED_IN_PLACE / CANCELLED_PRE_START немедленно исключает его жилы из общих pull-list
+-- QUOTE_APPROVED существует только внутри транзакции утверждения (T2 -> T3)
+create or replace function public.fn_projects_no_dangling_quote_approved() returns trigger language plpgsql as $$
+begin
+  if exists (select 1 from projects where id = new.id and signing_status = 'QUOTE_APPROVED') then
+    raise exception 'SigningTransitionError: project % committed in QUOTE_APPROVED', new.id using errcode = 'P0001';
+  end if;
+  return null;
+end $$;
+create constraint trigger trg_projects_no_dangling_quote_approved after insert or update of signing_status on projects
+  deferrable initially deferred for each row execute function public.fn_projects_no_dangling_quote_approved();
+
+-- [CTR-02]: утверждение версии (SENT -> APPROVED или DRAFT -> APPROVED) подписывает проект и блокирует группу
+create or replace function public.fn_quote_versions_sign_on_approval() returns trigger language plpgsql as $$
+declare p_id uuid;
+begin
+  if new.status = 'SENT' and old.status = 'DRAFT' then
+    update quote_versions set status = 'SUPERSEDED'
+     where quote_id = new.quote_id and id <> new.id and status = 'SENT';
+  elsif new.status = 'APPROVED' and old.status in ('SENT','DRAFT') then
+    if not auth_guard.has_perm('quote.approve') then
+      raise exception 'QuoteApprovalForbidden: DIRECTOR only' using errcode = '42501';
+    end if;
+    select q.project_id into p_id from quotes q where q.id = new.quote_id;
+    update projects set signing_status = 'QUOTE_APPROVED' where id = p_id;   -- T2
+    update projects set signing_status = 'SIGNED' where id = p_id;           -- T3 (+ T5 для соседей)
+  end if;
+  return null;
+end $$;
+create trigger trg_quote_versions_sign_on_approval after update of status on quote_versions
+  for each row execute function public.fn_quote_versions_sign_on_approval();
+
+-- Отмена узла: двухветочное правило conductor_disposition (разд. 2.4); REINSTATE только из CANCELLED_PRE_START в DRAFT
 create or replace function public.fn_plan_nodes_cancellation() returns trigger language plpgsql as $$
 begin
-  if new.cancellation_status is distinct from old.cancellation_status then
-    if old.cancellation_status <> 'ACTIVE' then
-      raise exception 'CancellationIsFinal: node % is already %', old.id, old.cancellation_status using errcode = 'P0001';
-    end if;
-    update conduit_wires set cancellation_status = new.cancellation_status where owner_node_id = new.id;
+  if new.cancellation_status is not distinct from old.cancellation_status then return new; end if;
+  if old.cancellation_status = 'ABANDONED_IN_PLACE' then
+    raise exception 'CancellationIsFinal: node % is ABANDONED_IN_PLACE', old.id using errcode = 'P0001';
   end if;
+  if old.cancellation_status = 'CANCELLED_PRE_START' then
+    if new.cancellation_status <> 'ACTIVE' then
+      raise exception 'CancellationTransitionError: CANCELLED_PRE_START -> %', new.cancellation_status using errcode = 'P0001';
+    end if;
+    if not auth_guard.has_perm('quote.approve')
+       or exists (select 1 from projects p where p.id = new.project_id
+                   and (p.signing_status <> 'OPEN' or p.field_work_started_at is not null))
+       or not exists (select 1 from quotes q join quote_versions v on v.quote_id = q.id
+                       where q.project_id = new.project_id and v.status = 'DRAFT') then
+      raise exception 'ReinstateForbidden: node % requires DIRECTOR, DRAFT quote and zero started field tasks', old.id using errcode = 'P0001';
+    end if;
+    update conduit_wires set cancellation_status = 'ACTIVE', conductor_disposition = 'ACTIVE_CONDUCTOR'
+     where owner_node_id = new.id;
+    return new;
+  end if;
+  -- ACTIVE -> CANCELLED_PRE_START | ABANDONED_IN_PLACE
+  update conduit_wires w
+     set cancellation_status = new.cancellation_status,
+         conductor_disposition = case
+           when new.cancellation_status = 'CANCELLED_PRE_START' or e.pull_status = 'PLANNED' then 'PURGED_UNPULLED'
+           else 'RETAINED_DEAD_ISOLATED' end::public.conductor_disposition
+    from conduit_edges e
+   where e.id = w.conduit_edge_id and w.owner_node_id = new.id;
   return new;
 end $$;
 create trigger trg_plan_nodes_cancellation before update of cancellation_status on plan_nodes
@@ -5143,18 +5352,22 @@ end $$;
 
 Таблица переходов `projects.signing_status`:
 
-| Из \ В | `OPEN` | `SIGNED` | `SIGNING_LOCKED` |
-| :--- | :---: | :---: | :---: |
-| `OPEN` | — | разрешено (`quote.sign`), если в группе нет подписанного проекта | только через подписание соседа (триггер) |
-| `SIGNED` | запрещено | — | запрещено |
-| `SIGNING_LOCKED` | запрещено | запрещено | — |
+| Из \ В | `QUOTE_APPROVED` | `SIGNED` | `SIGNING_LOCKED` | `CONTRACT_VOID` | `OPEN` | `ARCHIVED` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `OPEN` | T2 (только в транзакции утверждения версии) | запрещено | T5 (триггер подписания соседа; `locked_from_status = 'OPEN'`) | запрещено | — | T9 |
+| `QUOTE_APPROVED` | — | T3 (та же транзакция) | запрещено | запрещено | запрещено | запрещено |
+| `SIGNED` | запрещено | — | запрещено | T8 (`DIRECTOR`, `reason`, `field_work_started_at IS NULL`) | запрещено | запрещено |
+| `SIGNING_LOCKED` | восстановление `locked_from_status` только из T8 соседа | запрещено | — | запрещено | восстановление `locked_from_status` только из T8 соседа | T9 |
+| `CONTRACT_VOID` | запрещено | запрещено | запрещено | — | запрещено | T9 |
+| `ARCHIVED` | запрещено | запрещено | запрещено | запрещено | запрещено | — |
 
 Таблица переходов `quote_versions.status`:
 
-| Из \ В | `DRAFT` | `APPROVED` |
-| :--- | :---: | :---: |
-| `DRAFT` | правка строк, цен, корректировок | разрешено (`quote.approve`) при `graph_solves.status` `OK` или `WARN`; устанавливается `frozen_at` |
-| `APPROVED` | запрещено (`HistoricalFreezeError`) | запрещено; исправление — новая версия с `supersedes_version_id` |
+| Из \ В | `DRAFT` | `SENT` | `APPROVED` | `REJECTED` / `EXPIRED` | `SUPERSEDED` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `DRAFT` | правка строк, цен, корректировок | разрешено при `graph_solves.status` `OK` или `WARN`; устанавливается `frozen_at` | разрешено (`quote.approve`, прямое утверждение); `frozen_at`, `[CTR-01..03]`, `SIGNED` | запрещено | запрещено |
+| `SENT` | запрещено (`HistoricalFreezeError`) | — | разрешено (`quote.approve`); `[CTR-01..03]`, `SIGNED`, соседи `SIGNING_LOCKED` | разрешено | автоматически при отправке `v(N+1)` |
+| `APPROVED`, `REJECTED`, `EXPIRED`, `SUPERSEDED` | запрещено (`HistoricalFreezeError`); исправление — новая версия с `supersedes_version_id` | запрещено | запрещено | запрещено | запрещено |
 
 ### 14.6. `RLS`: включение, принуждение и политики
 
@@ -5197,6 +5410,8 @@ select public.fn_install_policies(t, 'quote.read', array['quote.write','quote.dr
                     'tray_drop_nodes','distribution_boards','db_ways','led_drivers','led_strip_zones',
                     'staircase_units','bus_segments','saved_presets','quote_lines']) as t;
 select public.fn_install_policies('quotes', 'quote.read', array['quote.write','quote.draft.write'], array['sel','ins','upd']);
+-- floor_calibrations: append-only (чтение и вставка; UPDATE/DELETE блокирует trg_floor_calibrations_immutable)
+select public.fn_install_policies('floor_calibrations', 'quote.read', array['quote.write','quote.draft.write'], array['sel','ins']);
 select public.fn_install_policies('project_groups', 'quote.read', array['quote.clone','quote.write','quote.draft.write'], array['sel','ins','upd']);
 
 -- Каталог
@@ -5225,7 +5440,7 @@ create policy p_projects_upd on projects for update to authenticated
   using (organization_id = auth_guard.current_org_id() and auth_guard.session_is_live()
          and (auth_guard.has_perm('quote.write') or auth_guard.has_perm('quote.draft.write')))
   with check (organization_id = auth_guard.current_org_id() and auth_guard.session_is_live()
-              and (signing_status <> 'SIGNED' or auth_guard.has_perm('quote.sign')));
+              and (signing_status not in ('SIGNED','CONTRACT_VOID','ARCHIVED') or auth_guard.has_perm('quote.sign')));
 
 -- quote_versions: утверждение только quote.approve
 select public.fn_install_policies('quote_versions', 'quote.read', null, array['sel']);
@@ -5236,7 +5451,7 @@ create policy p_quote_versions_upd on quote_versions for update to authenticated
   using (organization_id = auth_guard.current_org_id() and auth_guard.session_is_live()
          and (auth_guard.has_perm('quote.write') or auth_guard.has_perm('quote.draft.write')))
   with check (organization_id = auth_guard.current_org_id() and auth_guard.session_is_live()
-              and (status = 'DRAFT' or auth_guard.has_perm('quote.approve')));
+              and (status <> 'APPROVED' or auth_guard.has_perm('quote.approve')));
 
 -- node1_snapshots: [CTR-01] читают квотные роли, [CTR-02] и [CTR-03] содержат деньги — только finance.pockets.read
 alter table node1_snapshots enable row level security;
@@ -5259,13 +5474,13 @@ create policy p_node1_snapshots_ins on node1_snapshots for insert to authenticat
 ```sql
 -- ENGINEERING_VIEW: ноль денежных полей [INV-04]
 create view engineering_view.quote_lines with (security_invoker = true) as
-  select l.id, l.quote_version_id, l.line_no, l.stage, l.cost_class, l.work_category, l.sku_code, l.description,
+  select l.id, l.quote_version_id, l.line_no, l.stage, l.cost_class, l.catalog_sub_group, l.sku_code, l.description,
          l.room_id, l.floor_id, l.qty, l.uom, l.gangs_count, l.is_manual, l.norm_minutes_tenths,
          l.cancellation_status, l.client_supplied, l.source_claim_ids
     from quote_lines l;
 
 create view engineering_view.catalog_items with (security_invoker = true) as
-  select c.id, c.sku_code, c.name, c.cost_class, c.stage, c.work_category, c.uom, c.norm_minutes_tenths,
+  select c.id, c.sku_code, c.name, c.cost_class, c.stage, c.catalog_sub_group, c.uom, c.norm_minutes_tenths,
          c.client_supplied, c.cancellation_status, c.is_active
     from catalog_items c;
 
@@ -5273,13 +5488,13 @@ create view engineering_view.graph_solves with (security_invoker = true) as
   select s.id, s.project_id, s.input_hash, s.output_hash, s.solver_version, s.rules_version_id, s.status, s.alerts, s.created_at
     from graph_solves s;
 
--- Живой pull-list: жилы ABANDONED_IN_PLACE и CANCELLED_PRE_START исключены из общих труб
+-- Живой pull-list: только ACTIVE_CONDUCTOR; PURGED_UNPULLED и RETAINED_DEAD_ISOLATED исключены из очереди протяжки
 create view engineering_view.conduit_pull_list with (security_invoker = true) as
   select e.id as conduit_edge_id, e.project_id, e.floor_id, e.layer, e.diameter_mm, e.parallel_count, e.pull_status,
          w.id as wire_id, w.tag_code, w.role, w.csa_x10, w.bs_color, w.db_way_id, w.transit
     from conduit_edges e
     join conduit_wires w on w.conduit_edge_id = e.id
-   where e.cancellation_status = 'ACTIVE' and w.cancellation_status = 'ACTIVE';
+   where e.cancellation_status = 'ACTIVE' and w.conductor_disposition = 'ACTIVE_CONDUCTOR';
 
 -- CLIENT_VIEW: клиентские цены утверждённой версии; строка скидки только при amount != 0
 create view client_view.quote_lines with (security_invoker = true) as
@@ -5321,6 +5536,7 @@ grant select on all tables in schema engineering_view, client_view to authentica
 | `conduit_edges`, `conduit_wires`, `risers`, `trays`, `tray_drop_nodes` | — | `W` | `W*` | `R` | `W` | `R` |
 | `openings`, `bus_segments` | — | `W` | `W*` | `R` | `W` | `R` |
 | `resource_claims`, `graph_solves` | — | `I` | `I` | `R` | `I` | `R` |
+| `floor_calibrations` (append-only) | — | `I` | `I` | `R` | `I` | `R` |
 | `catalog_items`, `point_assemblies`, `assembly_components`, `containment_assemblies` | — | `R` | `R` | `R` | `W` | `R` |
 | `catalog_item_prices` (клиентские цены) | — | — | `R` | — | `W` | `R` |
 | `catalog_item_costs` (закупка) | — | — | — | — | `W` | `R` |
@@ -5347,8 +5563,8 @@ grant select on all tables in schema engineering_view, client_view to authentica
 | `[INV-04]` | `catalog_item_prices` / `catalog_item_costs` / `quote_line_prices` / `quote_line_costs` / `quote_version_totals`; `ENGINEERING_VIEW`; проверка отсутствия `_cents` в `[CTR-01]` |
 | `[INV-07]` | `resource_claims`, `graph_solves`, `conduit_edges`, `conduit_wires`, `bus_segments`; составные ключи `led_drivers` / `led_strip_zones` |
 | `[INV-08]` | `cost_class not null` в `catalog_items` и `quote_lines`; `CHECK` чистоты по классам; `catalog_item_costs`, `quote_line_costs` |
-| `[CTR-01]` | `node1_snapshots.kind = 'TASK_PROJECTION'`, `openings.field_status` |
+| `[CTR-01]` | `node1_snapshots.kind = 'TASK_PROJECTION'`, `openings.status` |
 | `[CTR-02]` | `node1_snapshots.kind = 'BUDGET_ALLOCATION'` |
 | `[CTR-03]` | `node1_snapshots.kind = 'BILLING'` |
-| `[CTR-05]` | `openings.field_status` (`BUILDER_HOLE_READY`), `staircase_units.steps_*` |
+| `[CTR-05]` | `openings.status` (`BUILDER_HOLE_READY`), `staircase_units.steps_*` |
 | `[CTR-08]` | `projects.rules_version_id`, `quote_versions.rules_version_id`, `graph_solves.rules_version_id` |

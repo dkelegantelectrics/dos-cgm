@@ -897,7 +897,7 @@ export function externalAccountingHash(formatId: string, rows: readonly ExportRo
 
 ```sql
 -- @invariant [INV-01] [INV-03]
-create type public.n4_vat_code          as enum ('ART_11B_REVERSE_CHARGE','STANDARD_CY_19','REDUCED_CY_5');
+-- Shared ENUM cy_vat_code declared in 00_MASTER_CONTEXT §4.3
 create type public.n4_customer_type     as enum ('INDIVIDUAL','BUSINESS');
 create type public.n4_payment_terms     as enum ('DUE_ON_RECEIPT','NET_15','NET_30','NET_60');
 create type public.n4_purchase_kind     as enum ('INVOICE','CREDIT_NOTE');
@@ -1063,7 +1063,7 @@ create table public.purchase_invoice_lines (
   description                         text not null,
   quantity_milli                      bigint not null check (quantity_milli <> 0),
   net_cents                           bigint not null,
-  vat_code                            public.n4_vat_code,
+  vat_code                            public.cy_vat_code,
   vat_bps                             integer not null default 0 check (vat_bps between 0 and 10000),
   vat_cents                           bigint not null default 0,
   vat_recoverable                     boolean not null default true,
@@ -1272,7 +1272,7 @@ create table public.sales_invoice_lines (
   quantity_milli     bigint not null check (quantity_milli <> 0),
   unit_price_cents   bigint not null,
   net_cents          bigint not null,
-  vat_code           public.n4_vat_code not null,
+  vat_code           public.cy_vat_code not null,
   vat_bps            integer not null check (vat_bps between 0 and 10000),
   vat_cents          bigint not null,
   account_code       text not null,

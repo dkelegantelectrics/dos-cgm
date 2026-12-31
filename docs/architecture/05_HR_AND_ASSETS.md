@@ -100,7 +100,7 @@
 ### 2.6. Правила ростера ИТР (`ESTIMATOR`, `SUPERVISOR`, `EE`)
 
 1. Режим оплаты — только `HOURLY_PLUS_QUALITY_BONUS`; в профиле обязателен `hourly_rate_cents`.
-2. ИТР не входят в `crew_splits` и не получают сдельных минут: допуск к исполнению задач `STAGE_1..STAGE_5` равен `NONE` (§5.2); `EE` участвует в `STAGE_4_DB_ENCLOSURES` и `STAGE_6_TESTING_EAC` как инженер приёмки, часы фиксируются в `itr_time_entries`.
+2. ИТР не входят в `task_crew_splits` и не получают сдельных минут: допуск к исполнению задач `STAGE_1..STAGE_5` равен `NONE` (§5.2); `EE` участвует в `STAGE_4_DB_ENCLOSURES` и `STAGE_6_TESTING_EAC` как инженер приёмки, часы фиксируются в `itr_time_entries`.
 3. Каждый час ИТР привязан к артефакту (`quote_version_id`, веха, протокол `STAGE_6_TESTING_EAC`, визит `NEED_INSPECTION`); `Node 5` поставляет в `Node 3` только ростер, роль и `hourly_rate_cents` (`[CTR-07]`); распределение часов между `5. Engineering & Supervision` и `6. Company Expenses` — `03`.
 4. Представление `v_itr_roster` (§15.6) даёт `Node 3` и `DIRECTOR` список активных ИТР без денежных полей.
 5. `ESTIMATOR` не видит `finance.payroll.%`, `finance.comp.%`, `finance.ar.%`, `finance.cybooks.%` (`[INV-04]`); `hourly_rate_cents` других сотрудников для него недоступен.
@@ -194,7 +194,7 @@
 
 ### 3.5. Аудит
 
-`hr_audit_log` — append-only (`trg_hr_audit_log_immutable`), читается только `DIRECTOR` (`audit.read`). Каждая запись содержит `actor_employee_id`, `action`, `subject_table`, `subject_id`, `before_state`, `after_state`, `approval_status` (`PENDING_APPROVAL` / `APPROVED` / `REJECTED` / `SYSTEM`) и обязательный `reason` (`CHECK length >= 3`). Причина передаётся в сессионную переменную `dos.change_reason` внутри RPC-функций; триггер `hr.audit_row('strict')` отклоняет решения без причины (`ReasonRequired`). События, влияющие на выплаты, отражаются в `payroll_audit_log` узла `Node 3` его собственными триггерами по слепку `[CTR-07]`.
+`hr_audit_log` — append-only (`trg_hr_audit_log_immutable`), читается только `DIRECTOR` (`audit.read`). Каждая запись содержит `actor_employee_id`, `action`, `subject_table`, `subject_id`, `before_state`, `after_state`, `entry_source` (`HUMAN_ACTION` / `SYSTEM_ENGINE`), `approval_status` (общий ENUM `00_MASTER_CONTEXT` §4.3: `PENDING_APPROVAL` / `APPROVED` / `REJECTED`; у записей `SYSTEM_ENGINE` — `NULL`, так как детерминированная запись движка не требует подписи человека `[INV-06]`) и обязательный `reason` (`CHECK length >= 3`). Причина передаётся в сессионную переменную `dos.change_reason` внутри RPC-функций; триггер `hr.audit_row('strict')` отклоняет решения без причины (`ReasonRequired`). События, влияющие на выплаты, отражаются в `payroll_audit_log` узла `Node 3` его собственными триггерами по слепку `[CTR-07]`.
 
 ---
 
@@ -406,7 +406,7 @@ export function checkStageAdmission(
 ### 8.2. Правила суммы
 
 1. $\text{employer\_burden\_bps} = \sum_{c \in \text{components}(v)} \text{rate\_bps}_c$ для версии правил $v$; функция `hr.employer_burden_bps(rules_version_id)` возвращает сумму, представление `v_employer_burden_totals` — сумму по версиям.
-2. Каждый `rate_bps` в `[0, 10000]`; сумма не превышает `10000`; активация `rules_versions` (`03`) требует, чтобы `rules_snapshot.employer_burden_bps` равнялся `hr.employer_burden_bps(v)`.
+2. Каждый `rate_bps` в `[0, 10000]`; сумма не превышает `10000`; активация `rules_versions` (`03`) требует, чтобы ключ `employer_burden_bps` в `rules_versions.parameters` (`jsonb NOT NULL`, транслируется узлам слепком `rules_snapshot` `[CTR-08]`) равнялся `hr.employer_burden_bps(v)`.
 3. Необязательный `monthly_ceiling_cents` задаёт потолок базы начисления компонента за месяц (`NULL` — без потолка): $\text{base}_c = \min(\text{gross\_cents}, \text{monthly\_ceiling\_cents}_c)$.
 4. Карман `4. Taxes` бюджета проекта наполняется суммарным `employer_burden_bps` (`03`); компонент `ACCRUAL` — резерв обязательств, а не платёж государству, и в экспорт `CyBooks` (`04`) уходит отдельной проводкой.
 
@@ -438,9 +438,12 @@ export function checkStageAdmission(
 
 ### 9.1. Сигналы (`escalation_signal`)
 
+Раздел — единственный дом определения `performance_escalation` (`03` ссылается сюда). Выработочные сигналы вычисляются только при `mask_norms_in_field_app = FALSE` (нормы сверены и видны работнику); любой сигнал — лишь предложение для человека: перед любым решением обязательна проверка нормы `norm_benchmark_sessions` (§9.3), а решение создаётся в `PENDING_APPROVAL` (`Human-in-the-Loop`, `[INV-06]`).
+
 | Сигнал | Условие по умолчанию (ключи `Rules Engine`, §14) | Источник |
 | :--- | :--- | :--- |
-| `LOW_OUTPUT_SHIFTS` | не менее `escalation_low_output_shift_count` (`3`) смен за `escalation_window_days` (`14`), в которых принятые нормы ниже `escalation_min_output_bps` (`7500`) дневной нормы | `[CTR-04]` (`accepted_norm_minutes_tenths`, `worked_minutes`) |
+| `LOW_OUTPUT_SHIFTS` | не менее `escalation_low_output_shift_count` (`3`) смен за скользящее окно `escalation_window_days` (`14`), в которых принятые нормы ниже `pip_shift_output_floor_bps` (`7000`) дневной нормы | `[CTR-04]` (`accepted_norm_minutes_tenths`, `worked_minutes`) |
+| `LOW_MONTHLY_OUTPUT` | `2` подряд ежемесячных расчёта с `monthly_piece_to_base_bps` $= \lfloor P_{piece}\cdot 10000 / B_{worked}\rfloor$ ниже `pip_monthly_output_floor_bps` (`7000`) | итоги периода `Node 3` (`payroll_entries`) |
 | `HIGH_REWORK_RATE` | доля переделок по вине сотрудника выше `escalation_rework_rate_bps` (`800`) от принятого им объёма за период | `[CTR-04]` (`rework[]`, `fault_employee_id`) |
 | `DEEP_BONUS_DEBT` | сальдо `bonus_debt` глубже `escalation_bonus_debt_floor_cents` (`15000`) `escalation_bonus_debt_periods` (`2`) периода подряд | итоги периода `Node 3` (`bonus_debt_balance_cents` по сотруднику, поставляет `Node 3` в журнале периода) |
 | `SKILL_MISMATCH` | красная метка, поставленная `DIRECTOR` вручную | решение человека |
@@ -709,7 +712,8 @@ export interface WorkforceSnapshotPayloadV1 {
 | `attendance_retention_months` | `integer` | подтверждает бухгалтер | §7.2 |
 | `max_shift_hours` | `integer` | `16` | автозакрытие смены |
 | `default_geofence_radius_m` | `integer` | `150` | геозона объекта |
-| `escalation_min_output_bps` | `integer` | `7500` | §9.1 |
+| `pip_shift_output_floor_bps` | `integer` | `7000` | §9.1 (`LOW_OUTPUT_SHIFTS`) |
+| `pip_monthly_output_floor_bps` | `integer` | `7000` | §9.1 (`LOW_MONTHLY_OUTPUT`) |
 | `escalation_low_output_shift_count` / `escalation_window_days` | `integer` | `3` / `14` | §9.1 |
 | `escalation_rework_rate_bps` | `integer` | `800` | §9.1 |
 | `escalation_bonus_debt_floor_cents` / `escalation_bonus_debt_periods` | `bigint` / `integer` | `15000` / `2` | §9.1 |
@@ -774,13 +778,12 @@ $$ select (now() at time zone 'Asia/Nicosia')::date $$;
 ### 15.1. Типы
 
 ```sql
-create type employee_role      as enum ('Apr','EM','E','AE','EE','ESTIMATOR','SUPERVISOR','DIRECTOR','ACCOUNTANT');
+-- Shared ENUM employee_role declared in 00_MASTER_CONTEXT §4.3
 create type employment_status  as enum ('ACTIVE','ON_LEAVE','SUSPENDED','OFFBOARDING','ARCHIVED');
 create type pay_mode           as enum ('PIECEWORK_WITH_BASE_FLOOR','HOURLY_PLUS_QUALITY_BONUS','MANAGEMENT_FIXED');
-create type approval_status    as enum ('PENDING_APPROVAL','APPROVED','REJECTED','SYSTEM');
+-- Shared ENUM approval_status declared in 00_MASTER_CONTEXT §4.3
 create type grade_change_kind  as enum ('HIRE','PROMOTION','ROLE_CHANGE','GRADE_DOWNGRADE');
-create type stage_code         as enum ('STAGE_1_BOXES','STAGE_2_CONTAINMENT','STAGE_3_CABLING',
-                                        'STAGE_4_DB_ENCLOSURES','STAGE_5_SECOND_FIX','STAGE_6_TESTING_EAC');
+-- Shared ENUM installation_stage declared in 00_MASTER_CONTEXT §4.3
 create type admission_level    as enum ('FULL','SUPERVISED','NONE');
 create type gating_mode        as enum ('SOFT_WARNING','HARD_GATE');
 create type license_kind       as enum ('ETEK_REGISTRATION','EAC_ELECTRICIAN_LICENCE','OTHER_CERTIFICATE');
@@ -788,7 +791,7 @@ create type license_status     as enum ('ACTIVE','SUSPENDED','REVOKED');
 create type shift_status       as enum ('ON_SHIFT','CLOSED','AUTO_CLOSED');
 create type correction_status  as enum ('NONE','PENDING_APPROVAL','APPROVED','REJECTED');
 create type geofence_result    as enum ('INSIDE','OUTSIDE','NO_FIX');
-create type escalation_signal  as enum ('LOW_OUTPUT_SHIFTS','HIGH_REWORK_RATE','DEEP_BONUS_DEBT','SKILL_MISMATCH');
+create type escalation_signal  as enum ('LOW_OUTPUT_SHIFTS','LOW_MONTHLY_OUTPUT','HIGH_REWORK_RATE','DEEP_BONUS_DEBT','SKILL_MISMATCH');
 create type escalation_state   as enum ('SIGNAL_OPEN','BENCHMARK_REQUIRED','BENCHMARK_REVIEW','DISMISSED_FALSE_SIGNAL',
   'DISMISSED_NORM_ISSUE','PIP_PENDING_APPROVAL','PIP_ACTIVE','OUTCOME_PENDING_APPROVAL',
   'CLOSED_PASSED','CLOSED_GRADE_DOWNGRADE','CLOSED_TERMINATION');
@@ -882,8 +885,10 @@ create table hr_audit_log (
   subject_table text not null,
   subject_id uuid not null,
   subject_employee_id uuid,
-  approval_status approval_status not null,
+  entry_source text not null default 'HUMAN_ACTION' check (entry_source in ('HUMAN_ACTION','SYSTEM_ENGINE')),
+  approval_status approval_status,                             -- NULL только для SYSTEM_ENGINE, [INV-06]
   reason text not null check (length(btrim(reason)) >= 3),
+  constraint hr_audit_log_source_chk check ((entry_source = 'SYSTEM_ENGINE') = (approval_status is null)),
   before_state jsonb,
   after_state jsonb,
   created_at timestamptz not null default now()
@@ -953,7 +958,7 @@ create table employee_comp_profiles (
   probation_until date,
   effective_from date not null,
   effective_to date,
-  approval_status approval_status not null default 'PENDING_APPROVAL' check (approval_status <> 'SYSTEM'),
+  approval_status approval_status not null default 'PENDING_APPROVAL',
   reason text not null check (length(btrim(reason)) >= 3),
   employee_consent_ref text,
   proposed_by uuid not null references employees(id),
@@ -983,7 +988,7 @@ create table stage_admission_rules (
   organization_id uuid not null references organizations(id),
   rules_version_id uuid not null,                              -- мягкая ссылка на rules_versions(id), [CTR-08]
   role employee_role not null,
-  stage stage_code not null,
+  stage installation_stage not null,
   admission admission_level not null,
   gating_mode gating_mode,
   self_assign_allowed boolean not null default false,
@@ -1318,7 +1323,7 @@ language sql stable security invoker set search_path = '' as $$
       and (not t.calibration_required or (t.calibration_due_date is not null and t.calibration_due_date >= p_on)))
 $$;
 
-create or replace function hr.check_stage_admission(p_employee uuid, p_stage public.stage_code, p_lead uuid default null)
+create or replace function hr.check_stage_admission(p_employee uuid, p_stage public.installation_stage, p_lead uuid default null)
 returns text language plpgsql stable security definer set search_path = '' as $$
 declare e public.employees%rowtype; r public.stage_admission_rules%rowtype; v_lead_ok boolean := false;
         v_adm public.admission_level; v_pip uuid;
@@ -1471,10 +1476,11 @@ begin
     v_reason := 'SYSTEM: ' || tg_op || ' ' || tg_table_name;
   end if;
   insert into public.hr_audit_log (organization_id, actor_employee_id, action, subject_table, subject_id, subject_employee_id,
-                                   approval_status, reason, before_state, after_state)
+                                   entry_source, approval_status, reason, before_state, after_state)
   values (new.organization_id, auth.uid(), tg_op || ':' || tg_table_name, tg_table_name, new.id,
           case when tg_table_name = 'employees' then new.id else (v_new ->> 'employee_id')::uuid end,
-          case when v_reason like 'SYSTEM:%' then 'SYSTEM'
+          case when v_reason like 'SYSTEM:%' then 'SYSTEM_ENGINE' else 'HUMAN_ACTION' end,
+          case when v_reason like 'SYSTEM:%' then null
                when v_new::text like '%"PENDING_APPROVAL"%' then 'PENDING_APPROVAL' else 'APPROVED' end::public.approval_status,
           v_reason, v_old, v_new);
   return new;
@@ -1876,7 +1882,7 @@ begin
   -- F+ : FULL с самоназначением; F : FULL; S:<режим> : SUPERVISED; N:<режим> : NONE
   insert into public.stage_admission_rules (organization_id, rules_version_id, role, stage, admission, gating_mode, self_assign_allowed, required_license_kind)
   select p_org, p_rules_version, m.role::public.employee_role,
-         (array['STAGE_1_BOXES','STAGE_2_CONTAINMENT','STAGE_3_CABLING','STAGE_4_DB_ENCLOSURES','STAGE_5_SECOND_FIX','STAGE_6_TESTING_EAC'])[c.i::int]::public.stage_code,
+         (array['STAGE_1_BOXES','STAGE_2_CONTAINMENT','STAGE_3_CABLING','STAGE_4_DB_ENCLOSURES','STAGE_5_SECOND_FIX','STAGE_6_TESTING_EAC'])[c.i::int]::public.installation_stage,
          (case left(c.cell, 1) when 'F' then 'FULL' when 'S' then 'SUPERVISED' else 'NONE' end)::public.admission_level,
          (case split_part(c.cell, ':', 2) when 'SOFT' then 'SOFT_WARNING' when 'HARD' then 'HARD_GATE' end)::public.gating_mode,
          c.cell = 'F+',
@@ -1916,7 +1922,7 @@ grant insert, update on organizations, employees, employee_comp_profiles, employ
   performance_escalations, pip_plans, employee_offboardings, assets, asset_assignments, vehicles, test_instruments to authenticated;
 grant insert on stage_admission_rules, employer_burden_components, instrument_calibrations to authenticated;
 grant execute on function hr.revoke_access(uuid, text, boolean, boolean), hr.change_role(uuid, public.employee_role, public.grade_change_kind, text, uuid),
-  hr.check_stage_admission(uuid, public.stage_code, uuid), hr.instrument_is_selectable(uuid, date), hr.employer_burden_bps(uuid) to authenticated;
+  hr.check_stage_admission(uuid, public.installation_stage, uuid), hr.instrument_is_selectable(uuid, date), hr.employer_burden_bps(uuid) to authenticated;
 -- DELETE и TRUNCATE не выдаются никому; seed_org_defaults и insert_workforce_snapshot исполняет service_role.
 grant execute on function hr.seed_org_defaults(uuid, uuid), hr.insert_workforce_snapshot(uuid, uuid, public.snapshot_trigger, jsonb, text) to service_role;
 ```

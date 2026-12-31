@@ -471,10 +471,10 @@ export function formatBpsAsPercent(bps: bigint): string {
 | 1. BWP                                 EUR      1,172.50     |
 | 2. Motivation                          EUR        241.10     |
 | 3. Buffer / AWP                        EUR         96.96     |
-| 4. Taxes                               EUR        443.75     |
+| 4. Taxes                               EUR        443.73     |
 | 5. Engineering & Supervision           EUR         65.55     |
 | 6. Company Expenses                    EUR        528.28     |
-| 7. Margin                              EUR        796.86     |
+| 7. Margin                              EUR        796.88     |
 +--------------------------------------------------------------+
 | Explain Calculation > (select a pocket)                      |
 +--------------------------------------------------------------+

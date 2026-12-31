@@ -35,11 +35,11 @@
 
 - **Единый полный расчёт.** Каждая смета строится на откалиброванном PDF-плане этажа (`PyMuPDF`, растеризация `150 DPI` для обзора и `300 DPI` для точных вырезок) сразу с полной 2.5D-укладкой труб (`containment`) и графом жил (`conductor graph`). Расчёт двухэтажного дома занимает `60–105 min`. Смет без PDF-плана нет.
 - **Альтернативы — отдельные проекты.** Предложения `Classic` и `Hybrid KNX / DALI` — это разные проекты, создаваемые операцией `Clone Project`:
-  1. Копируется весь проект (этажи, узлы, граф, смета, бюджет) в новый `project_id`.
+  1. Копируется рабочее состояние проекта (этажи, узлы, граф) в новый `project_id`; смета копии — ровно одна новая `quote_version` v1 в `DRAFT` (`frozen_at = NULL`), исторические замороженные версии не копируются.
   2. Оба проекта получают общий `project_group_id`.
-  3. В копии выполняется `Purge Domain Containment & Wiring` — очистка кабелей и жил выбранных доменов (геометрия общих лотков сохраняется, см. `01`).
+  3. В копии выполняется `Purge Domain Containment & Wiring` — очистка кабелей и жил выбранных доменов; функциональные пины узлов сохраняются в состоянии `UNROUTED`, геометрия общих лотков сохраняется (см. `01`).
   4. Выполняется пакетная конверсия узлов (batch node conversion) в целевую обвязку (`Classic` ↔ `Hybrid KNX / DALI`).
-  5. **Взаимное исключение подписания:** подписание договора по одному проекту группы переводит остальные проекты с тем же `project_group_id` в `SIGNING_LOCKED`; подписать их нельзя.
+  5. **Взаимное исключение подписания:** утверждение версии КП одного проекта группы (`SENT -> APPROVED`) переводит его в `SIGNED`, а остальные проекты с тем же `project_group_id` — в `SIGNING_LOCKED`; подписать их нельзя. Единственное снятие блокировки — `SIGNED -> CONTRACT_VOID` (`DIRECTOR`, до старта полевых работ; детали — `01` разд. 1.5).
 - Бюджет проекта состоит из кармана `0. Materials` и семи операционных карманов (подробно — `03`).
 
 ---
@@ -97,7 +97,7 @@
 ### 4.1. Правила границ
 
 1. Узлы не читают таблицы друг друга. Обмен идёт **только** через неизменяемые слепки (`*_snapshots`) с обязательным полем `snapshot_schema_version`.
-2. Единственные общие ключи идентичности: `organizations(id)`, `employees(id)` (владелец — `Node 5`), `projects(id)` (владелец — `Node 1`). На них допускаются внешние ключи из любого узла.
+2. Единственные общие ключи идентичности: `organizations(id)`, `employees(id)` (владелец — `Node 5`), `projects(id)` (владелец — `Node 1`) и `rules_versions(id)` (владелец — `Rules Engine`, строка неизменяема после активации). На них допускаются внешние ключи из любого узла; для `rules_versions(id)` — с `ON DELETE RESTRICT`.
 3. Любое число в тарифе, пороге или ставке читается из `Rules Engine` по `rules_version_id`; значения в коде не зашиваются (исключение — физические таблицы нормативного модуля `cy_bs7671.ts`, см. `01`).
 4. Слепок фиксирует `rules_version_id` на момент создания — это гарантирует воспроизводимость `[INV-03]`.
 
@@ -111,6 +111,37 @@
 | `Node 3` + `Rules Engine` | `rules_versions`, `project_budgets`, `budget_pockets`, `budget_line_allocations`, `payroll_runs`, `payroll_entries`, `ledger_transactions`, `bonus_debt_ledger`, `zero_defect_counters`, `rework_cost_entries`, `rework_advisor_scores`, `itr_time_entries`, `itr_quality_bonuses`, `eop_bonus_runs`, `payroll_audit_log`, `payroll_entry_tasks`, `budget_transfers`, `node3_snapshots` |
 | `Node 4` | `customers`, `suppliers`, `purchase_invoices`, `purchase_invoice_lines`, `purchase_allocations`, `price_drift_alerts`, `sales_invoices`, `sales_invoice_lines`, `accounting_export_batches`, `accounting_export_lines`, `supplier_price_baselines`, `billing_plans`, `billing_milestones`, `sales_invoice_counters`, `sales_invoice_payments`, `node4_snapshots`, `node4_audit_log` |
 
+### 4.3. Shared Foundation DDL Preamble
+
+Общие `ENUM`, на которые ссылаются `>= 2` узла, объявляются ровно один раз — здесь. Блок открывает `supabase/migrations/0001_initial_schema.sql` (до ядра идентичности `Node 5`); DDL узлов `01`..`05` ссылается на них комментарием `-- Shared ENUM <name> declared in 00_MASTER_CONTEXT §4.3` и не повторяет `CREATE TYPE`. Узловые `ENUM` (один узел-потребитель) живут в DDL своего узла.
+
+```sql
+-- @invariant [INV-01] [INV-06] [INV-08]
+-- 6 этапов монтажа: Node 1 (строки, каталог), Node 2 (задачи, чек-листы), Node 3 (изоляция 2. Motivation 1:1), Node 5 (допуски)
+create type public.installation_stage as enum (
+  'STAGE_1_BOXES','STAGE_2_CONTAINMENT','STAGE_3_CABLING',
+  'STAGE_4_DB_ENCLOSURES','STAGE_5_SECOND_FIX','STAGE_6_TESTING_EAC');
+-- Происхождение задачи (Node 2, Node 3): холд эскроу 0 bps для EXTRA_WORK и CLIENT_RECOVERY
+create type public.task_origin_kind as enum ('BASE_CONTRACT','EXTRA_WORK','CLIENT_RECOVERY','REWORK');
+-- [INV-08] чистота карманов (Node 1, Node 3)
+create type public.cost_class as enum ('MATERIAL_SUPPLY','FIELD_LABOR','ENGINEERING_SERVICE');
+-- [INV-06] Human-in-the-Loop: строго 3 человеческих значения (Node 3, Node 5); записи движка без подписи
+-- человека не используют approval_status или помечаются record_origin / entry_source
+create type public.approval_status as enum ('PENDING_APPROVAL','APPROVED','REJECTED');
+-- 9 ролей платформы (§6; владелец членства — Node 5, читают все узлы через [CTR-07])
+create type public.employee_role as enum ('Apr','EM','E','AE','EE','ESTIMATOR','SUPERVISOR','DIRECTOR','ACCOUNTANT');
+-- Кипрский НДС (Node 1 [CTR-03], Node 4); ставки — в Rules Engine (vat_regimes)
+create type public.cy_vat_code as enum ('ART_11B_REVERSE_CHARGE','STANDARD_CY_19','REDUCED_CY_5');
+-- Отмена узлов, строк и задач (Node 1, Node 2)
+create type public.cancellation_status as enum ('ACTIVE','CANCELLED_PRE_START','ABANDONED_IN_PLACE');
+-- Жилы после ABANDONED_IN_PLACE (Node 1 conduit_wires, Node 2 conduit_pull_items; правило — 01 разд. 2.4)
+create type public.conductor_disposition as enum ('ACTIVE_CONDUCTOR','PURGED_UNPULLED','RETAINED_DEAD_ISOLATED');
+-- Протяжка и маркировка жил BS 7671 (Node 1, Node 2)
+create type public.pull_status as enum ('PLANNED','PULLED','VERIFIED');
+create type public.wire_role as enum ('PERM_LIVE','NEUTRAL','CPC_EARTH','SWITCHED_LIVE','STRAPPER_2W','PUSH_SIGNAL','MOTOR_DIR','LED_DC_FEED','BUS_PAIR');
+create type public.bs_color as enum ('BROWN','BLACK_SLEEVED_BROWN','GREY_SLEEVED_BROWN','BLUE','GREEN_YELLOW','DC_RED_BLACK');
+```
+
 ---
 
 ## 5. Версионные контракты-слепки `[CTR-01]`..`[CTR-08]`
@@ -122,7 +153,7 @@
 | `[CTR-01]` | `Node 1 -> Node 2` | `task_projection_snapshot` | Утверждённая смета превращается в задачи по 6 этапам | Нет (`[INV-04]`) |
 | `[CTR-02]` | `Node 1 -> Node 3` | `budget_allocation_snapshot` | Строки сметы с `cost_class` для наполнения карманов | Да (только `Node 3`) |
 | `[CTR-03]` | `Node 1 -> Node 4` | `billing_snapshot` | Условия счетов `40/40/20`, строки, НДС-режимы | Да |
-| `[CTR-04]` | `Node 2 -> Node 3` | `work_acceptance_snapshot` | Принятый объём, `crew_splits`, переделки, вердикты QA | Нет (минуты, статусы) |
+| `[CTR-04]` | `Node 2 -> Node 3` | `work_acceptance_snapshot` | Принятый объём, доли бригады `task_crew_splits` (поле `crew_splits[]`), переделки, вердикты QA | Нет (минуты, статусы) |
 | `[CTR-05]` | `Node 2 -> Node 1` | `field_change_snapshot` | `extra_work`, `SPEC_CHANGE_ALERT`, as-built, `BUILDER_HOLE_READY` | Нет |
 | `[CTR-06]` | `Node 4 <-> Node 3` | `financial_journal_snapshot` | Фактические материалы, `price_drift_bps`, журнал выплат для бухгалтерии | Да |
 | `[CTR-07]` | `Node 5 -> Nodes 1..4` | `workforce_snapshot` | Роли, грейды, допуски, комп-профили, эпоха kill-switch | Только `Node 3` |
@@ -133,7 +164,7 @@
 **`[CTR-01]` `task_projection_snapshot`** (zero cents):
 ```
 { project_id, quote_version_id, stages: [STAGE_1_BOXES..STAGE_6_TESTING_EAC],
-  tasks: [ { task_key, stage, room_id, floor_id, catalog_ref {sku_code|assembly_id},
+  tasks: [ { task_key, stage, task_origin_kind, room_id, floor_id, catalog_ref {sku_code|assembly_id},
              qty, seeded_norm_minutes_tenths, required_grade, cancellation_status,
              z_datum {TOP_OF_BOX_FFL|CENTER_AXIS_FFL}, z_m_mm, dod_template_key,
              milestone_template_key, conduit_pull_refs[], source_ref } ],
@@ -144,7 +175,7 @@
 **`[CTR-02]` `budget_allocation_snapshot`:**
 ```
 { project_id, quote_version_id, vat_regime,
-  lines: [ { line_id, cost_class, work_category, qty,
+  lines: [ { line_id, cost_class, stage, qty,
              client_price_cents, material_purchase_cents, client_supplied,
              seeded_norm_minutes_tenths, labor_rate_ref } ],
   adjustments: [ { kind {DIRECTOR_DISCOUNT}, amount_cents, reason } ] }
@@ -178,8 +209,10 @@
   uncommunicated_changes: [ { rework_id } ],
   builder_hole_ready: [ { opening_id, verified_at } ],
   client_recovery: [ { defect_id, photo_ref, norm_minutes_tenths } ],
-  calendar_shift_approvals: [ { approval_id, status } ], as_built: [ { room_id, media_ref } ] }
+  calendar_shift_approvals: [ { approval_id, status } ], as_built: [ { room_id, media_ref } ],
+  field_progress: { first_task_started_at } }
 ```
+`field_progress.first_task_started_at` — момент, когда первая задача проекта вошла в `IN_PROGRESS` (далее `SUBMITTED`, `ACCEPTED`, `MILESTONE_CLEARED`); `Node 1` записывает его в `projects.field_work_started_at` и блокирует `SIGNED -> CONTRACT_VOID` и `REINSTATE` (`01` разд. 1.5, 2.4).
 
 **`[CTR-06]` `financial_journal_snapshot`:**
 ```
@@ -198,7 +231,7 @@
 ```
 Передача `comp_profile_ref` с суммами доступна только `Node 3`. Увольнение (`access_revoked_before = 'infinity'` + `terminated_on`) запускает в `Node 3` списание остатка `bonus_debt` (`PENDING_APPROVAL`).
 
-**`[CTR-08]` `rules_snapshot`:** `{ rules_version_id, standard_hour_rate_cents, escrow_hold_bps_by_category, debt_recovery_cap_bps (5000), employer_burden_bps, vat_regimes{ART_11B_REVERSE_CHARGE:0, STANDARD_CY_19:1900, REDUCED_CY_5:500}, price_drift_threshold_bps, tail_lengths_m, waste_factors_bps, headroom_bps (2500), norms_masking_default }`. Состав `rules_snapshot` включает также все ключи правил из `01` (хвосты длин `tail_lengths_mm`, `waste_factors_bps`, пороги решателя, лимиты заполнения), `04` (`vat_regimes`, `qbo_tax_code_map`, `accounting_account_map`, `journal_account_map`) и `05` (`escalation_*`, сроки оповещений лицензий и поверки, `employer_burden_components`, `stage_admission_matrix`, эталонные ставки); значения хранятся целыми (`mm`, `bps`, центы).
+**`[CTR-08]` `rules_snapshot`:** проекция колонки `rules_versions.parameters jsonb NOT NULL` (единое имя колонки во всех узлах; обязательные ключи `Node 3` — `03` §2.3) активной версии: `{ rules_version_id, standard_hour_rate_cents, bwp_share_of_norm_bps (7500), motivation_share_of_norm_bps (2600), escrow_hold_bps {installation_stage -> bps; task_origin_kind EXTRA_WORK / CLIENT_RECOVERY / REWORK -> 0}, debt_recovery_cap_bps (5000), employer_burden_bps, vat_regimes{ART_11B_REVERSE_CHARGE:0, STANDARD_CY_19:1900, REDUCED_CY_5:500}, price_drift_threshold_bps, tail_lengths_m, waste_factors_bps, headroom_bps (2500), stair_collector_fill_headroom_bps (2500), pip_shift_output_floor_bps (7000), pip_monthly_output_floor_bps (7000), norms_masking_default }`. Состав `rules_snapshot` включает также все ключи правил из `01` (хвосты длин `tail_lengths_mm`, `waste_factors_bps`, пороги решателя, лимиты заполнения), `04` (`vat_regimes`, `qbo_tax_code_map`, `accounting_account_map`, `journal_account_map`) и `05` (`escalation_*`, сроки оповещений лицензий и поверки, `employer_burden_components`, `stage_admission_matrix`, эталонные ставки); значения хранятся целыми (`mm`, `bps`, центы).
 
 ---
 

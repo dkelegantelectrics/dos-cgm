@@ -11,15 +11,26 @@
 | Русский термин | English term | `code_key` | Тип / единица | Операционное правило |
 | :--- | :--- | :--- | :--- | :--- |
 | Проект | Project | `project_id` | `uuid` | `1 project = 1 route graph = 1 estimate = 1 budget (0. Materials + 7 pockets)` |
-| Группа альтернатив | Project Group | `project_group_id` | `uuid` | Общий ключ клонов `Classic` и `Hybrid KNX / DALI`; подписание одного проекта группы переводит остальные в `SIGNING_LOCKED` |
-| Клонирование проекта | Clone Project | `clone_project` | операция | Полная копия проекта + общий `project_group_id`; далее `Purge Domain Containment & Wiring` и пакетная конверсия узлов |
-| Очистка трасс и жил домена | Purge Domain Containment & Wiring | `purge_domain_containment` | операция | Удаляет кабели и жилы выбранных доменов; геометрия общих лотков сохраняется; пересчитывает $C_g$ и диагностику лотков |
-| Блокировка подписания | Signing Lock | `SIGNING_LOCKED` | значение `status` | Присваивается альтернативам при подписании договора по одному проекту группы |
+| Группа альтернатив | Project Group | `project_group_id` | `uuid` | Общий ключ клонов `Classic` и `Hybrid KNX / DALI`; утверждение версии КП одного проекта группы переводит его в `SIGNED`, остальные — в `SIGNING_LOCKED` |
+| Клонирование проекта | Clone Project | `CLONE_PROJECT` | событие FSM проекта | Новый проект-брат с общим `project_group_id` и ровно одной новой `quote_version` v1 в `DRAFT` (`frozen_at = NULL`); замороженные версии не копируются; далее `PURGE_DOMAIN` и пакетная конверсия узлов |
+| Очистка трасс и жил домена | Purge Domain Containment & Wiring | `PURGE_DOMAIN` | событие FSM проекта | Удаляет ответвления, жилы, кольца `EXT_RING_10MM`, `resource_claims` и дочерние модули `LOCAL_ENCLOSURE` выбранных доменов; пины `plan_nodes` сохраняются в `UNROUTED`; геометрия общих лотков сохраняется; пересчитывает $C_g$ и диагностику лотков |
+| Состояние трассировки пина | Routing State | `routing_state` / `UNROUTED` | `plan_nodes` | `ROUTED` или `UNROUTED` (после `PURGE_DOMAIN`: координаты, комната и `z_top_mm` сохранены, ждут конверсии) |
+| Статус подписания проекта | Project Signing Status | `project_signing_status` | enum | `OPEN`, `QUOTE_APPROVED` (только внутри транзакции утверждения), `SIGNED`, `SIGNING_LOCKED`, `CONTRACT_VOID`, `ARCHIVED` |
+| Блокировка подписания | Signing Lock | `SIGNING_LOCKED` | значение `project_signing_status` | Присваивается альтернативам при утверждении версии КП одного проекта группы; исходный статус — в `locked_from_status` |
+| Расторжение подписанного договора | Contract Void | `CONTRACT_VOID` | значение `project_signing_status` | Единственный переход снятия блокировки группы: `SIGNED -> CONTRACT_VOID`, только `DIRECTOR`, `reason` обязателен, до старта полевых задач; соседи возвращаются в `locked_from_status` |
+| Статус до блокировки | Locked From Status | `locked_from_status` | `project_signing_status` | Заполнен тогда и только тогда, когда `signing_status = 'SIGNING_LOCKED'` |
+| Статус версии КП | Quote Version Status | `quote_version_status` | enum | `DRAFT`, `SENT`, `APPROVED`, `REJECTED`, `EXPIRED`, `SUPERSEDED`; выход из `DRAFT` устанавливает `frozen_at` (`[INV-03]`); `[CTR-02]` — строго при переходе в `APPROVED` |
+| Версия заменена | Superseded | `SUPERSEDED` | значение `quote_version_status` | Предыдущая `SENT`-версия при отправке `v(N+1)`; замороженный `payload` не меняется |
+| Калибровка этажа | Floor Calibration | `floor_calibrations` | таблица (append-only) | Две точки (`point_a_*_px`, `point_b_*_px`), `measured_distance_mm`, `px_per_meter_micros`; повторная калибровка — новая строка |
 | Бизнес-узел | Business Node | `Node 1`..`Node 5` | идентификатор | `Node 1` Engineering & Quoting; `Node 2` Field Execution PWA; `Node 3` Motivation & 7-Pocket Ledger; `Node 4` Procurement & Accounting; `Node 5` HR & Assets |
 | Движок правил | Rules Engine | `rules_versions` | таблица | Версионированные тарифы и пороги; активная версия неизменяема `[INV-03]` |
 | Слепок контракта | Contract Snapshot | `snapshot_schema_version` | `integer` | Обязательное поле каждого межузлового слепка `[CTR-01]`..`[CTR-08]` |
 | Шина общего графа | Two-Pass Shared Graph Bus | `two_pass_graph_bus` | архитектура | Pass 1 — `ResourceClaim`; Pass 2 — `Unified Graph Solver` `[INV-07]` |
-| Заявка на ресурс | Resource Claim | `resource_claim` | таблица / тип | Единственный выход вкладки домена в Pass 1 |
+| Заявка на ресурс | Resource Claim | `resource_claims` / `resource_claim_kind` | таблица / enum | Единственный выход вкладки домена в Pass 1; виды: `BOX_VOLUME_CLAIM`, `DB_CIRCUIT_CLAIM`, `CABLE_RUN_CLAIM`, `OPENING_CLAIM`, `BUS_DEVICE_CLAIM`, `ENCLOSURE_DIN_CLAIM` |
+| Заявка на цепь щита | DB Circuit Claim | `DB_CIRCUIT_CLAIM` | `resource_claim_kind` | Нагрузка и фаза на `dbWayId`; необязательный `local_isolator` (`Mandatory Local Isolation`) |
+| Заявка на DIN-рейку | Enclosure DIN Claim | `ENCLOSURE_DIN_CLAIM` | `resource_claim_kind` | `enclosure_node_id`, `din_modules_tenths`, `dissipation_mw`, `voltage_band`; проверка Pass 2 / S14.7 |
+| Переполнение рейки корпуса | Enclosure DIN Overflow | `ENCLOSURE_DIN_OVERFLOW` | alert (`ERROR`) | Модули с резервом `SPARE` или тепловыделение превышают ёмкость `DB` / `LOCAL_ENCLOSURE` |
+| Нужна перегородка в корпусе | Enclosure Divider Required | `ENCLOSURE_DIVIDER_REQUIRED` | alert (`WARNING`) | В одном корпусе аппараты `BAND_I_ELV` и `BAND_II_LV`; перегородка добавляется в BOM |
 | Единый решатель графа | Unified Graph Solver | `unified_graph_solver` | алгоритм | Прокладывает трассы по `Trays + Risers + Conduits`, добавляет `EXT_RING_10MM`, проверяет заполнение, `Divider`, $C_g$, изоляцию нулей `RCBO`, строит BOM |
 | Этап 1: коробки | Stage 1 — Boxes | `STAGE_1_BOXES` | значение этапа | Разметка, штробы под посты, установка наборных подрозетников и корпусов по лазеру; холд до проверки лазером после штукатурки |
 | Этап 2: трассы | Stage 2 — Containment | `STAGE_2_CONTAINMENT` | значение этапа | Красная гофра (пол/стяжка), синяя гофра (потолок), `Cable Trays`, `Trunking`, гильзы стояков, сверление `<= 32 mm`; холд до приёмки перед стяжкой/зашивкой |
@@ -27,7 +38,10 @@
 | Этап 4: щиты | Stage 4 — DB & Enclosures | `STAGE_4_DB_ENCLOSURES` | значение этапа | Сборка, обжим, расключение, маркировка щитов `DB`, шкафов `LED Drivers`, `LOCAL_ENCLOSURE`; холд до инженерной приёмки |
 | Этап 5: чистовой монтаж | Stage 5 — Second Fix | `STAGE_5_SECOND_FIX` | значение этапа | Механизмы, рамки, светильники, LED-ленты, подключение приборов |
 | Этап 6: испытания | Stage 6 — Testing & EAC | `STAGE_6_TESTING_EAC` | значение этапа | `Dead / Live Tests` по `CY_BS7671`, адресация `DALI` / `KNX` / `Shelly`, пакет протоколов `EAC` |
-| Категория работ | Work Category | `work_category` | enum = 6 этапов | Ключ изоляции подкармана `2. Motivation` |
+| Этап монтажа (общий ENUM) | Installation Stage | `installation_stage` | enum = 6 этапов (`00_MASTER_CONTEXT` §4.3) | Колонки `stage` строк, задач, чек-листов и допусков; ключ изоляции подкармана `2. Motivation` 1:1 |
+| Подгруппа каталога | Catalog Sub-Group | `catalog_sub_group` | `text` | Необязательная подметка для фильтров UI; в расчётах карманов не участвует |
+| Происхождение задачи | Task Origin Kind | `task_origin_kind` | enum: `BASE_CONTRACT`, `EXTRA_WORK`, `CLIENT_RECOVERY`, `REWORK` | У каждой задачи есть физический `stage`; холд `0 bps` для `EXTRA_WORK` и `CLIENT_RECOVERY` |
+| Задача по договору | Base Contract | `BASE_CONTRACT` | значение `task_origin_kind` | Задача из утверждённой сметы (`[CTR-01]`) |
 | Складская позиция каталога | Catalog Item | `catalog_item` | сущность | Элементарная единица материала и/или работы; ключ `sku_code`; обязателен `cost_class` |
 | Артикул | SKU Code | `sku_code` | `text` | Уникален в организации; моноширинный шрифт в UI |
 | Сборка точки | Point Assembly | `point_assembly` | сущность | Типовой узел точки на плане; состав — `assembly_components` |
@@ -47,8 +61,8 @@
 | Рамка/пост | Switch Post | `SWITCH_POST` | `PlanNode.kind` | Группа `1..4` коробок в рамке |
 | Локальный бокс | Local Enclosure | `LOCAL_ENCLOSURE` | `PlanNode.kind` | Универсальный мини-щит с DIN-рейкой или клеммником в любой точке плана |
 | Нормативный модуль | Normative Module | `cy_bs7671.ts` | файл кода | Типизированные таблицы токов, просадки, $C_a$, $C_g$, заполнения труб; PDF стандарта в Git не хранится |
-| Карточка расшифровки | Explain Calculation | `explain_calculation` | UI-контракт | Пошаговая расшифровка расчёта каждой цепи со ссылками на строки таблиц |
-| Рентген узла | Node X-Ray | `node_xray` | UI-режим | Подсветка труб узла, список протяжки и SVG-схема клемм `Wago 221` |
+| Карточка расшифровки | Explain Calculation | `explain_index` | UI-контракт / индекс `graph_solves.outputs` | Пошаговая расшифровка расчёта каждой цепи со ссылками на строки таблиц |
+| Рентген узла | Node X-Ray | `xray_ref` | UI-режим / ссылка задачи | Подсветка труб узла, список протяжки и SVG-схема клемм `Wago 221`; флаг `DEAD_ISOLATE_BOTH_ENDS` для жил `RETAINED_DEAD_ISOLATED` |
 | Профиль обвязки света | Switching Profile | `CLASSIC_1W_2W_INT`, `PUSH_DIN_RELAY`, `PUSH_BOX_SMART_MODULE`, `BUS_KNX_DALI` | enum | 4 детерминированных профиля раскладки жил |
 | Профиль обвязки штор | Shading Profile | `BACKBOX_RELAY_SWITCH`, `MOTOR_RELAY_NO_SWITCH`, `DB_DIN_RELAY_SWITCH`, `DB_DIN_RELAY_NO_SWITCH`, `RF_SMART_MOTOR` | enum | 5 профилей `Shelly` и RF-моторов |
 | Политика слаботочки | ELV Topology Policy | `RESIDENTIAL_FLEX`, `COMMERCIAL_STAR_STRUCTURED` | enum | `Home Multi-Floor Cascade` против `Office Star` |
@@ -65,16 +79,21 @@
 | Статус отмены | Cancellation Status | `cancellation_status` | enum | Применяется к любой задаче, `catalog_item` и `point_assembly` |
 | Штатно в работе | Active | `ACTIVE` | значение | Нормальное состояние |
 | Отменено до начала | Cancelled Pre-Start | `CANCELLED_PRE_START` | значение | Исключается из нарядов, закупки и ФОТ |
-| Оставлено на месте | Abandoned In Place | `ABANDONED_IN_PLACE` | значение | Сохраняет принятые и оплаченные ранние этапы в истории и ФОТ; блокирует последующие этапы; немедленно удаляет брошенные жилы из списков протяжки общих транзитных труб |
+| Оставлено на месте | Abandoned In Place | `ABANDONED_IN_PLACE` | значение | Сохраняет принятые и оплаченные ранние этапы в истории и ФОТ; блокирует последующие этапы; жилы обрабатываются двухветочным правилом `conductor_disposition` |
+| Судьба жилы | Conductor Disposition | `conductor_disposition` | enum (`00_MASTER_CONTEXT` §4.3) | `ACTIVE_CONDUCTOR`, `PURGED_UNPULLED`, `RETAINED_DEAD_ISOLATED` (`01` разд. 2.4, Pass 2 `S4.2`) |
+| Активная жила | Active Conductor | `ACTIVE_CONDUCTOR` | значение `conductor_disposition` | В `pull-list`, заполнении и $C_g$ |
+| Непротянутая жила снята | Purged Unpulled | `PURGED_UNPULLED` | значение `conductor_disposition` | Ветвь A (`pull_status = 'PLANNED'`): исключена из `pull-list`, `Conduit/Tray Fill` и $C_g$; `ABANDONED_CONDUCTOR_PURGED` (`INFO`) |
+| Оставленная обесточенная жила | Retained Dead Isolated | `RETAINED_DEAD_ISOLATED` | значение `conductor_disposition` | Ветвь B (`PULLED`/`VERIFIED`): `DEAD_ISOLATE_BOTH_ENDS`, $I_b = 0\text{ A}$; остаётся в `Conduit/Tray Fill`, исключена из $N_{\text{loaded}}$ для $C_g$ (`BS 7671` Appendix 4); `ABANDONED_CONDUCTOR_RETAINED_IN_FILL` (`WARNING`) |
+| Обесточить с обоих концов | Dead Isolate Both Ends | `DEAD_ISOLATE_BOTH_ENDS` | флаг `Field PWA` / `Node X-Ray` | Отключить и заглушить `Wago` с обоих концов; не демонтировать |
 | Список протяжки | Conduit Pull List | `conduit_pull_items` | таблица | Живой список жил по трубе; статусы `PLANNED`, `PULLED`, `VERIFIED` |
 | Статус протяжки | Pull Status | `PLANNED`, `PULLED`, `VERIFIED` | enum | `VERIFIED` ставит приёмка |
 | Переполнение лотка | Tray Overflow | `TRAY_OVERFLOW` | alert (блокирующий) | Заполнение лотка выше `tray_fill_max_bps` |
 | Лоток недозагружен | Tray Underutilized | `TRAY_UNDERUTILIZED` | alert (предупреждение) | Заполнение ниже `tray_underutilized_bps`; предложение уменьшить типоразмер |
 | Пустой отвод лотка | Empty Tray Spur | `EMPTY_TRAY_SPUR` | alert (предупреждение) | Участок лотка без единой жилы после `Purge Domain` или `ABANDONED_IN_PLACE` |
-| Точка схода | Drop Node | `drop_nodes` | таблица | Выход кабеля из общего носителя в конечную трубу |
+| Точка схода | Drop Node | `tray_drop_nodes` | таблица (геометрия носителя) | Выход кабеля из общего носителя в конечную трубу; вход `carriers` решателя |
 | Перегородка | Divider | `divider_required` | `boolean` | Требуется при совмещении `Band I` (силовые) и `Band II` (слаботочные) в одном носителе |
-| Диапазон напряжений | Voltage Band | `BAND_I`, `BAND_II` | enum | Раздельная укладка силовых и слаботочных цепей |
-| Групповой коэффициент | Grouping Factor | `c_g_bps` | `integer` (bps) | $C_g$ из `cy_bs7671.ts` по числу нагруженных цепей в носителе |
+| Диапазон напряжений | Voltage Band | `BAND_I_ELV`, `BAND_II_LV` | enum (`voltage_band` в `ENCLOSURE_DIN_CLAIM`) | `Band I` — сверхнизкое напряжение / слаботочка, `Band II` — низкое `230 V`; раздельная укладка, перегородка `Divider` в лотках и корпусах |
+| Групповой коэффициент | Grouping Factor | `cg_bps` | `integer` (bps) | $C_g$ из `cy_bs7671.ts` по числу нагруженных цепей $N_{\text{loaded}}$ в носителе (жилы `RETAINED_DEAD_ISOLATED` не считаются) |
 | Сегрегация сегментов | LV Power / SELV ELV Segregation | `LV_POWER`, `SELV_ELV` | enum | Запрет совмещения категорий в одной силовой трубе |
 | Транзит через этаж | Pass Through | `PASS_THROUGH` | значение стояка | Сквозной транзит через промежуточные этажи с транзитным маркером |
 | Вертикальная длина | Vertical Length | `vertical_length_m` | `numeric` (м, вводится вручную) | Длина стояка между этажами |
@@ -85,10 +104,10 @@
 | Экспорт для инженеров | ElectricalOM Export | `electricalom_export` | выгрузка | Однолинейные таблицы для инженеров `ETEK` под сдачу в `EAC` |
 | Изоляция нулей | RCBO Neutral Isolation | `rcbo_neutral_isolation` | правило | Нули разных `RCBO` не объединяются (`N1 != N2`) |
 | Переполнение заполнения трубы | Conduit Fill Exceeded | `CONDUIT_FILL_EXCEEDED` | alert | Заполнение сверх `conduit_fill_max_bps` |
-| Слишком много поворотов | Too Many Bends | `TOO_MANY_BENDS` | alert | Более двух поворотов `90°` на длинном участке без протяжной коробки |
+| Превышено число поворотов | Conduit Max Bends Exceeded | `CONDUIT_MAX_BENDS_EXCEEDED` | alert | Более `conduit_max_bends_90` (`2`) поворотов `90°` на участке `>= conduit_long_run_mm` без протяжной коробки (Pass 2 / S7) |
 | Запас хвостов длины | Tail Length | `tail_lengths_m` | `numeric` (м) | `DB` `1.50`, шкаф LED `0.50`, подрозетник/изолятор `0.30`, светильник/мотор/лента `0.40` |
 | Инженерная длина | Engineering Length | `l_eng_m` | `numeric` (м) | $L_{eng}=L_{raw}\times1.05$; для просадки напряжения и экспорта `ETEK` |
-| Закупочная длина | BOM Length | `l_bom_m` | `numeric` (м) | $L_{bom}=L_{raw}\times1.12$ для кабеля, $\times1.10$ для труб; `CEIL` до бухты `100 m` |
+| Закупочная длина | BOM Length | `l_bom_mm` | `integer` (мм) | $L_{bom}=L_{raw}\times1.12$ для кабеля, $\times1.10$ для труб (коэффициенты — `waste_factors_bps`); `CEIL` до бухты `100 m` |
 
 ---
 
@@ -110,13 +129,17 @@
 | Пояс высоты 5 | Z Band 5 (Ceiling) | `--z-band-5-ceiling` | `1800+ mm` | Вытяжка, `AC`, моторы штор, рекуператоры |
 | Режим окраски пинов | Plan Color Mode | `BY_SYSTEM`, `BY_HEIGHT_TOP_Z`, `BY_DB_CIRCUIT` | enum | 3 режима окраски; бейдж высоты — только при отличии от базового стандарта этажа |
 | Реестр отверстий | Openings & BWIC Registry | `openings` | таблица | Стеновые рекуператоры, вентиляторы, гильзы стояков, проходы через бетон/кирпич |
+| Вид отверстия | Opening Kind | `opening_kind` | enum | `WALL_HRV`, `EXTRACTOR_FAN`, `RISER_SLEEVE`, `CONDUIT_PASSAGE`, `TRAY_PASSAGE`, `EXTERIOR_SERVICE_SLEEVE` |
+| Материал стены отверстия | Host Material | `host_material` | enum | `REINFORCED_CONCRETE`, `MASONRY_BRICK`, `DRYWALL`; `DK_INHOUSE` только для первых двух |
+| Статус отверстия | Opening Status | `opening_status` | enum | `PLANNED`, `IN_BUILDERS_SCHEDULE`, `BUILDER_HOLE_READY`, `HOLE_REJECTED`, `DK_INHOUSE_PLANNED`, `DK_INHOUSE_DONE`, `CANCELLED` |
+| Связанный узел отверстия | Linked Node | `linked_node_id` | `uuid` | Связь `1:1` отверстия `WALL_HRV` / `EXTRACTOR_FAN` с узлом `WALL_RECUPERATOR` / `WC_EXTRACTOR_FAN` |
 | Исполнитель отверстия | Opening Executor | `executed_by` | enum | `BUILDER_BWIC` (по умолчанию) или `DK_INHOUSE` |
 | Работы строителей | Builder's Work (BWIC) | `BUILDER_BWIC` | значение | `0.00 €` в смете; формирует `Builders-Work Schedule` |
 | Наше сверление | In-House Drilling | `DK_INHOUSE` | значение | Платный SKU бетон/кирпич; допустимо строго при `diameter_mm <= 32` |
 | Диаметр отверстия | Opening Diameter | `diameter_mm` | `integer` (мм) | Ограничение `<= 32` для `DK_INHOUSE` |
 | Отверстие готово | Builder Hole Ready | `BUILDER_HOLE_READY` | полевой статус | Подтверждение готовности отверстия строителями |
 | Задание строителям | Builders-Work Schedule | `builder_work_items` | таблица / выгрузка | Генерируется для отверстий `BUILDER_BWIC` |
-| Рекуператор настенный | Wall HRV | `WALL_HRV` | `PlanNode.kind` | Связь `1:1` с `Openings & BWIC`; RF-синхронизация пары без межблочной трубы |
+| Отверстие настенного рекуператора | Wall HRV | `WALL_HRV` | значение `opening_kind` | Связь `1:1` с узлом `WALL_RECUPERATOR`; отметка `CENTER_AXIS_FFL` (`z_center_mm`, `CL`); RF-синхронизация пары без межблочной трубы |
 | Вентилятор санузла | WC Extractor Fan | `WC_EXTRACTOR_FAN` | `PlanNode.kind` | Клавиша перманентного питания `L_perm` в жилых домах; DIN-таймер в офисах |
 | Клавиша перманентного питания | Permanent Live Key | `L_perm`, `LP-FAN` | код жилы | `LP-FAN` — метка жилы клавиши вентилятора санузла |
 | Локальный изолятор | Local Isolator | `FCU_3A_SW`, `FCU_13A_SW`, `DP_20A`, `DP_32A`, `DP_45A` | enum | Обязателен на каждый стационарный прибор независимо от донора питания по `BS 7671` |
@@ -125,8 +148,8 @@
 | Узел лестницы | Staircase Unit | `STAIRCASE_UNIT` | значение `kind` | Привязан к нижнему стартовому этажу; поштучных пинов ступеней нет |
 | Число ступеней | Step Count | `step_count` | `integer` | Параметр карточки `Staircase Unit` |
 | Запас драйвера | Driver Headroom | `headroom_bps` | `integer` (bps) | `2500` (`+25 %`) |
-| Двусторонняя запитка | Double-Ended Feed | `double_ended_feed_required` | `boolean` | Требуется при длине куска ленты `> 5.0 m` на `24 V` (`3.0 m` на `12 V`, `10.0 m` на `48 V`) |
-| Просадка DC | DC Voltage Drop | `delta_v_dc_mv` | `integer` (мВ) | $\Delta V_{DC}=\frac{2 L I \rho}{S}$; сечение DC подбирается автоматически |
+| Двусторонняя запитка | Double-Ended Feed | `LED_DOUBLE_FEED_REQUIRED` | alert | Требуется при длине куска ленты `> 5.0 m` на `24 V` (`3.0 m` на `12 V`, `10.0 m` на `48 V`) |
+| Просадка DC | DC Voltage Drop | `computed_dc_drop_mv` | `integer` (мВ) | $\Delta V_{DC}=\frac{2 L I \rho}{S}$; сечение DC подбирается автоматически |
 | Шина DALI | DALI Bus | `DALI_BUS` | категория трубы | IEC 62386; `<= 64` адресов, `<= 250 mA`, `<= 2 V` |
 | Шина KNX | KNX TP Bus | `SELV_KNX` | категория трубы | `2x2x0.8 mm`, без колец, `<= 64` устройств, `350 / 700 / 1000 m` |
 | Реле Shelly | Smart Relay | `SHELLY_PLUS_2PM`, `SHELLY_PRO_2PM` | SKU | `Plus 2PM` для DIN требует отдельный SKU кронштейна |
@@ -161,7 +184,8 @@
 | Инженерная проекция | Engineering View | `ENGINEERING_VIEW` | проекция | Объёмы, нормы, чек-листы; ноль `*_cents` |
 | Проекция рабочего | Worker View | `WORKER_VIEW` | проекция | Задачи, комнаты, `Контур А`; нормы и `€` скрыты при `mask_norms_in_field_app = TRUE` |
 | Расчётные ставки | Employer Burden | `employer_burden_bps` | `integer` (bps) | Взносы работодателя Кипра; пополняет `4. Taxes` |
-| Эскалация эффективности | Performance Escalation | `performance_escalation` | процесс | `Human-in-the-Loop`: сверка норм → `PIP` `1` месяц → `grade_downgrade` или расторжение |
+| Эскалация эффективности | Performance Escalation | `performance_escalation` | процесс | Единственный дом — `05` §9.1: при `mask_norms_in_field_app = FALSE` — `>= 3` смен за `14` дней ниже `pip_shift_output_floor_bps` (`7000`) или `2` месяца подряд `monthly_piece_to_base_bps < pip_monthly_output_floor_bps` (`7000`); сверка норм `norm_benchmark_sessions` → `PENDING_APPROVAL` → `PIP` `1` месяц → `grade_downgrade` или расторжение |
+| Низкая месячная выработка | Low Monthly Output | `LOW_MONTHLY_OUTPUT` | `escalation_signal` | `2` подряд расчёта с `monthly_piece_to_base_bps < pip_monthly_output_floor_bps` |
 | План коррекции | Performance Improvement Plan | `PIP` | процесс | Месяц под надзором `AE` |
 | Понижение грейда | Grade Downgrade | `grade_downgrade` | решение | Только после подтверждения `DIRECTOR` с `reason` |
 | Прибор с поверкой | Calibrated Test Instrument | `test_instruments` | таблица | `calibration_due_date` — жёсткий шлюз для `STAGE_6_TESTING_EAC` |
@@ -176,7 +200,10 @@
 | :--- | :--- | :--- | :--- | :--- |
 | Карман материалов | Materials Pocket | `P0_MATERIALS` | карман `0. Materials` | Закупка проектных материалов; `0` при `CLIENT_SUPPLIED` |
 | Базовый ФОТ | Base Worker Pay | `P1_BWP` | карман `1. BWP` | Гарантированная база за часы; неприкосновенна |
-| Мотивация | Motivation | `P2_MOTIVATION` | карман `2. Motivation` | Сдельная надбавка; изолирована по `work_category` |
+| Мотивация | Motivation | `P2_MOTIVATION` | карман `2. Motivation` | Сдельная надбавка; изолирована 1:1 по `installation_stage`; доля `motivation_share_of_norm_bps` (`2600`) от $V_{\text{labor\_cents}}$ |
+| Доли сдельного фонда | Norm Value Shares | `bwp_share_of_norm_bps` / `motivation_share_of_norm_bps` | `integer` (bps) | `7500` / `2600` от нормативной стоимости труда $V_{\text{labor\_cents}}$ (не от клиентской цены) |
+| Отрицательный вклад строки | Negative Line Contribution | `NEGATIVE_LINE_CONTRIBUTION` | alert (блокирует `Freeze`) | Карманы `1..5` превышают клиентскую цену строки $C_{\text{line\_cents}}$ |
+| Параметры версии правил | Rules Parameters | `parameters` | `jsonb NOT NULL` | Единая колонка `rules_versions.parameters`; цикл `DRAFT -> ACTIVE -> RETIRED`, после активации неизменяема |
 | Буфер и переделки | Buffer / AWP | `P3_BUFFER_AWP` | карман `3. Buffer / AWP` | `unrecovered_loss`, `calibration_buffer`, `UNCOMMUNICATED_CHANGE`, источник `eop_bonus` |
 | Налоги | Taxes | `P4_TAXES` | карман `4. Taxes` | Взносы работодателя поверх выплат труда |
 | Инженерия и надзор | Engineering & Supervision | `P5_ENG_SUPERVISION` | карман `5.` | Часы и бонусы `ESTIMATOR` / `SUPERVISOR` / `EE` |
@@ -189,17 +216,19 @@
 | Формула оплаты | Piecework with Base Floor | `PIECEWORK_WITH_BASE_FLOOR` | `pay_mode` | $\max(B_{worked},P_{piece})$ за месяц; база не урезается |
 | Оплата ИТР | Hourly Plus Quality Bonus | `HOURLY_PLUS_QUALITY_BONUS` | `pay_mode` | Часы + бонус качества |
 | База за часы | Base Worked | `base_worked_cents` | `bigint` | $B_{worked}=\sum\operatorname{rnd}(B_{day}\cdot H_{min},480)$ |
-| Сдельная стоимость | Piece Pay | `piece_cents` | `bigint` | $P_{piece}$ по принятым нормам, `crew_splits`, $K_{conditions}$ |
+| Сдельная стоимость | Piece Pay | `piece_cents` | `bigint` | $P_{piece}$ по принятым нормам, `task_crew_splits`, $K_{conditions}$ |
 | Базовая дневная ставка | Base Daily Rate | `base_daily_rate_cents` | `bigint` | За `8` часов, из `employee_comp_profiles` |
-| Доля в командной задаче | Crew Splits | `crew_splits` / `split_bps` | `integer` (bps) | Сумма долей неделимой задачи `= 10000` |
-| Коэффициент участия | Contribution Factor | `contribution_factor` | значение `crew_splits` | Распределение `norm_minutes` на неделимых командных задачах |
+| Доля в командной задаче | Crew Splits | `task_crew_splits` / `split_bps` | таблица `Node 2` / `integer` (bps) | Сумма долей неделимой задачи `= 10000`; в `[CTR-04]` передаётся полем `crew_splits[]` |
+| Коэффициент участия | Contribution Factor | `contribution_factor` | значение `task_crew_splits` | Распределение `norm_minutes` на неделимых командных задачах |
 | Холд бонуса | Escrow Hold | `escrow_hold_bps` | `integer` (bps) | `0..10000`; надбавка в `HELD` до `Контур Б` |
 | Доступно к выплате | Available | `AVAILABLE` | корзина | Подлежит выплате ближайшим расчётом |
 | В холде | Held | `HELD` | корзина | Ждёт вехи `Контур Б` |
 | Бонусный долг | Bonus Debt | `bonus_debt` / `DEBT` | корзина | Живёт только в бонусном суб-леджере; потолок гашения `5000 bps` |
 | Потолок гашения | Debt Recovery Cap | `debt_recovery_cap_bps` | `integer` (bps) | `5000` |
 | Непокрытая потеря | Unrecovered Loss | `unrecovered_loss` | `bigint` | Списание остатка долга при увольнении в `3. Buffer / AWP` |
-| Бонус без брака | Zero-Defect Bonus | `zero_defect_bonus` | `bigint` | `500 bps` от стоимости узла при серии `>= 10` узлов без `REWORK` |
+| Бонус без брака | Zero-Defect Bonus | `zero_defect_bonus` | `bigint` | `500 bps` от `task_submission_piece_cents` принятой сдачи задачи при серии `>= 10` узлов без `REWORK` |
+| Сдельная стоимость сдачи | Task Submission Piece Value | `task_submission_piece_cents` | `bigint` | Доля сотрудника в сдельной стоимости одной принятой (`APPROVED`) сдачи; база `zero_defect_bonus` |
+| Доля брака сдачи / узла | Batch / Node Defect Rate | `batch_defect_rate_bps` / `node_total_defect_rate_bps` | `integer` (bps) | Брак к объёму одной сдачи / ко всему объёму узла проекта (`PRJ-308`: `750` / `600`) |
 | Бонус наставника | Mentorship Bonus | `mentorship_bonus` | `feature_flag = OFF` | При `OFF` — ноль центов, записей нет |
 | Финальный бонус проекта | End-of-Project Bonus | `eop_bonus` | `bigint` | Условие: `(Actual Base + Actual Bonuses) <= (Planned BWP + Planned Motivation)` и `Buffer > 0` |
 | Сверхурочные | Overtime | `overtime_multiplier_bps` | `integer` (bps) | `15000` (`1.5x`) включает только `DIRECTOR` вручную |
@@ -208,6 +237,8 @@
 | Боевой режим | Live Mode | `LIVE` | `payroll_mode` | Реальная выплата |
 | Леджер | Ledger Transactions | `ledger_transactions` | таблица | Append-only; корзины `AVAILABLE`/`HELD`/`DEBT` |
 | Разрешение удержания | Pending Approval | `PENDING_APPROVAL` | статус | Любое удержание, премия, кадровое решение — только после подтверждения человеком `[INV-06]` |
+| Статус утверждения | Approval Status | `approval_status` | enum (`00_MASTER_CONTEXT` §4.3) | Строго `PENDING_APPROVAL`, `APPROVED`, `REJECTED`; записи движка без подписи человека помечаются `entry_source = 'SYSTEM_ENGINE'` с `approval_status = NULL` |
+| Источник записи аудита | Entry Source | `entry_source` | `text` | `HUMAN_ACTION` или `SYSTEM_ENGINE` (`hr_audit_log`) |
 | Аудит решений | Payroll Audit Log | `payroll_audit_log` | таблица | Append-only; `reason` обязателен |
 | Выдача калибровки | Calibration Grant | `CALIBRATION_GRANT` | `tx_type` | Перевод из `3.` в `2.` категории при недооценке нормы фирмой |
 | Резерв калибровки | Calibration Buffer | `calibration_buffer` | часть `3. Buffer / AWP` | Расходуется только при собственной недооценке в твёрдой смете |
@@ -238,7 +269,7 @@
 | Видео-шлюз Dead Test | Dead Test Gate | `DEAD_TEST` | блокирующий шлюз | Видео и показания прибора |
 | Видео-шлюз тёплого пола до стяжки | UFH Pre-Screed Gate | `UFH_PRE_SCREED` | блокирующий шлюз | Измерения до заливки |
 | Видео-шлюз тёплого пола после стяжки | UFH Post-Screed Gate | `UFH_POST_SCREED` | блокирующий шлюз | Измерения после заливки |
-| Проверка лазером | Laser Check | `LASER_CHECK` | шлюз | После штукатурки (`STAGE_1_BOXES`) |
+| Проверка лазером | Laser Alignment Check | `LASER_ALIGNMENT_CHECK` | шлюз | Блокирующая проверка после штукатурки (`STAGE_1_BOXES`): веха `LASER_AFTER_PLASTER`, пункт `AXIS_MATCH_LASER`; допуск `box_height_tolerance_mm` |
 | Вердикт приёмки | QA Verdict | `APPROVED`, `NEED_INSPECTION`, `REWORK` | enum | Трёхстатусный; автоприёмки по таймеру нет |
 | Нужен осмотр | Need Inspection | `NEED_INSPECTION` | значение вердикта | Выплата и санкции на паузе до осмотра `SUPERVISOR` |
 | Оценка фото | Photo Quality Score | `photo_quality_score` | `integer` `1..5` | Нечитаемое фото снижает балл |
@@ -259,10 +290,10 @@
 | Повреждение смежниками | Third-Party Damage | `THIRD_PARTY_DAMAGE` | причина | Переводится в `CLIENT_RECOVERY` |
 | Восстановление за счёт клиента | Client Recovery | `CLIENT_RECOVERY` | строка счёта | Оплачивается клиентом; монтажник не штрафуется |
 | Блокировка смежниками | Blocked By Trade | `BLOCKED_BY_TRADE` | статус | `Zero Unpaid Idle`: переключение на резервные задачи, предложение сдвига в календаре `PENDING_APPROVAL` |
-| Резервная задача | Backlog Task | `backlog_task` | задача | Берётся при `BLOCKED_BY_TRADE` |
+| Резервная задача | Backlog Task | `backlog_eligible` | `boolean` (`field_tasks`) | Задача берётся из резерва при `BLOCKED_BY_TRADE` |
 | Перерасход на переделку | Rework Cost Overrun | `rework_cost_overrun` | `bigint` | Прямые потери; нетто после удержания |
 | Переплата за грейд | Grade Mismatch Cost | `grade_mismatch_cost` | `bigint` | Потеря при выполнении простой задачи дорогим специалистом |
-| Отклонение стоимости задачи | Task Cost Variance | `task_cost_variance` | `bigint` | Любые причины; в аналитике |
+| Отклонение стоимости | Cost Variance | `variance_cents` | `bigint` | Любые причины; факт − план после изменений; в аналитике |
 | Список проваленных пунктов | Failed Checklist Item | `failed_checklist_item` | `text` | Структурированная причина брака; идёт в аналитику |
 
 ---
@@ -277,7 +308,7 @@
 | Сверка ручных норм | Seeded Norm Validation | `seeded_norm_validation` | режим | Период обкатки норм |
 | Маскировка норм | Mask Norms In Field App | `mask_norms_in_field_app` | `boolean` | При `TRUE` в `WORKER_VIEW` скрыты и `€`, и плановые `norm_minutes` |
 | Сквозная аналитика | End-to-End Analytics | `end_to_end_analytics` | витрины | `5` срезов (`03`) |
-| Эталон бригады | Benchmark Norm | `benchmark_norm_minutes` | `integer` (десятые) | Результат согласованного замера |
+| Эталон бригады | Benchmark Norm | `benchmark_norm_minutes_tenths` | `integer` (десятые доли минуты) | Результат согласованного замера |
 
 ---
 
@@ -285,7 +316,7 @@
 
 | Русский термин | English term | `code_key` | Тип / единица | Операционное правило |
 | :--- | :--- | :--- | :--- | :--- |
-| Конверт офлайн-мутаций | Offline Mutation Envelope v1 | `offline_mutation_envelope_v1` | JSON-контракт | Пакет `<= 20` мутаций с `UUIDv7` и `row_version` |
+| Конверт офлайн-мутаций | Offline Mutation Envelope v1 | `rpc_v1_sync_field_mutations` | RPC / JSON-контракт | Пакет `<= 20` мутаций с `UUIDv7` и `row_version` |
 | Синхронизация полевых мутаций | Sync Field Mutations RPC | `rpc_v1_sync_field_mutations` | RPC | Идемпотентна |
 | Применено | Applied | `APPLIED` | результат | Мутация выполнена |
 | Конфликт в очереди | Conflict Queued | `CONFLICT_QUEUED` | результат | Требует разрешения человеком |
@@ -296,7 +327,7 @@
 | Требуется обновление | Upgrade Required | `UPGRADE_REQUIRED` | результат | Версия клиента устарела |
 | Версия строки | Row Version | `row_version` | `bigint` | Оптимистичная конкуренция |
 | Идентификатор | UUID v7 | `public.gen_uuid_v7()` | функция | Генератор первичных ключей |
-| Встроенная камера | In-App Camera | `camera_720p` | профиль | `720p`; галерея запрещена |
+| Встроенная камера | In-App Camera | `gallery_upload_allowed` | `boolean` (всегда `FALSE`) | Только встроенная камера `720p`; галерея запрещена |
 | Запрет галереи | Gallery Upload Allowed | `gallery_upload_allowed` | `boolean = FALSE` | Загрузка из галереи отключена |
 | Метка метаданных кадра | Capture Metadata Flag | `VERIFIED`, `NO_EXIF`, `OUT_OF_GEOFENCE` | enum | Метка при съёмке; `OUT_OF_GEOFENCE` предупреждает `SUPERVISOR` |
 | Резюмируемая загрузка | TUS Upload | `TUS` | протокол | `max_concurrent_tus = 1`; `sha256_checksum` |

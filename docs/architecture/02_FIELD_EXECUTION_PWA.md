@@ -47,14 +47,15 @@
 
 | Домен | Значения |
 | :--- | :--- |
-| `stage` | `STAGE_1_BOXES`, `STAGE_2_CONTAINMENT`, `STAGE_3_CABLING`, `STAGE_4_DB_ENCLOSURES`, `STAGE_5_SECOND_FIX`, `STAGE_6_TESTING_EAC` |
+| `stage` | Общий ENUM `installation_stage` (`00_MASTER_CONTEXT` §4.3): `STAGE_1_BOXES`, `STAGE_2_CONTAINMENT`, `STAGE_3_CABLING`, `STAGE_4_DB_ENCLOSURES`, `STAGE_5_SECOND_FIX`, `STAGE_6_TESTING_EAC` |
 | `cancellation_status` | `ACTIVE`, `CANCELLED_PRE_START`, `ABANDONED_IN_PLACE` |
 | `field_tasks.status` | `PLANNED`, `ASSIGNED`, `IN_PROGRESS`, `BLOCKED_BY_TRADE`, `SUBMITTED`, `NEED_INSPECTION`, `REWORK`, `ACCEPTED`, `MILESTONE_CLEARED` |
-| `field_tasks.origin` | `QUOTE`, `EXTRA_WORK`, `REWORK`, `CLIENT_RECOVERY` |
+| `field_tasks.task_origin_kind` | Общий ENUM `task_origin_kind`: `BASE_CONTRACT`, `EXTRA_WORK`, `CLIENT_RECOVERY`, `REWORK`; у каждой задачи всегда есть физический `stage installation_stage NOT NULL`; холд эскроу `0 bps` для `EXTRA_WORK` и `CLIENT_RECOVERY` |
 | `qa verdict` | `APPROVED`, `NEED_INSPECTION`, `REWORK` |
 | `mutation status` (ответ `RPC`) | `APPLIED`, `CONFLICT_QUEUED`, `REJECTED`, `ALREADY_APPLIED` |
 | `batch_status` (ответ `RPC`) | `PROCESSED`, `UPGRADE_REQUIRED` |
 | `pull_status` | `PLANNED`, `PULLED`, `VERIFIED` |
+| `conductor_disposition` | Общий ENUM: `ACTIVE_CONDUCTOR`, `PURGED_UNPULLED`, `RETAINED_DEAD_ISOLATED` (правило — `01` разд. 2.4) |
 | `geofence_status` | `VERIFIED`, `NO_EXIF`, `OUT_OF_GEOFENCE` |
 | `queue` переделки | `SELF_REWORK`, `REWORK_ASSIGNEE` |
 | `z_datum` | `TOP_OF_BOX_FFL` (`z_top_m`, прямоугольные коробки), `CENTER_AXIS_FFL` (`z_center_m`, штамп `CL`, круглые отверстия) |
@@ -398,11 +399,11 @@ Pull-лист — список жил, которые должны лежать 
 3. **`As-Built Photo Gate`.** Комната не получает отметку приёмки перед стяжкой или зашивкой, пока по каждой её активной трубе нет хотя бы одного снимка с `purpose IN ('AS_BUILT', 'PULL_PROOF')` на статусе не ниже `R2_COMPLETE`; проверка выполняется при `MILESTONE_SIGN` шаблона `MS_S2_PRE_CLOSE_V1` (§11).
 4. **Отмена и покинутые жилы.** При приёме слепка `[CTR-01]`, где задача имеет `cancellation_status <> ACTIVE`, **в той же транзакции приёма** (`node2.strip_conductors_for_task`) все её строки pull-листов получают `stripped_at = now()` и `strip_reason`:
 
-| `cancellation_status` задачи | `strip_reason` | `physical_state` строки | Действие в листе |
+| `cancellation_status` задачи | `strip_reason` | `conductor_disposition` строки | Действие в листе |
 | :--- | :--- | :--- | :--- |
-| `CANCELLED_PRE_START` | `CANCELLED_PRE_START` | `NEVER_PULLED` | Жила исчезает из живого листа и из счётчиков заполнения |
-| `ABANDONED_IN_PLACE`, жила `PLANNED` | `ABANDONED_IN_PLACE` | `NEVER_PULLED` | Жила исчезает из живого листа; протягивать её нельзя |
-| `ABANDONED_IN_PLACE`, жила `PULLED` или `VERIFIED` | `ABANDONED_IN_PLACE` | `REMAINS_IN_PLACE` | Жила исчезает из листа протяжки; в шапке трубы показывается информационная строка «в трубе остаются неиспользуемые жилы: N» (концы заглушить, не демонтировать) |
+| `CANCELLED_PRE_START` | `CANCELLED_PRE_START` | `PURGED_UNPULLED` | Жила исчезает из живого листа и из счётчиков заполнения |
+| `ABANDONED_IN_PLACE`, жила `PLANNED` | `ABANDONED_IN_PLACE` | `PURGED_UNPULLED` | Жила исчезает из живого листа и из заполнения; протягивать её нельзя (`ABANDONED_CONDUCTOR_PURGED`) |
+| `ABANDONED_IN_PLACE`, жила `PULLED` или `VERIFIED` | `ABANDONED_IN_PLACE` | `RETAINED_DEAD_ISOLATED` | Жила исчезает из листа протяжки; в шапке трубы и в `Node X-Ray` — флаг `DEAD_ISOLATE_BOTH_ENDS` «в трубе остаются неиспользуемые жилы: N» (отключить и заглушить `Wago` с обоих концов, не демонтировать); жила остаётся в механическом заполнении трубы |
 
    Строки не удаляются: история принятых этапов и объёмов сохраняется. Жилы других задач, лежащие в той же общей трубе, остаются в листе без изменений. Живой лист — представление `live_pull_list_v` (`stripped_at IS NULL`).
 5. Задачи более поздних этапов того же узла получают `cancellation_status = ABANDONED_IN_PLACE` из слепка и недоступны для запуска; принятые и оплаченные ранние этапы (например, `STAGE_1_BOXES`) остаются в истории и в `[CTR-04]`.
@@ -460,7 +461,7 @@ Pull-лист — список жил, которые должны лежать 
  (смежник)               (дефект наш ->        (не дефект)
    |                      Контур QA/rework)
    v  оценка трудоёмкости восстановления, уведомление заказчика
- CLIENT_RECOVERY  --> задача origin = CLIENT_RECOVERY --> RESTORED --> CLOSED
+ CLIENT_RECOVERY  --> задача task_origin_kind = CLIENT_RECOVERY --> RESTORED --> CLOSED
 ```
 
 ### 6.2. Правила
@@ -470,7 +471,7 @@ Pull-лист — список жил, которые должны лежать 
 | Сверка | Решение «чужой дефект» принимает `SUPERVISOR` вручную по сравнению снимка повреждения со снимком-эталоном; автоматическая сверка изображений не выполняется (`[INV-06]`). Исход фиксируется в `comparison_result` и `comparison_note` |
 | Эталон | `baseline_media_id` обязателен при `comparison_result IN (DAMAGE_CONFIRMED_NEW, PRE_EXISTING_AT_BASELINE)`; при `NO_BASELINE` решение возможно с обязательным `reason`, запись помечается `evidence_weak = TRUE` |
 | Без санкций | Для статусов `THIRD_PARTY_DAMAGE`, `CLIENT_RECOVERY`, `RESTORED` строка не создаёт `rework_orders` с `fault_employee_id` и не сбрасывает счётчик `zero_defect_bonus`; серверный триггер `trg_rework_orders_no_fault_on_third_party` блокирует вину монтажника на элементе, закрытом таким решением |
-| Восстановление | Для `CLIENT_RECOVERY` создаётся задача `origin = CLIENT_RECOVERY` с плановой нормой в `field_norm_values` (`subject_kind = CLIENT_RECOVERY`, `norm_minutes_tenths`, оценка `SUPERVISOR`). Исполнитель — любой назначенный сотрудник нужного допуска (не обязательно заявитель) |
+| Восстановление | Для `CLIENT_RECOVERY` создаётся задача `task_origin_kind = CLIENT_RECOVERY` с плановой нормой в `field_norm_values` (`subject_kind = CLIENT_RECOVERY`, `norm_minutes_tenths`, оценка `SUPERVISOR`). Исполнитель — любой назначенный сотрудник нужного допуска (не обязательно заявитель) |
 | Выход | `[CTR-05].client_recovery[{defect_id, photo_ref, norm_minutes_tenths}]`; клиентские суммы формируются в `Node 1` / `Node 4`, `Node 2` цен не знает |
 | Срок | Задача восстановления доступна к `TASK_START` только после перехода дефекта в `CLIENT_RECOVERY` |
 
@@ -552,7 +553,7 @@ Pull-лист — список жил, которые должны лежать 
 | `ESTIMATED` | Постановка цены и включение в клиентское предложение | Выполняется в `Node 1` / `Node 4` по слепку `[CTR-05]` | `PRICED_BY_OFFICE` | `DIRECTOR` |
 | `PRICED_BY_OFFICE` | Фиксация согласия заказчика | `client_approval_ref` непуст; `approved_at = now()` | `CLIENT_APPROVED` | `DIRECTOR` |
 | `PRICED_BY_OFFICE` | Отказ заказчика | `reason` | `CLIENT_REJECTED` | `DIRECTOR` |
-| `CLIENT_APPROVED` | Создание задачи `origin = EXTRA_WORK` и назначение | Допуск и грейд | `RELEASED_TO_CREW` | `DIRECTOR`, `SUPERVISOR` |
+| `CLIENT_APPROVED` | Создание задачи `task_origin_kind = EXTRA_WORK` и назначение | Допуск и грейд | `RELEASED_TO_CREW` | `DIRECTOR`, `SUPERVISOR` |
 | `RELEASED_TO_CREW` | `TASK_START` задачи | `approved_at IS NOT NULL` | `IN_PROGRESS` | Исполнитель |
 | `IN_PROGRESS` | `ACCEPTED` по задаче | — | `COMPLETED` | Система |
 | `COMPLETED`, `CLIENT_REJECTED` | Закрытие | — | `CLOSED` | `SUPERVISOR` |
@@ -560,7 +561,7 @@ Pull-лист — список жил, которые должны лежать 
 
 ### 8.4. Жёсткие гарантии
 
-1. **Утверждение до работ.** Триггер `trg_field_tasks_vo_gate` отклоняет переход задачи `origin = EXTRA_WORK` в `IN_PROGRESS`, если связанная запись `voice_variation_orders.approved_at IS NULL`. Офлайн-клиент не позволяет начать такую задачу, пока утверждение не пришло по `pull`.
+1. **Утверждение до работ.** Триггер `trg_field_tasks_vo_gate` отклоняет переход задачи `task_origin_kind = EXTRA_WORK` в `IN_PROGRESS`, если связанная запись `voice_variation_orders.approved_at IS NULL`. Офлайн-клиент не позволяет начать такую задачу, пока утверждение не пришло по `pull`.
 2. **Фото до работ.** Задача `EXTRA_WORK` не стартует без `before_photo_media_id`.
 3. **Внутренний резерв не заменяет VO.** `calibration_buffer` (`Node 3`) расходуется только при собственной недооценке трудоёмкости узла в твёрдой смете, где клиент ничего не менял; любое изменение заказчика идёт только через `VO`.
 4. **Выход.** `[CTR-05].extra_work[{vo_id, source_ref, approved_at, est_norm_minutes_tenths}]`; для записей `REQUESTED` и `ESTIMATED` слепок передаёт `approved_at = null` (офису для оценки цены), для утверждённых — серверную метку времени.
@@ -954,7 +955,7 @@ Pull-лист — список жил, которые должны лежать 
 
 ## 15. Интерфейс холда и `escrow` с `Node 3`
 
-`Node 2` не считает суммы и не снимает холд. Он публикует два факта: приёмку (`qa_verdicts`) и вехи (`task_checklist_runs.milestone_passed_at`). Все проценты холда (`escrow_hold`), `AVAILABLE` / `HELD`, транзакции `HOLD_RELEASE` и `escrow_hold_bps_by_category` принадлежат `03` и `Rules Engine`.
+`Node 2` не считает суммы и не снимает холд. Он публикует два факта: приёмку (`qa_verdicts`) и вехи (`task_checklist_runs.milestone_passed_at`). Все проценты холда (`escrow_hold`), `AVAILABLE` / `HELD`, транзакции `HOLD_RELEASE` и `escrow_hold_bps` (по `installation_stage` с переопределением по `task_origin_kind`) принадлежат `03` и `Rules Engine`.
 
 ### 15.1. Статус шлюза
 
@@ -1388,8 +1389,7 @@ create table checklist_templates (
   template_key text not null,
   version integer not null check (version >= 1),
   kind text not null check (kind in ('DOD','MILESTONE')),
-  stage text not null check (stage in ('STAGE_1_BOXES','STAGE_2_CONTAINMENT','STAGE_3_CABLING',
-                                       'STAGE_4_DB_ENCLOSURES','STAGE_5_SECOND_FIX','STAGE_6_TESTING_EAC')),
+  stage installation_stage not null,
   applies_to text not null,
   gate_code text check (gate_code in ('LASER_AFTER_PLASTER','PRE_CLOSE_CONTAINMENT','UFH_PRE_SCREED','DEAD_TEST',
                                       'UFH_POST_SCREED','DB_ELECTRICAL_TEST','FINAL_HANDOVER','LIVE_TEST','EAC_PROTOCOL_PACK')),
@@ -1481,19 +1481,17 @@ create table field_tasks (
   id uuid primary key default public.gen_uuid_v7(),
   organization_id uuid not null references organizations(id),
   project_id uuid not null references projects(id),
-  source_snapshot_id uuid references node2_snapshots(id),           -- CTR-01 snapshot (origin = QUOTE)
+  source_snapshot_id uuid references node2_snapshots(id),           -- CTR-01 snapshot (task_origin_kind = BASE_CONTRACT)
   task_key text not null,
-  origin text not null default 'QUOTE' check (origin in ('QUOTE','EXTRA_WORK','REWORK','CLIENT_RECOVERY')),
-  stage text not null check (stage in ('STAGE_1_BOXES','STAGE_2_CONTAINMENT','STAGE_3_CABLING',
-                                       'STAGE_4_DB_ENCLOSURES','STAGE_5_SECOND_FIX','STAGE_6_TESTING_EAC')),
+  task_origin_kind task_origin_kind not null default 'BASE_CONTRACT',
+  stage installation_stage not null,
   floor_id uuid, room_id uuid, floor_label text, room_label text,   -- идентификаторы Node 1 без FK
   catalog_ref jsonb not null,                                        -- {sku_code | assembly_id}
   opening_id uuid,                                                   -- зависимость от проёма (BUILDER_BWIC)
   qty_milli bigint not null check (qty_milli > 0),
   done_qty_milli bigint not null default 0,
   required_grade text not null check (required_grade in ('Apr','EM','E','AE','EE')),
-  cancellation_status text not null default 'ACTIVE'
-    check (cancellation_status in ('ACTIVE','CANCELLED_PRE_START','ABANDONED_IN_PLACE')),
+  cancellation_status cancellation_status not null default 'ACTIVE',
   status text not null default 'PLANNED' check (status in ('PLANNED','ASSIGNED','IN_PROGRESS','BLOCKED_BY_TRADE',
     'SUBMITTED','NEED_INSPECTION','REWORK','ACCEPTED','MILESTONE_CLEARED')),
   z_datum text check (z_datum in ('TOP_OF_BOX_FFL','CENTER_AXIS_FFL')),
@@ -1518,8 +1516,8 @@ create table field_tasks (
   unique (organization_id, project_id, task_key),
   constraint ft_done_qty check (done_qty_milli >= 0 and done_qty_milli <= qty_milli),
   constraint ft_z_pair check ((z_datum is null) = (z_mm is null)),
-  constraint ft_vo_link check (origin <> 'EXTRA_WORK' or vo_id is not null),
-  constraint ft_quote_snapshot check (origin <> 'QUOTE' or source_snapshot_id is not null)
+  constraint ft_vo_link check (task_origin_kind <> 'EXTRA_WORK' or vo_id is not null),
+  constraint ft_quote_snapshot check (task_origin_kind <> 'BASE_CONTRACT' or source_snapshot_id is not null)
 );
 create index ft_project_stage_idx on field_tasks (organization_id, project_id, stage, status);
 
@@ -1596,8 +1594,7 @@ create table task_checklist_runs (
   run_kind text not null check (run_kind in ('DOD','MILESTONE')),
   task_id uuid references field_tasks(id),
   project_id uuid not null references projects(id),
-  stage text not null check (stage in ('STAGE_1_BOXES','STAGE_2_CONTAINMENT','STAGE_3_CABLING',
-                                       'STAGE_4_DB_ENCLOSURES','STAGE_5_SECOND_FIX','STAGE_6_TESTING_EAC')),
+  stage installation_stage not null,
   room_id uuid,
   template_id uuid not null references checklist_templates(id),
   template_key text not null,
@@ -1881,7 +1878,7 @@ create trigger trg_voice_variation_orders_approval_once before update on voice_v
 create or replace function node2.tg_field_tasks_vo_gate() returns trigger language plpgsql as $$
 declare v voice_variation_orders;
 begin
-  if new.origin = 'EXTRA_WORK' and new.status = 'IN_PROGRESS' and old.status is distinct from 'IN_PROGRESS' then
+  if new.task_origin_kind = 'EXTRA_WORK' and new.status = 'IN_PROGRESS' and old.status is distinct from 'IN_PROGRESS' then
     select * into v from voice_variation_orders where id = new.vo_id;
     if v.id is null or v.approved_at is null or v.client_approval_ref is null then
       raise exception using errcode = 'P0001', message = 'VO_NOT_APPROVED';
@@ -2141,23 +2138,23 @@ create table conduit_pull_items (
   layer text not null check (layer in ('FLOOR_RED','CEILING_BLUE')),
   diameter_mm smallint not null check (diameter_mm in (16,20,25,32)),
   wire_tag_code text not null,
-  wire_role text not null,
+  wire_role wire_role not null,
   gauge_mm2_tenths integer not null check (gauge_mm2_tenths in (10,15,25,40,60,100)),
-  bs_color text not null check (bs_color in ('BROWN','BLACK_SLEEVED_BROWN','GREY_SLEEVED_BROWN','BLUE','GREEN_YELLOW','DC_RED_BLACK')),
+  bs_color bs_color not null,
   owner_task_id uuid not null references field_tasks(id),
-  pull_status text not null default 'PLANNED' check (pull_status in ('PLANNED','PULLED','VERIFIED')),
+  pull_status pull_status not null default 'PLANNED',
   pulled_by uuid references employees(id), pulled_at timestamptz,
   verified_by uuid references employees(id), verified_at timestamptz,
   stripped_at timestamptz,
   strip_reason text check (strip_reason in ('CANCELLED_PRE_START','ABANDONED_IN_PLACE')),
-  physical_state text not null default 'ACTIVE_WIRE' check (physical_state in ('ACTIVE_WIRE','NEVER_PULLED','REMAINS_IN_PLACE')),
+  conductor_disposition conductor_disposition not null default 'ACTIVE_CONDUCTOR',   -- 01 разд. 2.4
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   row_version bigint not null default 1,
   unique (organization_id, project_id, conduit_id, wire_tag_code, owner_task_id),
   constraint cpi_strip_pair check ((stripped_at is null) = (strip_reason is null)),
-  constraint cpi_physical check ((stripped_at is null and physical_state = 'ACTIVE_WIRE')
-                                 or (stripped_at is not null and physical_state in ('NEVER_PULLED','REMAINS_IN_PLACE'))),
+  constraint cpi_physical check ((stripped_at is null and conductor_disposition = 'ACTIVE_CONDUCTOR')
+                                 or (stripped_at is not null and conductor_disposition in ('PURGED_UNPULLED','RETAINED_DEAD_ISOLATED'))),
   constraint cpi_pulled check (pull_status = 'PLANNED' or (pulled_by is not null and pulled_at is not null)),
   constraint cpi_verified check (pull_status <> 'VERIFIED' or (verified_by is not null and verified_at is not null
                                                               and verified_by <> pulled_by))
@@ -2171,7 +2168,8 @@ declare n integer;
 begin
   update conduit_pull_items
      set stripped_at = now(), strip_reason = p_reason,
-         physical_state = case when pull_status = 'PLANNED' then 'NEVER_PULLED' else 'REMAINS_IN_PLACE' end
+         conductor_disposition = case when pull_status = 'PLANNED' or p_reason = 'CANCELLED_PRE_START'
+                                      then 'PURGED_UNPULLED' else 'RETAINED_DEAD_ISOLATED' end::public.conductor_disposition
    where owner_task_id = p_task and stripped_at is null;
   get diagnostics n = row_count;
   return n;
@@ -2494,7 +2492,7 @@ $$;
 ```sql
 -- ===== WORKER_VIEW  (Apr, EM, E, AE) =====
 create view worker_tasks_v with (security_invoker = true) as
-select ft.id as task_id, ft.project_id, ft.task_key, ft.origin, ft.stage, ft.floor_id, ft.room_id,
+select ft.id as task_id, ft.project_id, ft.task_key, ft.task_origin_kind, ft.stage, ft.floor_id, ft.room_id,
        ft.floor_label, ft.room_label, ft.catalog_ref, ft.opening_id, ft.qty_milli, ft.done_qty_milli,
        ft.status, ft.cancellation_status, ft.z_datum, ft.z_mm, ft.dod_template_key, ft.xray_ref,
        ft.is_indivisible_team_task, ft.has_sync_conflict, ft.submit_media_state, ft.row_version, ft.updated_at,
@@ -2519,7 +2517,7 @@ select p.project_id, p.conduit_id,
        count(*) filter (where p.stripped_at is null and p.pull_status = 'PLANNED')  as planned_count,
        count(*) filter (where p.stripped_at is null and p.pull_status = 'PULLED')   as pulled_count,
        count(*) filter (where p.stripped_at is null and p.pull_status = 'VERIFIED') as verified_count,
-       count(*) filter (where p.physical_state = 'REMAINS_IN_PLACE')                as remains_in_place_count
+       count(*) filter (where p.conductor_disposition = 'RETAINED_DEAD_ISOLATED')    as remains_in_place_count
 from conduit_pull_items p group by p.project_id, p.conduit_id;
 
 create view worker_alerts_v with (security_invoker = true) as
