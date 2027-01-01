@@ -95,12 +95,22 @@ for fpath in sorted(scan_files):
         if re.search(r"#[0-9a-fA-F]{3,8}\b|\brgba?\s*\(|\bhsla?\s*\(", txt):
             errors.append(f"[{rel}] Forbidden raw color literal in .tsx ([INV-09]).")
 
-    # Cross-tab isolation ([INV-07]): domain tab modules must not import sibling tabs
+    # Cross-tab & Pass 1 ResourceClaim bus isolation ([INV-04], [INV-07])
     if "/tabs/" in rel and fpath.suffix in {".ts", ".tsx"}:
         my_tab = rel.split("/tabs/")[1].split("/")[0]
         for imp in re.findall(r"""from\s+['"]([^'"]+)['"]""", txt):
             if "/tabs/" in imp and f"/tabs/{my_tab}" not in imp:
                 errors.append(f"[{rel}] Forbidden cross-tab import '{imp}' ([INV-07]).")
+            if re.search(r"(?:^|/)(?:solver|pass2)(?:[./]|$)", imp):
+                errors.append(f"[{rel}] Forbidden Pass 2 solver import '{imp}' inside domain tab ([INV-07]).")
+
+    if rel in {"packages/engine/src/cy_bs7671.ts", "packages/engine/src/claims.ts"}:
+        forbidden_commercial = ("pockets", "payroll", "procurement", "ledger", "rework", "seed-catalog")
+        for imp in re.findall(r"""from\s+['"]([^'"]+)['"]""", txt):
+            if "/tabs/" in imp:
+                errors.append(f"[{rel}] Forbidden domain tab import '{imp}' in shared bus / physical core ([INV-07]).")
+            if any(re.search(rf"(?:^|/){mod}(?:\.js|\.ts)?$", imp) for mod in forbidden_commercial):
+                errors.append(f"[{rel}] Forbidden commercial module import '{imp}' in physical/Pass-1 bus ([INV-04], [INV-07]).")
 
 stage_order = ["0", "1A", "1B", "1C", "2", "3", "4", "5", "6", "7"]
 cur_idx = stage_order.index(cfg["currentStage"])

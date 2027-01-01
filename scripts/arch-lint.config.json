@@ -1,5 +1,5 @@
 {
-  "currentStage": "1B",
+  "currentStage": "1C",
   "invariants": [
     { "id": "INV-01", "enforcedFromStage": "1A" },
     { "id": "INV-02", "enforcedFromStage": "1A" },
