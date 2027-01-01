@@ -1725,97 +1725,97 @@ alter table public.node4_audit_log           enable row level security;  alter t
 
 -- Закупки: namespace procurement.% (DIRECTOR W, ACCOUNTANT W)
 create policy suppliers_select on public.suppliers for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.read'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.read'));
 create policy suppliers_write on public.suppliers for all to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'))
-  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'));
 create policy purchase_invoices_select on public.purchase_invoices for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.read'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.read'));
 create policy purchase_invoices_write on public.purchase_invoices for all to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'))
-  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'));
 create policy purchase_invoice_lines_select on public.purchase_invoice_lines for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.read'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.read'));
 create policy purchase_invoice_lines_write on public.purchase_invoice_lines for all to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'))
-  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'));
 create policy purchase_allocations_select on public.purchase_allocations for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.read'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.read'));
 create policy purchase_allocations_write on public.purchase_allocations for all to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'))
-  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'));
 create policy supplier_price_baselines_select on public.supplier_price_baselines for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.read'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.read'));
 create policy supplier_price_baselines_insert on public.supplier_price_baselines for insert to authenticated
-  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'));
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'));
 create policy price_drift_alerts_select on public.price_drift_alerts for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.read'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.read'));
 create policy price_drift_alerts_write on public.price_drift_alerts for all to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'))
-  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'));
 create policy roughin_basket_benchmarks_select on public.roughin_basket_benchmarks for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.read'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.read'));
 create policy roughin_basket_benchmarks_write on public.roughin_basket_benchmarks for all to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'))
-  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'));
 
 -- Счета клиентам: namespace finance.ar.% (DIRECTOR W, ACCOUNTANT W)
 create policy customers_select on public.customers for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.read'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.read'));
 create policy customers_write on public.customers for all to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'))
-  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'));
 create policy billing_plans_select on public.billing_plans for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.read'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.read'));
 create policy billing_plans_write on public.billing_plans for all to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'))
-  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'));
 create policy billing_milestones_select on public.billing_milestones for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.read'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.read'));
 create policy billing_milestones_write on public.billing_milestones for all to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'))
-  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'));
 create policy sales_invoice_counters_write on public.sales_invoice_counters for all to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'))
-  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'));
 create policy sales_invoices_select on public.sales_invoices for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.read'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.read'));
 create policy sales_invoices_write on public.sales_invoices for all to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'))
-  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'));
 create policy sales_invoice_lines_select on public.sales_invoice_lines for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.read'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.read'));
 create policy sales_invoice_lines_write on public.sales_invoice_lines for all to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'))
-  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'));
 create policy sales_invoice_payments_select on public.sales_invoice_payments for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.read'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.read'));
 create policy sales_invoice_payments_insert on public.sales_invoice_payments for insert to authenticated
-  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'));
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.ar.write'));
 
 -- Экспорт: namespace finance.cybooks.% (DIRECTOR R, ACCOUNTANT W); журнал зарплат дополнительно требует finance.payroll.read
 create policy accounting_export_batches_select on public.accounting_export_batches for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.cybooks.read'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.cybooks.read'));
 create policy accounting_export_batches_write on public.accounting_export_batches for all to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.cybooks.write'))
-  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.cybooks.write'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.cybooks.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.cybooks.write'));
 create policy accounting_export_lines_select on public.accounting_export_lines for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.cybooks.read')
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.cybooks.read')
          and (data_class <> 'PAYROLL' or auth_guard.has_perm('finance.payroll.read')));
 create policy accounting_export_lines_write on public.accounting_export_lines for all to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.cybooks.write')
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.cybooks.write')
          and (data_class <> 'PAYROLL' or auth_guard.has_perm('finance.payroll.read')))
-  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('finance.cybooks.write')
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.cybooks.write')
          and (data_class <> 'PAYROLL' or auth_guard.has_perm('finance.payroll.read')));
 
 -- Слепки (чтение по контракту; запись только через rpc_n4_register_snapshot) и аудит (audit.%)
 create policy node4_snapshots_select on public.node4_snapshots for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live()
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live()
          and case when contract_id = 'CTR-06' and direction = 'INBOUND' then auth_guard.has_perm('finance.payroll.read')
                   when contract_id = 'CTR-06' then auth_guard.has_perm('procurement.read')
                   else auth_guard.has_perm('finance.ar.read') end);
 create policy node4_audit_log_select on public.node4_audit_log for select to authenticated
-  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('audit.read'));
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('audit.read'));
 ```
 
 Право `W` включает `R`: `has_perm('x.write')` истинно при `W`, `has_perm('x.read')` — при `R` или `W`. Роли без прав в соответствующем namespace получают `0 rows` на `SELECT` и ошибку политики на запись (`[INV-04]`).
@@ -1828,7 +1828,7 @@ create or replace function public.rpc_n4_register_snapshot(
   p_contract text, p_direction public.n4_snapshot_direction, p_schema_version integer, p_rules_version uuid,
   p_project uuid, p_period text, p_source_id uuid, p_source_hash text, p_supersedes uuid, p_payload jsonb, p_payload_hash text)
 returns uuid language plpgsql security definer set search_path = public, pg_temp as $$
-declare v_id uuid; v_org uuid := (auth.jwt() ->> 'organization_id')::uuid;
+declare v_id uuid; v_org uuid := auth_guard.org_id();
 begin
   if not auth_guard.session_is_live() then raise exception 'SessionRevoked' using errcode = '42501'; end if;
   if not ((p_contract = 'CTR-06' and p_direction = 'OUTBOUND' and auth_guard.has_perm('procurement.write'))
@@ -1930,11 +1930,11 @@ select distinct on (organization_id, supplier_id, sku_code)
 -- Сводка НДС для декларации: OUTPUT (продажи) и INPUT (закупки)
 create view public.v_n4_vat_summary with (security_invoker = true) as
 select 'OUTPUT'::text as side, i.organization_id, to_char(i.invoice_date, 'YYYY-MM') as period_key,
-       l.vat_code::text as vat_code, l.vat_bps, sum(l.net_cents) as net_cents, sum(l.vat_cents) as vat_cents
+       l.vat_code::text as vat_code, l.vat_bps, sum(l.net_cents)::bigint as net_cents, sum(l.vat_cents)::bigint as vat_cents
   from public.sales_invoice_lines l join public.sales_invoices i on i.id = l.invoice_id
  where i.status in ('ISSUED','PARTIALLY_PAID','PAID','CREDITED') group by 1, 2, 3, 4, 5
 union all
-select 'INPUT'::text, p.organization_id, p.period_key, coalesce(l.vat_code::text, 'NO_VAT'), l.vat_bps, sum(l.net_cents), sum(l.vat_cents)
+select 'INPUT'::text, p.organization_id, p.period_key, coalesce(l.vat_code::text, 'NO_VAT'), l.vat_bps, sum(l.net_cents)::bigint, sum(l.vat_cents)::bigint
   from public.purchase_invoice_lines l join public.purchase_invoices p on p.id = l.purchase_invoice_id
  where p.status in ('ALLOCATED','POSTED') group by 1, 2, 3, 4, 5;
 ```

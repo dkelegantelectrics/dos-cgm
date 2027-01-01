@@ -39,8 +39,8 @@
 
 | Роль | `grade_rank` | Содержание | `pay_mode` | `base_daily_rate_cents` (эталон `Rules Engine`) | Особые поля `employees` |
 | :--- | :---: | :--- | :--- | ---: | :--- |
-| `Apr` | `0` | Ученик под надзором | `PIECEWORK_WITH_BASE_FLOOR` | `5000` (от 50 EUR / 8 ч) | `learning_incentive_eligible` (только `Apr`) |
-| `EM` | `1` | Помощник на массовых операциях | `PIECEWORK_WITH_BASE_FLOOR` | `8500` (~85 EUR / 8 ч) | `paired_lead_id` → `E` или `AE` |
+| `Apr` | `0` | Ученик под надзором | `PIECEWORK_WITH_BASE_FLOOR` | `5000` (от 50 EUR / 8 ч) | `learning_incentive_eligible` (`Apr` и `EM`) |
+| `EM` | `1` | Помощник на массовых операциях | `PIECEWORK_WITH_BASE_FLOOR` | `8500` (~85 EUR / 8 ч) | `paired_lead_id` → `E` или `AE`; `learning_incentive_eligible` (`Apr` и `EM`) |
 | `E` | `2` | Самостоятельный электромонтажник | `PIECEWORK_WITH_BASE_FLOOR` | `10000` (~100 EUR / 8 ч) | — |
 | `AE` | `3` | Ведущий мастер: сложные щиты, ведение участка, аварийные вызовы, надзор за `PIP` | `PIECEWORK_WITH_BASE_FLOOR` | `12000` (~120 EUR / 8 ч) | — |
 | `EE` | `4` | Инженер: топология щитов, пусконаладка, приборные испытания `STAGE_6_TESTING_EAC` | `HOURLY_PLUS_QUALITY_BONUS` | нет; эталон `hourly_rate_cents = 3000` | лицензия `ETEK_REGISTRATION` |
@@ -81,7 +81,7 @@
 - Суммы и режим неизменяемы после вставки; допустимы только переходы `PENDING_APPROVAL → APPROVED | REJECTED` и закрытие периода (триггер).
 - **Защита базы (`[INV-05]`):** профиль с `base_daily_rate_cents` ниже действующего принимается к утверждению только при заполненном `employee_consent_ref` (ссылка на подписанное работником дополнение к договору). Односторонних снижений базы в схеме нет.
 - `HOURLY_PLUS_QUALITY_BONUS`: `hourly_rate_cents` и `itr_quality_bonus_cap_bps` (максимум бонуса к начисленным часам; значение задаёт `DIRECTOR`, в `[0, 10000]`).
-- Профиль `Apr` содержит `probation_until` (учебный период); `learning_incentive_eligible` берётся из `employees`.
+- Профиль `Apr` и `EM` содержит `probation_until` (учебный период); `learning_incentive_eligible` берётся из `employees` (`role in ('Apr','EM')`).
 - В `[CTR-07]` уходит ссылка `comp_profile_ref` и (только для `Node 3`) суммы профиля.
 
 ### 2.5. История грейдов
@@ -150,9 +150,10 @@
 | Функция | Контракт |
 | :--- | :--- |
 | `auth_guard.session_is_live()` | `boolean`: строка `employees` с `id = auth.uid()` существует, статус не `ARCHIVED`, `login_enabled`, и `access_revoked_before is null or access_revoked_before <= to_timestamp(iat)` |
-| `auth_guard.current_org_id()` | `uuid` организации живой сессии, иначе `NULL` |
+| `auth_guard.current_org_id()` / `auth_guard.org_id()` | `uuid` организации живой сессии (`org_id()` — каноническая обёртка над `current_org_id()` для всех узлов `Nodes 1..5`), иначе `NULL` |
+| `auth_guard.is_on_shift(employee_id uuid, at timestamptz)` | `boolean`: наличие открытой смены `ON_SHIFT` сотрудника на момент `at` (`[INV-06]`, `[INV-09]`) |
 | `auth_guard.my_role()` | `employee_role` живой сессии, иначе `NULL` |
-| `auth_guard.has_perm(permission_key text)` | `boolean`: сессия жива и роль имеет грант в `role_permissions` (§10.2) |
+| `auth_guard.has_perm(permission_key text)` | `boolean`: сессия жива и роль имеет грант в `role_permissions` (§10.1–10.2) |
 
 ### 3.3. Поток увольнения (`employee_offboardings`)
 
@@ -259,9 +260,9 @@
 
 | Роль | `STAGE_1_BOXES` | `STAGE_2_CONTAINMENT` | `STAGE_3_CABLING` | `STAGE_4_DB_ENCLOSURES` | `STAGE_5_SECOND_FIX` | `STAGE_6_TESTING_EAC` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `Apr` | `SUP / SOFT` | `SUP / SOFT` | `SUP / SOFT` | `NONE / HARD` | `NONE / HARD` | `NONE / HARD` |
-| `EM` | `SUP / SOFT` | `SUP / SOFT` | `SUP / SOFT` | `NONE / HARD` | `NONE / SOFT` | `NONE / HARD` |
-| `E` | `FULL*` | `FULL*` | `FULL*` | `SUP / HARD` | `FULL*` | `NONE / HARD` |
+| `Apr` | `SUP / SOFT` | `SUP / SOFT` | `SUP / SOFT` | `NONE / SOFT` | `NONE / SOFT` | `NONE / HARD` |
+| `EM` | `SUP / SOFT` | `SUP / SOFT` | `SUP / SOFT` | `NONE / SOFT` | `NONE / SOFT` | `NONE / HARD` |
+| `E` | `FULL*` | `FULL*` | `FULL*` | `SUP / SOFT` | `FULL*` | `NONE / HARD` |
 | `AE` | `FULL*` | `FULL*` | `FULL*` | `FULL*` | `FULL*` | `SUP / HARD` |
 | `EE` | `NONE / SOFT` | `NONE / SOFT` | `NONE / SOFT` | `FULL` + `ETEK_REGISTRATION` | `NONE / SOFT` | `FULL` + `ETEK_REGISTRATION` |
 | `ESTIMATOR` | `NONE / HARD` | `NONE / HARD` | `NONE / HARD` | `NONE / HARD` | `NONE / HARD` | `NONE / HARD` |
@@ -269,9 +270,10 @@
 | `DIRECTOR` | `NONE / SOFT` | `NONE / SOFT` | `NONE / SOFT` | `NONE / SOFT` | `NONE / SOFT` | `NONE / SOFT` |
 | `ACCOUNTANT` | `NONE / HARD` | `NONE / HARD` | `NONE / HARD` | `NONE / HARD` | `NONE / HARD` | `NONE / HARD` |
 
-Пояснения:
+Пояснения (`Wave 4`, `docs/WORKFLOW.md` §15):
 
-- `E` на `STAGE_4_DB_ENCLOSURES` (`SUP / HARD`): простые боксы и шкафы собирает только под `AE`; без `AE` на задаче назначение блокируется. `AE` на `STAGE_6_TESTING_EAC` снимает показания только под `EE` (`SUP / HARD`).
+- В режиме мягкого запуска `Wave 4` внутренние допуски полевых грейдов по этапам `STAGE_1_BOXES..STAGE_5_SECOND_FIX` по умолчанию имеют `gating_mode = SOFT_WARNING` (`WARN`: разовый допуск возможен только решением `SUPERVISOR` или `DIRECTOR` через `hr.record_stage_admission_override(...)` с обязательной записью `reason >= 3` символов в `hr_audit_log`).
+- Статутные и конституционные шлюзы `P0` остаются безусловными `HARD_GATE` / `HARD_BLOCK` без права мягкого обхода: действующая лицензия `ETEK_REGISTRATION` на `STAGE_6_TESTING_EAC` (`AE` снимает показания только под `EE` `SUP / HARD`, `Apr`/`EM`/`E` — `NONE / HARD`), действительная поверка прибора `test_instruments`, а также `trust_level = 'HIGH_TRUST_BENCHMARK'` для задач `SHADOW_RUN` (`SHADOW_RUN_TRUST_REQUIRED`).
 - `EE` при `FULL` на `STAGE_4_DB_ENCLOSURES` и `STAGE_6_TESTING_EAC` — как инженер приёмки и испытаний: без действующей лицензии `ETEK_REGISTRATION` вердикт `DENY`.
 - `NONE / SOFT` у `EE` и `DIRECTOR` позволяет единичный выход на объект (например, замену) с `reason`; у `ESTIMATOR`, `SUPERVISOR`, `ACCOUNTANT` исполнение задач закрыто жёстко. `SUPERVISOR` принимает этапы через `qa.%`, а не как исполнитель.
 - Самоназначение (`self_assign_allowed`) — только для `E` и `AE` на этапах с `FULL`: резервные задачи при `BLOCKED_BY_TRADE` (`Zero Unpaid Idle`) они берут сами; `Apr` и `EM` назначаются ведущим (`AE` с правом `field.lead`) или `DIRECTOR`/`SUPERVISOR`. Кто вправе назначать — определяет `02` по правам `field.lead` и `qa.write`; `Node 5` задаёт только допуск исполнителя.
@@ -284,7 +286,7 @@
 | Ведущий `Apr` | любой `E` / `AE` с допуском `FULL` к этапу, назначенный соисполнителем той же задачи |
 | Предел нагрузки ведущего | `apprentice_supervision_max_per_lead` (ключ `Rules Engine`) одновременных `Apr` + `EM` на ведущего |
 | Ведущий отсутствует (нет смены `ON_SHIFT`) | задача `SUPERVISED` для подопечного блокируется по режиму `gating_mode` |
-| Учебный бонус | `learning_incentive_eligible = TRUE` только у `Apr`; его начисление — `03` |
+| Учебный бонус | `learning_incentive_eligible = TRUE` у младших полевых грейдов `Apr` и `EM`; финансируется строго из корпоративного `6. Company Expenses` (`03` §2.1, §2.8) |
 
 ### 5.4. Эталонная функция допуска
 
@@ -532,10 +534,14 @@ export function checkStageAdmission(
 | :--- | :--- |
 | `read` | `R`, `W` или `Wd` |
 | `read_own` | `Rs`, `R` или `W` (только собственные строки; фильтр по владельцу задают политики таблицы) |
-| `write_draft` | `Wd` или `W` |
+| `write_draft` / `quote.draft.write` | `Wd` на `quote` (`ESTIMATOR`) или явный грант `W` на `quote.draft` (`DIRECTOR`) |
+| `solve`, `clone` (`quote.solve`, `quote.clone`) | `W` или `Wd` на `quote` (`EE`, `ESTIMATOR`, `DIRECTOR`) |
 | `write` | `W` |
+| `sync`, `publish`, `approve`, `sign`, `adjust` | Явный подпространственный грант `W` (`field.sync`, `qa.snapshot`, `quote.approve`, `quote.sign`, `quote.adjust`) |
 
-Грант на `namespace` действует на все вложенные подпространства (`hr` покрывает `hr.licenses`); грант на вложенное подпространство родителя не открывает. Запись `W` и черновая запись `Wd` включают чтение.
+Грант на `namespace` действует на вложенные подпространства того же контура (`hr` покрывает `hr.licenses`), однако **два контура жёстко изолированы от наследования сверху (`ADR-002`)**:
+1. Ценовое поддерево `quote.price.%` изолировано от инженерного гранта `quote` (`[INV-04]`, поэтому `EE` с `quote = W` и `SUPERVISOR` с `quote = R` никогда не получают `quote.price.*`).
+2. Привилегированные ключи жизненного цикла (`quote.approve`, `quote.sign`, `quote.adjust`, `qa.template.write`, `qa.snapshot.publish`) разрешаются строго по явным подпространственным грантам роли `DIRECTOR` в `hr.seed_org_defaults` (поэтому `EE` не может утверждать КП или подписывать договор, а `SUPERVISOR` не правит эталонные шаблоны и не публикует слепки закрытия).
 
 ### 10.2. Отображение «роль → ключи» (реализация `§6.2` `00_MASTER_CONTEXT.md`)
 
@@ -543,15 +549,15 @@ export function checkStageAdmission(
 
 | Роль | Гранты `namespace = access` |
 | :--- | :--- |
-| `Apr` | `field=Rs`, `finance.payroll=Rs`, `hr=Rs`, `assets=Rs` |
-| `EM` | `field=Rs`, `finance.payroll=Rs`, `hr=Rs`, `assets=Rs` |
-| `E` | `field=Rs`, `field.vo=W`, `finance.payroll=Rs`, `hr=Rs`, `assets=Rs` |
-| `AE` | `field=Rs`, `field.vo=W`, `field.lead=W`, `finance.payroll=Rs`, `hr=Rs`, `assets=Rs` |
-| `EE` | `catalog=R`, `quote=W`, `field=R`, `qa.milestone=W`, `finance.payroll=Rs`, `hr=Rs`, `assets=R` |
+| `Apr` | `field=Rs`, `field.sync=W`, `finance.payroll=Rs`, `hr=Rs`, `assets=Rs` |
+| `EM` | `field=Rs`, `field.sync=W`, `finance.payroll=Rs`, `hr=Rs`, `assets=Rs` |
+| `E` | `field=Rs`, `field.sync=W`, `field.vo=W`, `finance.payroll=Rs`, `hr=Rs`, `assets=Rs` |
+| `AE` | `field=Rs`, `field.sync=W`, `field.vo=W`, `field.lead=W`, `finance.payroll=Rs`, `hr=Rs`, `assets=Rs` |
+| `EE` | `catalog=R`, `quote=W`, `field=R`, `field.sync=W`, `qa.milestone=W`, `qa.spec_change=W`, `finance.payroll=Rs`, `hr=Rs`, `assets=R` |
 | `ESTIMATOR` | `catalog=R`, `quote=Wd`, `quote.price.client=R`, `hr=Rs` |
-| `SUPERVISOR` | `catalog=R`, `quote=R`, `field=R`, `qa=W`, `finance.payroll=Rs`, `hr=Rs`, `hr.roster=R`, `hr.licenses=R`, `hr.admission=R`, `assets=R` |
-| `DIRECTOR` | `catalog=W`, `quote=W`, `quote.price=W`, `field=R`, `qa=W`, `finance.pockets=W`, `finance.payroll=W`, `finance.comp=W`, `finance.ar=W`, `finance.cybooks=R`, `procurement=W`, `hr=W`, `assets=W`, `rules=W`, `audit=R` |
-| `ACCOUNTANT` | `catalog=R`, `quote=R`, `quote.price=R`, `finance.pockets.summary=R`, `finance.payroll=R`, `finance.ar=W`, `finance.cybooks=W`, `procurement=W`, `assets=R` |
+| `SUPERVISOR` | `catalog=R`, `quote=R`, `field=R`, `field.sync=W`, `qa=W`, `finance.payroll=Rs`, `hr=Rs`, `hr.roster=R`, `hr.licenses=R`, `hr.admission=R`, `assets=R` |
+| `DIRECTOR` | `catalog=W`, `quote=W`, `quote.draft=W`, `quote.approve=W`, `quote.sign=W`, `quote.adjust=W`, `quote.price=W`, `field=R`, `qa=W`, `qa.template=W`, `qa.snapshot=W`, `finance.pockets=W`, `finance.payroll=W`, `finance.comp=W`, `finance.ar=W`, `finance.cybooks=R`, `procurement=W`, `hr=W`, `assets=W`, `rules=W`, `audit=R` |
+| `ACCOUNTANT` | `catalog=R`, `quote=R`, `quote.price=R`, `finance.pockets=R`, `finance.payroll=R`, `finance.ar=W`, `finance.cybooks=W`, `procurement=W`, `assets=R` |
 
 Сверка с §6.2 `00_MASTER_CONTEXT.md`:
 
@@ -875,7 +881,7 @@ create table employees (
   constraint employees_paired_lead_fk foreign key (paired_lead_id, organization_id) references employees (id, organization_id),
   constraint employees_paired_lead_role_chk check (role = 'EM' or paired_lead_id is null),
   constraint employees_paired_lead_self_chk check (paired_lead_id is distinct from id),
-  constraint employees_learning_chk check (not learning_incentive_eligible or role = 'Apr'),
+  constraint employees_learning_chk check (not learning_incentive_eligible or role in ('Apr','EM')),
   constraint employees_archived_chk check ((employment_status = 'ARCHIVED') = (terminated_on is not null)),
   constraint employees_archived_revoked_chk check (employment_status <> 'ARCHIVED' or access_revoked_before = 'infinity'::timestamptz)
 );
@@ -1299,6 +1305,22 @@ language sql stable security definer set search_path = '' as $$
   select e.organization_id from public.employees e where e.id = auth.uid() and auth_guard.session_is_live()
 $$;
 
+create or replace function auth_guard.org_id() returns uuid
+language sql stable security definer set search_path = '' as $$
+  select auth_guard.current_org_id()
+$$;
+
+create or replace function auth_guard.is_on_shift(p_employee_id uuid, p_at timestamptz default now()) returns boolean
+language sql stable security definer set search_path = '' as $$
+  select exists (
+    select 1 from public.attendance_shifts s
+    where s.employee_id = p_employee_id
+      and s.status = 'ON_SHIFT'
+      and s.started_at <= p_at
+      and (s.ended_at is null or s.ended_at >= p_at)
+  )
+$$;
+
 create or replace function auth_guard.my_role() returns public.employee_role
 language sql stable security definer set search_path = '' as $$
   select e.role from public.employees e where e.id = auth.uid() and auth_guard.session_is_live()
@@ -1311,14 +1333,41 @@ language sql stable security definer set search_path = '' as $$
     from public.employees e
     join public.role_permissions rp on rp.organization_id = e.organization_id and rp.role = e.role
     where e.id = auth.uid()
-      and (rp.namespace = regexp_replace(permission_key, '\.[a-z_]+$', '')
-           or left(regexp_replace(permission_key, '\.[a-z_]+$', ''), length(rp.namespace) + 1) = rp.namespace || '.')
-      and case substring(permission_key from '\.([a-z_]+)$')
-            when 'read'        then rp.access in ('R','W','Wd')
-            when 'read_own'    then rp.access in ('Rs','R','W')
-            when 'write_draft' then rp.access in ('Wd','W')
-            when 'write'       then rp.access = 'W'
-            else false end
+      and case
+            -- Привилегированные ключи жизненного цикла: строго явный грант (только DIRECTOR)
+            when permission_key in ('quote.approve','quote.sign','quote.adjust') then
+              rp.namespace = permission_key and rp.access = 'W'
+            when permission_key = 'qa.template.write' then
+              rp.namespace = 'qa.template' and rp.access = 'W'
+            when permission_key = 'qa.snapshot.publish' then
+              rp.namespace = 'qa.snapshot' and rp.access = 'W'
+            -- Полевая синхронизация Envelope v1: явный грант field.sync
+            when permission_key = 'field.sync' then
+              rp.namespace = 'field.sync' and rp.access = 'W'
+            -- Черновая запись сметы: ESTIMATOR (quote = Wd) и DIRECTOR (quote.draft = W), без EE
+            when permission_key = 'quote.draft.write' then
+              (rp.namespace = 'quote' and rp.access = 'Wd')
+              or (rp.namespace = 'quote.draft' and rp.access = 'W')
+            -- Решатель графа и клонирование проекта: EE, ESTIMATOR, DIRECTOR
+            when permission_key in ('quote.solve','quote.clone') then
+              rp.namespace = 'quote' and rp.access in ('W','Wd')
+            else
+              (
+                rp.namespace = regexp_replace(permission_key, '\.[a-z_]+$', '')
+                or (
+                  left(regexp_replace(permission_key, '\.[a-z_]+$', ''), length(rp.namespace) + 1) = rp.namespace || '.'
+                  -- Изоляция ценового дерева quote.price.% от инженерного гранта quote [INV-04]
+                  and not (rp.namespace = 'quote' and permission_key like 'quote.price.%')
+                  and not (rp.namespace = 'qa' and (permission_key like 'qa.template.%' or permission_key like 'qa.snapshot.%'))
+                )
+              )
+              and case substring(permission_key from '\.([a-z_]+)$')
+                    when 'read'        then rp.access in ('R','W','Wd')
+                    when 'read_own'    then rp.access in ('Rs','R','W')
+                    when 'write_draft' then rp.access in ('Wd','W')
+                    when 'write'       then rp.access = 'W'
+                    else false end
+          end
   )
 $$;
 
@@ -1380,6 +1429,45 @@ begin
     if v_lead_ok then return 'ALLOW'; end if;
   end if;
   return case when r.gating_mode = 'HARD_GATE' then 'DENY' else 'WARN' end;
+end $$;
+
+create or replace function hr.record_stage_admission_override(
+  p_employee uuid,
+  p_stage public.installation_stage,
+  p_task_id uuid,
+  p_reason text
+) returns uuid
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_org uuid := auth_guard.current_org_id();
+  v_verdict text;
+  v_log_id uuid;
+begin
+  if not auth_guard.session_is_live() or v_org is null then
+    raise exception 'SessionRevoked' using errcode = '42501';
+  end if;
+  if not (auth_guard.has_perm('qa.dispatch.write') or auth_guard.has_perm('hr.admission.write')) then
+    raise exception 'PermissionDenied: stage admission override requires SUPERVISOR or DIRECTOR' using errcode = '42501';
+  end if;
+  if length(btrim(coalesce(p_reason, ''))) < 3 then
+    raise exception 'ReasonRequired' using errcode = 'P0001';
+  end if;
+  if not exists (select 1 from public.employees e where e.id = p_employee and e.organization_id = v_org) then
+    raise exception 'EmployeeNotFound' using errcode = 'P0001';
+  end if;
+  v_verdict := hr.check_stage_admission(p_employee, p_stage, null, 'LIVE_VALIDATED');
+  if v_verdict in ('DENY','DENY_SHADOW_RUN_TRUST_REQUIRED') then
+    raise exception 'StageAdmissionHardGate: statutory P0 / HARD_GATE admission (%) cannot be overridden', v_verdict using errcode = 'P0001';
+  end if;
+  insert into public.hr_audit_log (
+    organization_id, actor_employee_id, action, subject_table, subject_id, subject_employee_id,
+    entry_source, approval_status, reason, after_state
+  ) values (
+    v_org, auth.uid(), 'STAGE_ADMISSION_WARN_OVERRIDE', 'stage_admission_rules', p_task_id, p_employee,
+    'HUMAN_ACTION', 'APPROVED', btrim(p_reason),
+    jsonb_build_object('stage', p_stage, 'verdict', v_verdict)
+  ) returning id into v_log_id;
+  return v_log_id;
 end $$;
 
 create or replace function hr.revoke_access(p_employee uuid, p_reason text, p_permanent boolean default false,
@@ -1887,24 +1975,27 @@ language plpgsql security definer set search_path = '' as $$
 begin
   insert into public.role_permissions (organization_id, role, namespace, access)
   select p_org, g.role::public.employee_role, g.ns, g.acc from (values
-    ('Apr','field','Rs'),('Apr','finance.payroll','Rs'),('Apr','hr','Rs'),('Apr','assets','Rs'),
-    ('EM','field','Rs'),('EM','finance.payroll','Rs'),('EM','hr','Rs'),('EM','assets','Rs'),
-    ('E','field','Rs'),('E','field.vo','W'),('E','finance.payroll','Rs'),('E','hr','Rs'),('E','assets','Rs'),
-    ('AE','field','Rs'),('AE','field.vo','W'),('AE','field.lead','W'),('AE','finance.payroll','Rs'),('AE','hr','Rs'),('AE','assets','Rs'),
-    ('EE','catalog','R'),('EE','quote','W'),('EE','field','R'),('EE','qa.milestone','W'),('EE','finance.payroll','Rs'),('EE','hr','Rs'),('EE','assets','R'),
+    ('Apr','field','Rs'),('Apr','field.sync','W'),('Apr','finance.payroll','Rs'),('Apr','hr','Rs'),('Apr','assets','Rs'),
+    ('EM','field','Rs'),('EM','field.sync','W'),('EM','finance.payroll','Rs'),('EM','hr','Rs'),('EM','assets','Rs'),
+    ('E','field','Rs'),('E','field.sync','W'),('E','field.vo','W'),('E','finance.payroll','Rs'),('E','hr','Rs'),('E','assets','Rs'),
+    ('AE','field','Rs'),('AE','field.sync','W'),('AE','field.vo','W'),('AE','field.lead','W'),('AE','finance.payroll','Rs'),('AE','hr','Rs'),('AE','assets','Rs'),
+    ('EE','catalog','R'),('EE','quote','W'),('EE','field','R'),('EE','field.sync','W'),('EE','qa.milestone','W'),('EE','qa.spec_change','W'),('EE','finance.payroll','Rs'),('EE','hr','Rs'),('EE','assets','R'),
     ('ESTIMATOR','catalog','R'),('ESTIMATOR','quote','Wd'),('ESTIMATOR','quote.price.client','R'),('ESTIMATOR','hr','Rs'),
-    ('SUPERVISOR','catalog','R'),('SUPERVISOR','quote','R'),('SUPERVISOR','field','R'),('SUPERVISOR','qa','W'),
+    ('SUPERVISOR','catalog','R'),('SUPERVISOR','quote','R'),('SUPERVISOR','field','R'),('SUPERVISOR','field.sync','W'),('SUPERVISOR','qa','W'),
     ('SUPERVISOR','finance.payroll','Rs'),('SUPERVISOR','hr','Rs'),('SUPERVISOR','hr.roster','R'),('SUPERVISOR','hr.licenses','R'),
     ('SUPERVISOR','hr.admission','R'),('SUPERVISOR','assets','R'),
-    ('DIRECTOR','catalog','W'),('DIRECTOR','quote','W'),('DIRECTOR','quote.price','W'),('DIRECTOR','field','R'),('DIRECTOR','qa','W'),
+    ('DIRECTOR','catalog','W'),('DIRECTOR','quote','W'),('DIRECTOR','quote.draft','W'),('DIRECTOR','quote.approve','W'),
+    ('DIRECTOR','quote.sign','W'),('DIRECTOR','quote.adjust','W'),('DIRECTOR','quote.price','W'),('DIRECTOR','field','R'),
+    ('DIRECTOR','qa','W'),('DIRECTOR','qa.template','W'),('DIRECTOR','qa.snapshot','W'),
     ('DIRECTOR','finance.pockets','W'),('DIRECTOR','finance.payroll','W'),('DIRECTOR','finance.comp','W'),('DIRECTOR','finance.ar','W'),
     ('DIRECTOR','finance.cybooks','R'),('DIRECTOR','procurement','W'),('DIRECTOR','hr','W'),('DIRECTOR','assets','W'),
     ('DIRECTOR','rules','W'),('DIRECTOR','audit','R'),
-    ('ACCOUNTANT','catalog','R'),('ACCOUNTANT','quote','R'),('ACCOUNTANT','quote.price','R'),('ACCOUNTANT','finance.pockets.summary','R'),
+    ('ACCOUNTANT','catalog','R'),('ACCOUNTANT','quote','R'),('ACCOUNTANT','quote.price','R'),('ACCOUNTANT','finance.pockets','R'),
     ('ACCOUNTANT','finance.payroll','R'),('ACCOUNTANT','finance.ar','W'),('ACCOUNTANT','finance.cybooks','W'),
     ('ACCOUNTANT','procurement','W'),('ACCOUNTANT','assets','R')
   ) as g(role, ns, acc);
 
+  -- Wave 4: внутренние этапы STAGE_1..STAGE_5 по умолчанию SOFT_WARNING; статутный P0 STAGE_6_TESTING_EAC (ETEK_REGISTRATION) — HARD_GATE
   -- F+ : FULL с самоназначением; F : FULL; S:<режим> : SUPERVISED; N:<режим> : NONE
   insert into public.stage_admission_rules (organization_id, rules_version_id, role, stage, admission, gating_mode, self_assign_allowed, required_license_kind)
   select p_org, p_rules_version, m.role::public.employee_role,
@@ -1914,9 +2005,9 @@ begin
          c.cell = 'F+',
          (case when m.role = 'EE' and left(c.cell, 1) = 'F' then 'ETEK_REGISTRATION' end)::public.license_kind
   from (values
-    ('Apr',        array['S:SOFT','S:SOFT','S:SOFT','N:HARD','N:HARD','N:HARD']),
-    ('EM',         array['S:SOFT','S:SOFT','S:SOFT','N:HARD','N:SOFT','N:HARD']),
-    ('E',          array['F+','F+','F+','S:HARD','F+','N:HARD']),
+    ('Apr',        array['S:SOFT','S:SOFT','S:SOFT','N:SOFT','N:SOFT','N:HARD']),
+    ('EM',         array['S:SOFT','S:SOFT','S:SOFT','N:SOFT','N:SOFT','N:HARD']),
+    ('E',          array['F+','F+','F+','S:SOFT','F+','N:HARD']),
     ('AE',         array['F+','F+','F+','F+','F+','S:HARD']),
     ('EE',         array['N:SOFT','N:SOFT','N:SOFT','F','N:SOFT','F']),
     ('ESTIMATOR',  array['N:HARD','N:HARD','N:HARD','N:HARD','N:HARD','N:HARD']),
@@ -1948,14 +2039,30 @@ grant insert, update on organizations, employees, employee_comp_profiles, employ
   performance_escalations, pip_plans, employee_offboardings, assets, asset_assignments, vehicles, test_instruments to authenticated;
 grant insert on stage_admission_rules, employer_burden_components, instrument_calibrations to authenticated;
 grant execute on function hr.revoke_access(uuid, text, boolean, boolean), hr.change_role(uuid, public.employee_role, public.grade_change_kind, text, uuid),
-  hr.check_stage_admission(uuid, public.installation_stage, uuid, public.norm_maturity_status), hr.instrument_is_selectable(uuid, date), hr.employer_burden_bps(uuid) to authenticated;
+  hr.check_stage_admission(uuid, public.installation_stage, uuid, public.norm_maturity_status), hr.record_stage_admission_override(uuid, public.installation_stage, uuid, text),
+  hr.instrument_is_selectable(uuid, date), hr.employer_burden_bps(uuid) to authenticated;
 -- DELETE и TRUNCATE не выдаются никому; seed_org_defaults и insert_workforce_snapshot исполняет service_role.
 grant execute on function hr.seed_org_defaults(uuid, uuid), hr.insert_workforce_snapshot(uuid, uuid, public.snapshot_trigger, jsonb, text) to service_role;
 ```
 
 ---
 
-## 16. Матрица `RLS`: роль × таблица (`Node 5`)
+## 16. Reserved Extension — Stage 7: Corporate Academy & Field Handbook (`0002_academy_and_handbook.sql`)
+
+Таблицы корпоративной Академии и полевого справочника **не входят** в базовую миграцию `0001_initial_schema.sql` (`122` таблицы) и зарезервированы за отдельной миграцией **`supabase/migrations/0002_academy_and_handbook.sql` (`Stage 7`, `docs/WORKFLOW.md` §14)**; все стыки идентичности, допусков и финансирования зафиксированы уже в `0001`:
+
+| Стык / контур `Stage 7` | Зафиксированное архитектурное правило |
+| :--- | :--- |
+| Лимит активных кейсов | Жёсткий потолок **`80–120` активных полевых кейсов Кипра** (`CY_BS7671 / EAC`) с детерминированным автоархивированием устаревших версий при выпуске заменяющего стандарта |
+| `1-click ★ В Академию` и `PII scrub` | Номинация реального полевого разбора из карточки `QA` (`SUPERVISOR` / `DIRECTOR`) попадает строго в очередь `PII scrub` (обязательная очистка лиц, имён клиентов, адресов и координат до публикации в справочнике `[INV-06]`) |
+| `Field Handbook` (`0 €`) | Двуязычный офлайн-справочник узлов и этапов в `BYOD_PERSONAL_PWA` и `BENCH_DRAWING_VIEWER` без денежных полей (`[INV-04]`, `[INV-09]`) |
+| Изолированный офисный экзамен | Прямой `RLS DENY` на `rubric_json` и эталонные ответы для всех сдающих; выдача билета и проверка выполняются строго через `SECURITY DEFINER` ticket RPC; опциональная карта пробелов `LLMGateway` сохраняется исключительно в статусе `PENDING_DIRECTOR_REVIEW` (`[INV-06]`, ноль автоизменений грейда, оплаты или допуска) |
+| Сертификаты `+365d` и аудит | Успешно подтверждённые сертификаты узлов/этапов со сроком действия `+365d` связываются с `stage_admission_rules` и append-only журналом `skill_audit_log` (`[INV-03]`) |
+| Источник финансирования | Вознаграждения `STANDARD_CONTRIBUTION` и учебные выплаты младших полевых грейдов `Apr`/`EM` (`employees.learning_incentive_eligible = TRUE`) финансируются **исключительно из корпоративного кармана `6. Company Expenses` (`P6_COMPANY_EXPENSES`)** после утверждения `DIRECTOR` (`03` §2.1, §2.8), никогда из `2. Motivation` или `3. Buffer / AWP` |
+
+---
+
+## 17. Матрица `RLS`: роль × таблица (`Node 5`)
 
 Обозначения: `W` — чтение и запись, `R` — чтение всех строк организации, `Rs` — только собственные строки, `Ws` — собственные строки на запись, `—` — запрет (`0 rows`). Столбец «Ключ политики» — права `auth_guard.has_perm()`; везде добавляется `organization_id = auth_guard.current_org_id()` и kill-switch.
 
@@ -1986,7 +2093,7 @@ grant execute on function hr.seed_org_defaults(uuid, uuid), hr.insert_workforce_
 
 ---
 
-## 17. RPC-контракты `Node 5`
+## 18. RPC-контракты `Node 5`
 
 | Функция | Вызывает | Действие | Статус / аудит |
 | :--- | :--- | :--- | :--- |

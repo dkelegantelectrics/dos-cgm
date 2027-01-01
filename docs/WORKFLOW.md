@@ -1,6 +1,6 @@
 # WORKFLOW — DOS:CGM: рабочий процесс, память, CI, красная команда, дорожная карта (Слой L1)
 
-> **Статус:** канонический дом процесса разработки `DOS:CGM`: 4-слойная память, правила «одного дома» и «выпуска спецификаций», среда `Crostini`, тестирование `pglite`, `GitHub Actions`, делегирование `MA-01 <-> agy`, отладка, красная команда, панч-лист, волны запуска, дорожная карта Stage `0..6`.
+> **Статус:** канонический дом процесса разработки `DOS:CGM`: 4-слойная память, правила «одного дома» и «выпуска спецификаций», среда `Crostini`, тестирование `pglite`, `GitHub Actions`, делегирование `MA-XX <-> agy`, отладка, красная команда, панч-лист, волны запуска, дорожная карта Stage `0..7`.
 > **Не здесь:** инварианты, контракты, роли — `00_MASTER_CONTEXT.md`; токены и плотности — `DESIGN.md`; правила узлов — `01`..`05`.
 > **Живой указатель сессии:** `docs/SESSION_HANDOFF.md` (содержит `Open Punchlist`).
 
@@ -316,17 +316,17 @@ describe('quote_versions: RLS и Freeze', () => {
 
 ---
 
-## 9. Делегирование `MA-01 <-> agy`
+## 9. Делегирование `MA-XX <-> agy`
 
-`MA-01` — ведущий агент-планировщик; `agy` — исполнитель (`Antigravity CLI`). Между ними передаётся **исход** (outcome), а не список шагов.
+`MA-XX` (`MA-01`..) — ведущий агент-планировщик; `agy` — исполнитель (`Antigravity CLI`). Между ними передаётся **исход** (outcome), а не список шагов.
 
-### 9.1. `Outcome Delegation`
+### 9.1. `Outcome Delegation` и правило скачиваемого брифа (`Downloadable Brief File Rule`)
 
 | Правило | Содержание |
 | :--- | :--- |
 | Бриф как исход | Бриф описывает желаемое состояние системы, критерии приёмки (тесты, Gates) и границы; не предписывает порядок правок |
 | Структура брифа | `Goal`, `Acceptance` (команды проверки и ожидаемый результат), `Scope` (файлы и слои `L0..L2`), `Out of scope`, `Context` (ссылки на дома фактов) |
-| Файл брифа | Бриф записывается файлом в `.local/briefs/` и передаётся по пути |
+| **Downloadable Brief File Rule (`Crostini dkaskurs@penguin`)** | Каждый технический бриф от `MA-XX` передаётся как **скачиваемый `.md`-файл**, сохраняемый в папку Linux (`~/dos-cgm/.local/briefs/` или `~/` через `Linux files` ChromeOS), и **всегда сопровождается точной однострочной командой copy-paste для `agy`**, читающей и исполняющей этот файл (инструменты буфера обмена графической оболочки Wayland не используются) |
 | Контекст | Рабочий контекст сессии `ctx <= 60 %`; при достижении порога агент пишет `SESSION_HANDOFF.md`, завершает сессию, следующий исход начинается с `/clear` |
 | Границы полномочий | Агент не меняет `L0` и `Locked Tests` без явного разрешения человека |
 | Возврат результата | Агент возвращает отчёт файлом в `.local/reports/`: что изменено, какие Gates зелёные, новые пункты панч-листа |
@@ -429,7 +429,7 @@ Preview-First: агент поднимает dev-сервер на `localhost:51
 
 ## 13. `Read-Only Red-Team` (красная команда)
 
-Обязательный контрольный проход перед закрытием каждого Stage `1..6` и перед каждой волной запуска (§15).
+Обязательный контрольный проход перед закрытием каждого Stage `1..7` и перед каждой волной запуска (§15).
 
 | Параметр | Значение |
 | :--- | :--- |
@@ -455,28 +455,29 @@ Preview-First: агент поднимает dev-сервер на `localhost:51
 
 ---
 
-## 14. Дорожная карта Stage `0..6`
+## 14. Дорожная карта Stage `0..7`
 
 | Stage | Название | Содержание | Критерии выхода |
 | :--- | :--- | :--- | :--- |
-| `0` | Clean Docs & Repo Bootstrap | Этот комплект: `L0`, `01`..`05`, `DESIGN.md`, `WORKFLOW.md`, `AGENTS.md`, `SESSION_HANDOFF.md`, скрипт `verify-zero-legacy.sh`, каркас `GitHub Actions` | `Zero-Legacy Grep = 0 matches`; все ссылки `[INV-nn]`, `[CTR-nn]`, `code_key` разрешаются; каждый факт в одном доме; `docs-links` зелёный; репозиторий собирается пустым каркасом |
-| `1` | Schema `0001` + Pure Graph / 7-Pocket Engine | `0001_initial_schema.sql` (все таблицы реестра владения, `RLS`, `Freeze`, kill-switch); чистое ядро графа (`Unified Graph Solver`) и движок 7 карманов на `BigInt`; `Rules Engine` (без зашитых ставок) | Gates `sql`, `sql-static`, `unit`, `arch-lint` зелёные; `SQL`-пакет `< 15s`; векторы `TV-01..TV-07` и `fast-check` законы сохранения карманов и остатка центов; обратные теги для `[INV-01]`..`[INV-09]`; красная команда без `S1` |
-| `2` | Node 1 Web (`Office Dense`) | Каталог (`norm_maturity_status`), 6 вкладок доменов, редактор плана, смета, КП, `Explain Calculation`, `Shift+P`, `Saved Presets`, `cy_bs7671.ts` viewer; печать `A4` | Gate `lint-ui` зелёный; экраны осмотрены на `localhost:5173`; клиентское КП без утечек (тест `zero leak`); расчёт двухэтажного дома `60–105 min` воспроизводим; `[CTR-01]`..`[CTR-03]` производитель реализован; Wave 1 готова (§15) |
+| `0` | Clean Docs & Repo Bootstrap (`0.1..0.4`) | Комплект `L0`, `01`..`05`, `DESIGN.md`, `WORKFLOW.md`, `AGENTS.md`, `SESSION_HANDOFF.md`, `docs/archive/DECISIONS.md`, `Block A` overrides + стыки `Stage 7`, унификация `auth_guard`, скрипты `verify-zero-legacy.sh` и `verify-doc-schema-consistency.py` | `Zero-Legacy Grep = 0 matches`; `122` таблицы и `104` `ENUM` согласованы; все ссылки `[INV-nn]`, `[CTR-nn]`, `code_key` разрешаются; каждый факт в одном доме |
+| `1` | Schema `0001` + Pure Graph / 7-Pocket Engine (`1A / 1B / 1C`) | **`1A`**: `0001_initial_schema.sql` (`122` таблицы, `104` `ENUM`, `RLS`, `Freeze`, kill-switch, `Block A` RPC) + `pglite`-пакет `< 15s` + CI Gates. **`1B`**: `@dos-cgm/engine` — `0 + 7` карманов, `Rules Engine` без `.default()`, ежемесячный зарплатный леджер Кипра (`TV-01..TV-07`, `fast-check`). **`1C`**: `Unified Graph Solver`, `cy_bs7671.ts`, `compileBom` (с наложением `Project Override`) и детерминированный JSON/CSV-загрузчик + `Zod`-валидатор `Cyprus Seed Catalog` (`ESTIMATION_FEE_SKU`, `EXT_RING_10MM`, `DIN_RAIL_BRACKET_SHELLY_PLUS`) | Gates `sql`, `sql-static`, `unit`, `arch-lint` зелёные; `SQL`-пакет `< 15s`; векторы `TV-01..TV-07` и `fast-check` законы сохранения карманов и остатка центов; обратные теги для `[INV-01]`..`[INV-09]`; красная команда без `S1` |
+| `2` | Node 1 Web (`Office Dense`) | Каталог (`norm_maturity_status`, `+ Save to Catalog`, `+ New SKU`), 6 вкладок доменов, редактор плана, смета (`Project Override`), КП, `Explain Calculation`, `Shift+P`, `Saved Presets`, `cy_bs7671.ts` viewer; печать `A4` | Gate `lint-ui` зелёный; экраны осмотрены на `localhost:5173`; клиентское КП без утечек (тест `zero leak`); расчёт двухэтажного дома `60–105 min` воспроизводим; `[CTR-01]`..`[CTR-03]` производитель реализован; Wave 1 готова (§15) |
 | `3` | Node 2 BYOD Field Web PWA | Кроссплатформенное `BYOD Mobile Web PWA` (`Android Chrome` и `iOS Safari`, режимы `field_session_mode`), `Field Rugged`, офлайн-очередь, `dod_checklist`, предзаливочный водораздел `First Fix` со шнуром `draw_rope_left_in_place`, нативная камера `2048–2560 px` (`0.5x`) с 4 защитами, `TUS` -> `R2` (с очисткой блоба из `IndexedDB`) -> `NAS`, двусторонняя передача участков `task_handover_pacts`, фильтр помех `project_friction_events -> claim_candidates` (`VO / EOT`) | Офлайн-сценарии синхронизации зелёные; ноль `€` на рабочих вкладках + 1-тап шторка `•••• €` в `My Pay` (`BYOD_PERSONAL_PWA`); контраст `>= 7:1`, цели `>= 48–52px`; `[CTR-04]`, `[CTR-05]` реализованы; Wave 2 готова |
 | `4` | Node 3 payroll `SHADOW -> LIVE` | Движок зарплат Кипра, `7-Pocket Ledger`, неканнибализирующий контур `SHADOW_RUN` (`shadow_run_observations`), предохранитель `STAND_DOWN` (`P0 <-> P1`), `ledger_transactions`, переходящий остаток `bonus_debt` (`origin_project_id`, единый потолок `5000 bps`), `WARRANTY_DLP` -> `7. Margin`, `verification_cutoff_at`, ИТР, аналитика | Векторы `TV-01..TV-07` и `fast-check` законы сохранения (`Accrual-Period Isolation`, `SHADOW_RUN` isolation, `Slip-First`, единый `5000 bps` `AVAILABLE`-cap, `eop_settlement_status`); одна выплата в месяц; `[INV-05]` в SQL и тестах; режим `SHADOW` развёрнут и сверяется; красная команда без `S1` по `[INV-04]`/`[INV-05]`/`[INV-06]` |
 | `5` | Node 4 exports | `SparkReceipt`, аллокации (включая `WARRANTY_DLP`), `Price Drift`, контроль черновой корзины объекта `roughin_basket_ratio_bps` (`ROUGHIN_BASKET_DRIFT_ALERT`), счета клиентам `40/40/20`, `НДС`, чистый статутный экспорт `QuickBooks` / `CyBooks` | Экспортные пакеты детерминированы и воспроизводимы; `[CTR-03]`, `[CTR-06]` реализованы; сверка с бухгалтером `ACCOUNTANT` на тестовом периоде |
 | `6` | Node 5 + hardening / cutover | `employees` (`trust_level`, `HIGH_TRUST_BENCHMARK`, `SHADOW_RUN_TRUST_REQUIRED`), допуски, лицензии, табель `ON_SHIFT` (с защитой `STAND_DOWN_ACTIVE`), эскалация (без часов `SHADOW_RUN`), активы и приборы; усиление: нагрузочные проверки, резервные копии, красная команда по всей системе, волны запуска | `[CTR-07]` реализован; все `[INV-01]`..`[INV-09]` покрыты тегами и тестами; полный проход красной команды без `S1`/`S2`; Wave 3 и Wave 4 выполнены по условиям §15 |
+| `7` | Corporate Academy & Field Handbook (`0002_academy_and_handbook.sql`) | Расширение `Node 5` (`05_HR_AND_ASSETS.md` §16): потолок `80–120` активных полевых кейсов Кипра с автоархивом, 1-клик `★ В Академию` через очередь `PII scrub`, двуязычный `Field Handbook` (`0 €`), изолированный офисный экзамен (`RLS DENY` на `rubric_json` + `SECURITY DEFINER` ticket RPC + карта пробелов `LLMGateway` строго `PENDING_DIRECTOR_REVIEW`), сертификаты `+365d` и `skill_audit_log`; выплаты `STANDARD_CONTRIBUTION` и учебные поощрения `Apr`/`EM` строго из `P6_COMPANY_EXPENSES` | Миграция `0002_academy_and_handbook.sql` проходит `pglite`-тесты (`RLS DENY` на `rubric_json`, `0 €` в `Field Handbook`, `[INV-06]` `PENDING_DIRECTOR_REVIEW`, финансирование строго из `6. Company Expenses`); красная команда без `S1` |
 
 Правило переходов: Stage закрывается, когда выполнены критерии выхода, красная команда проведена, `Open Punchlist` не содержит `S1`, `SESSION_HANDOFF.md` обновлён и принято решение человека.
 
 Таблица зависимостей Stage:
 
 ```
- Stage 0 --> Stage 1 --> Stage 2 --> Stage 3 --> Stage 4 --> Stage 5 --> Stage 6
- (docs)      (SQL+Eng)   (Node 1)    (Node 2)    (Node 3)    (Node 4)    (Node 5 + cutover)
-                          |            |            |
-                          +-- Wave 1 --+            +-- SHADOW 1 month --> Wave 3 LIVE
-                                       +-- Wave 2
+ Stage 0 --> Stage 1 (1A->1B->1C) --> Stage 2 --> Stage 3 --> Stage 4 --> Stage 5 --> Stage 6 --> Stage 7
+ (docs)      (SQL + Engine + BOM)     (Node 1)    (Node 2)    (Node 3)    (Node 4)    (Node 5)    (0002 Academy)
+                                       |            |            |
+                                       +-- Wave 1 --+            +-- SHADOW 1 month --> Wave 3 LIVE
+                                                    +-- Wave 2
 ```
 
 ---

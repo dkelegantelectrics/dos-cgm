@@ -1,0 +1,8 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/snapshots" },
+    { "path": "./packages/engine" },
+    { "path": "./packages/db-tests" }
+  ]
+}

@@ -33,7 +33,7 @@
 | `3` | `3. Buffer / AWP` | `P3_BUFFER_AWP` | Буфер рисков и переделок: `unrecovered_loss`, `UNCOMMUNICATED_CHANGE`, `calibration_buffer`, источник `eop_bonus` | `FIELD_LABOR` |
 | `4` | `4. Taxes` | `P4_TAXES` | Взносы работодателя Кипра (`employer_burden_bps`) поверх выплат труда | `FIELD_LABOR`, `ENGINEERING_SERVICE` |
 | `5` | `5. Engineering & Supervision` | `P5_ENG_SUPERVISION` | Часы и бонусы качества `ESTIMATOR` (выигранные КП и `VO`), `SUPERVISOR`, `EE` | `FIELD_LABOR`, `ENGINEERING_SERVICE` |
-| `6` | `6. Company Expenses` | `P6_COMPANY_EXPENSES` | Доля накладных компании (бухгалтер, офис, автопарк, приборы, ПО, предпродажные часы `ESTIMATOR`) | остаток строк, наценка материалов |
+| `6` | `6. Company Expenses` | `P6_COMPANY_EXPENSES` | Доля накладных компании (бухгалтер, офис, автопарк, приборы, ПО, предпродажные часы `ESTIMATOR`, а также учебные поощрения `Apr`/`EM` и вознаграждения `STANDARD_CONTRIBUTION` Академии `Stage 7` после утверждения `DIRECTOR`) | остаток строк, наценка материалов |
 | `7` | `7. Margin` | `P7_MARGIN` | Чистая прибыль проекта | остаток строк, наценка материалов |
 
 Проектный бюджет (`project_budgets`) хранит версию правил (`rules_version_id`), валюту (`EUR`), сумму выручки без НДС и статус `PLANNED` → `ACTIVE` → `CLOSED`. Карманы — строки `budget_pockets`, построчное наполнение — `budget_line_allocations`.
@@ -132,6 +132,7 @@ $$\text{Rest}=C-(P_1+P_2+P_3+P_4+P_5),\quad P_6=\left\lfloor \frac{\text{Rest}\c
 - `UNCOMMUNICATED_CHANGE`: переделка из-за непереданного изменения оплачивается исполнителю без санкций за счёт `3. Buffer / AWP`.
 - `CLIENT_RECOVERY`: восстановление чужого дефекта оформляется строкой `FIELD_LABOR` на клиентский счёт; бюджет пополняется формулами §2.4 (клиент платит за работу), монтажник не штрафуется.
 - **`WARRANTY_DLP` (гарантийные выезды после сдачи без 12-месячного проектного кармана удержаний):** отдельный 12-месячный проектный карман удержаний отсутствует. Задачи с `task_origin_kind = 'WARRANTY_DLP'` (`escrow_hold_bps = 0`) связывают исходный проект через `origin_project_id` **только для аналитики чтения `P5`** (`SILENT_LEDGER_TAG` `POST_PROJECT_WARRANTY_COST`) и списывают прямой труд + взносы `employer_burden_bps` + материалы (`Node 4` `alloc_kind = 'WARRANTY_DLP'`) непосредственно на корпоративный `7. Margin` текущего расчётного периода, никогда не мутируя исторический `P&L` закрытых (`SETTLED`) проектов (`[INV-03]`).
+- **Вознаграждения `STANDARD_CONTRIBUTION` и учебные поощрения `Apr`/`EM` (`Stage 7` seam):** разовые вознаграждения за принятые в `Corporate Academy` / `Field Handbook` полевые кейсы (`STANDARD_CONTRIBUTION`, `05_HR_AND_ASSETS.md` §16) и учебные выплаты младшим полевым грейдам `Apr` и `EM` (`learning_incentive_eligible = TRUE`) финансируются **исключительно из корпоративного кармана `6. Company Expenses` (`P6_COMPANY_EXPENSES`)** после явного утверждения человеком (`DIRECTOR`, `PENDING_APPROVAL -> APPROVED` с `reason`) и **никогда** не списываются из проектных карманов `2. Motivation` или `3. Buffer / AWP`.
 - **Детектор предохранителя `STAND_DOWN` (`P0 <-> P1`, `00_MASTER_CONTEXT.md` §2.1):** при каждом пересчёте затрат проекта движок сравнивает долю кумулятивного выгорания `(Actual BWP + Paid Stage Bonuses + Subrogated Buffer + Employer Statutory Burden)` с подтверждённой физической готовностью этапов (`[CTR-04]`). При превышении разрыва над `stand_down_burn_gap_bps`:
   - если у активных BYOD-устройств бригады проекта `now() - min_active_device_last_sync_at > stand_down_sync_grace_minutes` (`[CTR-05]`), проект переводится в `stand_down_status = 'SYNC_STALE_WARNING'` с выпуском `DECISION_SIGNAL` `OFFLINE_SYNC_STALE` (защита от ложной блокировки подвального прогресса);
   - иначе проект переводится в `'STAND_DOWN_ACTIVE'` (`HARD_BLOCK` на новые `CLOCK_IN` и старт новых задач без выброса уже активных `ON_SHIFT` сотрудников).
@@ -895,10 +896,20 @@ end $$;
 create trigger trg_ledger_no_update before update or delete on ledger_transactions
   for each row execute function trg_ledger_append_only();
 
-create function fn_ledger_balance(p_org uuid, p_emp uuid, p_bucket ledger_bucket)
-returns bigint language sql stable as $$
-  select coalesce(sum(amount_cents),0) from ledger_transactions
-  where organization_id = p_org and employee_id = p_emp and bucket = p_bucket and status = 'APPROVED';
+create or replace function fn_ledger_balance(p_org uuid, p_emp uuid, p_bucket ledger_bucket)
+returns bigint language sql stable security definer set search_path = pg_catalog, public, auth_guard as $$
+  select coalesce(sum(amount_cents)::bigint, 0)
+    from public.ledger_transactions
+   where auth_guard.session_is_live()
+     and organization_id = p_org
+     and p_org = auth_guard.org_id()
+     and employee_id = p_emp
+     and bucket = p_bucket
+     and status = 'APPROVED'
+     and (
+       auth_guard.has_perm('finance.payroll.read')
+       or (p_emp = auth.uid() and auth_guard.has_perm('finance.payroll.read_own'))
+     );
 $$;
 
 create table bonus_debt_ledger (
@@ -1114,45 +1125,114 @@ begin
   end loop;
 end $$;
 
--- Типовая пара политик (повторяется для каждой таблицы с соответствующим namespace)
-create policy budgets_director_all on project_budgets for all to authenticated
-  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.write'))
-  with check (organization_id = auth_guard.org_id() and auth_guard.has_perm('finance.pockets.write'));
-create policy budgets_accountant_read on project_budgets for select to authenticated
-  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.read'));
-
-create policy payroll_runs_director on payroll_runs for all to authenticated
-  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.write'))
-  with check (organization_id = auth_guard.org_id() and auth_guard.has_perm('finance.payroll.write'));
-create policy payroll_runs_accountant_read on payroll_runs for select to authenticated
-  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.read'));
-
-create policy ledger_self_read on ledger_transactions for select to authenticated
-  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live()
-         and (employee_id = auth.uid() or auth_guard.has_perm('finance.payroll.read')));
-create policy ledger_insert_engine on ledger_transactions for insert to authenticated
-  with check (organization_id = auth_guard.org_id() and auth_guard.has_perm('finance.payroll.write'));
-
+-- @invariant [INV-04] [INV-05]: явные политики RLS для всех 19 таблиц Node 3 по матрице §12
 create policy rules_director on rules_versions for all to authenticated
   using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('rules.write'))
-  with check (organization_id = auth_guard.org_id() and auth_guard.has_perm('rules.write'));
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('rules.write'));
 create policy rules_read_snapshot on rules_versions for select to authenticated
   using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and status = 'ACTIVE'
          and auth_guard.has_perm('finance.pockets.read'));
 
+create policy budgets_director_all on project_budgets for all to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.write'));
+create policy budgets_accountant_read on project_budgets for select to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.read'));
+
+create policy budget_pockets_director_all on budget_pockets for all to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.write'));
+create policy budget_pockets_accountant_read on budget_pockets for select to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.read'));
+
+create policy budget_lines_director_all on budget_line_allocations for all to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.write'));
+create policy budget_lines_accountant_read on budget_line_allocations for select to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.read'));
+
+create policy budget_transfers_director_all on budget_transfers for all to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.write'));
+create policy budget_transfers_accountant_read on budget_transfers for select to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.read'));
+
+create policy payroll_runs_director on payroll_runs for all to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.write'));
+create policy payroll_runs_accountant_read on payroll_runs for select to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.read'));
+
+create policy payroll_entries_director on payroll_entries for all to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.write'));
+create policy payroll_entries_accountant_read on payroll_entries for select to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.read'));
+
+create policy payroll_entry_tasks_director on payroll_entry_tasks for all to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.write'));
+create policy payroll_entry_tasks_accountant_read on payroll_entry_tasks for select to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.read'));
+
+create policy ledger_accountant_director_read on ledger_transactions for select to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.read'));
+create policy ledger_insert_engine on ledger_transactions for insert to authenticated
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.write'));
+
 create policy comp_director on bonus_debt_ledger for all to authenticated
   using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.comp.write'))
-  with check (organization_id = auth_guard.org_id() and auth_guard.has_perm('finance.comp.write'));
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.comp.write'));
 
 create policy shadow_obs_director on shadow_run_observations for all to authenticated
   using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.comp.write'))
-  with check (organization_id = auth_guard.org_id() and auth_guard.has_perm('finance.comp.write'));
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.comp.write'));
+
+create policy zero_defect_director on zero_defect_counters for all to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.comp.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.comp.write'));
+
+create policy rework_costs_director on rework_cost_entries for all to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.comp.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.comp.write'));
+
+create policy rework_advisor_scores_director on rework_advisor_scores for all to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.comp.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.comp.write'));
+
+create policy itr_time_director on itr_time_entries for all to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.write'));
+create policy itr_time_accountant_read on itr_time_entries for select to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.read'));
+
+create policy itr_bonuses_director on itr_quality_bonuses for all to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.comp.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.comp.write'));
+
+create policy eop_bonus_director on eop_bonus_runs for all to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.write'));
+create policy eop_bonus_accountant_read on eop_bonus_runs for select to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.read'));
+
+create policy payroll_audit_director_read on payroll_audit_log for select to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('audit.read'));
+create policy payroll_audit_director_insert on payroll_audit_log for insert to authenticated
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.payroll.write'));
+
+create policy node3_snapshots_director on node3_snapshots for all to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.write'))
+  with check (organization_id = auth_guard.org_id() and auth_guard.session_is_live() and auth_guard.has_perm('finance.pockets.write'));
+create policy node3_snapshots_accountant_read on node3_snapshots for select to authenticated
+  using (organization_id = auth_guard.org_id() and auth_guard.session_is_live()
+         and contract = 'CTR-06' and auth_guard.has_perm('finance.pockets.read'));
 ```
 
-Представления (`security_invoker = true`; вкладка `Мои начисления` / `My Pay` разрешена строго в личной сессии `BYOD_PERSONAL_PWA` и использует вежливые формулировки `00_MASTER_CONTEXT.md` §1.3 за 1-тап шторкой `•••• €`):
+Представления (прямой `SELECT` по базовым `*_cents` таблицам для ролей `Apr..SUPERVISOR` и `ESTIMATOR` возвращает `0 rows` `[INV-04]`; личная проекция `Мои начисления` / `My Pay` и безденежное ранжирование `rework_advisor_ranks` выполняются с правами владельца и явным предикатом `auth_guard.session_is_live()`, `auth_guard.org_id()` и `auth_guard.has_perm()`, строго в личной сессии `BYOD_PERSONAL_PWA` с вежливыми формулировками `00_MASTER_CONTEXT.md` §1.3 за 1-тап шторкой `•••• €`):
 
 ```sql
-create view payslip_self with (security_invoker = true) as
+create view payslip_self with (security_invoker = false, security_barrier = true) as
   select e.payroll_run_id, r.period_key, e.employee_id, e.worked_minutes,
          e.base_worked_cents as guaranteed_hourly_pay_cents,                  -- Оплата за отработанные часы (гарантированная база)
          e.held_excess_cents as stage_bonus_waiting_signoff_cents,            -- Бонус за объём — ждёт приёмки этапа (HELD)
@@ -1161,21 +1241,38 @@ create view payslip_self with (security_invoker = true) as
          abs(fn_ledger_balance(e.organization_id, e.employee_id, 'DEBT')) as rework_balance_carried_max_50pct_cents,
          e.payable_cents
     from payroll_entries e join payroll_runs r on r.id = e.payroll_run_id
-   where e.employee_id = auth.uid()
+   where auth_guard.session_is_live()
+     and e.organization_id = auth_guard.org_id()
+     and e.employee_id = auth.uid()
+     and auth_guard.has_perm('finance.payroll.read_own')
      and r.status in ('LOCKED','PAID')
      and coalesce(auth.jwt() ->> 'field_session_mode', 'BYOD_PERSONAL_PWA') = 'BYOD_PERSONAL_PWA';
 
-create view rework_advisor_ranks with (security_invoker = true) as   -- SUPERVISOR / EE: без денег
+create view rework_advisor_ranks with (security_invoker = false, security_barrier = true) as   -- SUPERVISOR / EE: без денег
   select rework_id, candidate_employee_id, queue, rank, w_rework_minutes_tenths, flags, selectable
-    from rework_advisor_scores;
+    from rework_advisor_scores
+   where auth_guard.session_is_live()
+     and organization_id = auth_guard.org_id()
+     and (auth_guard.has_perm('qa.read') or auth_guard.has_perm('qa.milestone.write'));
 
-create view rework_advisor_economics with (security_invoker = true) as  -- DIRECTOR
-  select * from rework_advisor_scores;
+create or replace function public.fn_rework_economics(p_rework_id uuid)
+returns setof public.rework_advisor_scores
+language sql stable security definer set search_path = pg_catalog, public, auth_guard as $$
+  select s.*
+    from public.rework_advisor_scores s
+   where auth_guard.session_is_live()
+     and s.organization_id = auth_guard.org_id()
+     and auth_guard.has_perm('finance.comp.read')
+     and s.rework_id = p_rework_id
+   order by s.rank asc
+$$;
+
 revoke all on rework_advisor_scores from authenticated;
-grant select on rework_advisor_ranks to authenticated;
+grant select on payslip_self, rework_advisor_ranks to authenticated;
+grant execute on function public.fn_rework_economics(uuid) to authenticated;
 ```
 
-`rework_advisor_economics` доступна только владельцам права `finance.comp.read` через политику на базовую таблицу (`authenticated` напрямую не читает таблицу, роль `DIRECTOR` получает доступ через `SECURITY DEFINER`-функцию `fn_rework_economics(rework_id)` с `search_path = public, auth_guard`).
+Доступ к экономике кандидатов `rework_advisor_scores` получает только `DIRECTOR` (`finance.comp.read`) через `SECURITY DEFINER`-функцию `fn_rework_economics(rework_id)`, тогда как `authenticated` не имеет прямого `SELECT` на базовую таблицу `rework_advisor_scores`.
 
 ---
 

@@ -1370,6 +1370,187 @@ begin
   new.updated_at  := now();
   return new;
 end $$;
+
+create or replace function node2.semver_lt(p_a text, p_b text) returns boolean
+language sql immutable parallel safe as $$
+  select string_to_array(p_a, '.')::int[] < string_to_array(p_b, '.')::int[]
+$$;
+
+create or replace function node2.canonical_json(p_val jsonb) returns text
+language sql immutable parallel safe as $$
+  select coalesce(p_val, '{}'::jsonb)::text
+$$;
+
+create or replace function node2.map_reject_code(p_sqlstate text, p_sqlerrm text) returns text
+language sql immutable parallel safe as $$
+  select case
+    when p_sqlstate = '42501' then 'PERMISSION_DENIED'
+    when p_sqlerrm ~ '^[A-Z0-9_]+(:|$)' then substring(p_sqlerrm from '^([A-Z0-9_]+)')
+    else 'SCHEMA_INVALID'
+  end
+$$;
+
+create or replace function node2.validate_envelope(p_env jsonb, p_org uuid, p_emp uuid) returns void
+language plpgsql stable set search_path = pg_catalog, public as $$
+declare
+  v_len int;
+  v_prev_seq bigint := 0;
+  v_seq bigint;
+  v_seen uuid[] := '{}';
+  v_cmid uuid;
+  v_m jsonb;
+begin
+  if p_env is null or jsonb_typeof(p_env) <> 'object'
+     or (p_env ->> 'envelope_version')::int is distinct from 1
+     or (p_env ->> 'envelope_id') is null
+     or (p_env ->> 'device_id') is null
+     or (p_env ->> 'organization_id')::uuid is distinct from p_org
+     or (p_env ->> 'employee_id')::uuid is distinct from p_emp
+     or coalesce(p_env ->> 'client_app_version', '') !~ '^[0-9]+\.[0-9]+\.[0-9]+$'
+     or jsonb_typeof(p_env -> 'device_clock') <> 'object'
+     or jsonb_typeof(p_env -> 'batch') <> 'array' then
+    raise exception using errcode = '22023', message = 'ENVELOPE_SCHEMA_INVALID';
+  end if;
+  v_len := jsonb_array_length(p_env -> 'batch');
+  if v_len < 1 or v_len > 20 then
+    raise exception using errcode = '22023', message = 'ENVELOPE_BATCH_BOUNDS';
+  end if;
+  for v_m in select e.value from jsonb_array_elements(p_env -> 'batch') as e(value) loop
+    v_cmid := (v_m ->> 'client_mutation_id')::uuid;
+    v_seq  := (v_m ->> 'seq')::bigint;
+    if v_cmid is null or v_seq is null or v_seq <= v_prev_seq or v_cmid = any(v_seen)
+       or (v_m ->> 'kind') is null or (v_m ->> 'entity_type') is null
+       or (v_m ->> 'entity_id') is null or (v_m ->> 'created_at_device') is null
+       or jsonb_typeof(v_m -> 'payload') <> 'object' then
+      raise exception using errcode = '22023', message = 'ENVELOPE_MUTATION_INVALID';
+    end if;
+    v_prev_seq := v_seq;
+    v_seen := array_append(v_seen, v_cmid);
+  end loop;
+end $$;
+
+create or replace function node2.apply_mutation(
+  p_org uuid,
+  p_emp uuid,
+  p_m jsonb,
+  p_eff timestamptz,
+  p_cfg public.field_runtime_settings
+) returns jsonb
+language plpgsql set search_path = pg_catalog, public, node2, auth_guard as $$
+declare
+  v_kind text := p_m ->> 'kind';
+  v_entity uuid := (p_m ->> 'entity_id')::uuid;
+  v_base bigint := (p_m ->> 'base_row_version')::bigint;
+  v_pay jsonb := p_m -> 'payload';
+  v_task public.field_tasks%rowtype;
+  v_proj_sd public.project_stand_down_status;
+  v_emp_trust public.employee_trust_level;
+  v_new_ver bigint;
+begin
+  if v_kind = 'TASK_START' then
+    select * into v_task from public.field_tasks where id = v_entity and organization_id = p_org for update;
+    if not found then
+      raise exception using errcode = 'P0001', message = 'NOT_ASSIGNED';
+    end if;
+    if not exists (select 1 from public.task_assignments ta
+                    where ta.task_id = v_task.id and ta.employee_id = p_emp and ta.released_at is null) then
+      raise exception using errcode = 'P0001', message = 'NOT_ASSIGNED';
+    end if;
+    select p.stand_down_status into v_proj_sd from public.projects p where p.id = v_task.project_id;
+    if v_proj_sd = 'STAND_DOWN_ACTIVE' then
+      raise exception using errcode = 'P0001', message = 'STAND_DOWN_ACTIVE';
+    end if;
+    if v_task.norm_maturity_status = 'SHADOW_RUN' then
+      select e.trust_level into v_emp_trust from public.employees e where e.id = p_emp;
+      if v_emp_trust is distinct from 'HIGH_TRUST_BENCHMARK' then
+        raise exception using errcode = 'P0001', message = 'SHADOW_RUN_TRUST_REQUIRED';
+      end if;
+    end if;
+    if v_base is not null and v_task.row_version <> v_base or v_task.status <> 'ASSIGNED' then
+      update public.field_tasks set has_sync_conflict = true where id = v_task.id;
+      return jsonb_build_object(
+        'status', 'CONFLICT_QUEUED',
+        'entity_id', v_task.id,
+        'server_row_version', v_task.row_version,
+        'conflict', jsonb_build_object('reason_code', 'ROW_VERSION_MISMATCH', 'server_row_version', v_task.row_version, 'server_status', v_task.status)
+      );
+    end if;
+    update public.field_tasks
+       set status = 'IN_PROGRESS',
+           started_at = coalesce(started_at, now()),
+           started_at_effective = coalesce(started_at_effective, p_eff)
+     where id = v_task.id
+     returning row_version into v_new_ver;
+    return jsonb_build_object('status', 'APPLIED', 'entity_id', v_task.id, 'server_row_version', v_new_ver, 'post_flags', '[]'::jsonb);
+
+  elsif v_kind = 'TASK_SET_PROGRESS' then
+    select * into v_task from public.field_tasks where id = v_entity and organization_id = p_org for update;
+    if not found or not exists (select 1 from public.task_assignments ta
+                                 where ta.task_id = v_task.id and ta.employee_id = p_emp and ta.released_at is null) then
+      raise exception using errcode = 'P0001', message = 'NOT_ASSIGNED';
+    end if;
+    update public.field_tasks
+       set done_qty_milli = greatest(done_qty_milli, coalesce((v_pay ->> 'done_qty_milli')::bigint, done_qty_milli))
+     where id = v_task.id
+     returning row_version into v_new_ver;
+    return jsonb_build_object('status', 'APPLIED', 'entity_id', v_task.id, 'server_row_version', v_new_ver, 'post_flags', '[]'::jsonb);
+
+  elsif v_kind = 'SPEC_ALERT_ACK' then
+    update public.spec_change_alerts
+       set state = 'ACKNOWLEDGED',
+           acknowledged_at = coalesce(acknowledged_at, now()),
+           acknowledged_at_device = coalesce(acknowledged_at_device, p_eff)
+     where id = v_entity and organization_id = p_org and target_employee_id = p_emp
+     returning row_version into v_new_ver;
+    if not found then
+      raise exception using errcode = 'P0001', message = 'PERMISSION_DENIED';
+    end if;
+    return jsonb_build_object('status', 'APPLIED', 'entity_id', v_entity, 'server_row_version', v_new_ver, 'post_flags', '[]'::jsonb);
+
+  elsif v_kind = 'TIME_ENTRY_SET' then
+    insert into public.daily_time_entries (
+      id, organization_id, employee_id, work_date, project_id, task_id,
+      worked_minutes, blocked_wait_minutes, state, entered_by, period_key
+    ) values (
+      v_entity, p_org, p_emp, (v_pay ->> 'work_date')::date, (v_pay ->> 'project_id')::uuid, (v_pay ->> 'task_id')::uuid,
+      (v_pay ->> 'worked_minutes')::int, coalesce((v_pay ->> 'blocked_wait_minutes')::int, 0),
+      coalesce(v_pay ->> 'state', 'DRAFT'), p_emp, v_pay ->> 'period_key'
+    )
+    on conflict (id) do update
+       set worked_minutes = excluded.worked_minutes,
+           blocked_wait_minutes = excluded.blocked_wait_minutes,
+           state = excluded.state
+    returning row_version into v_new_ver;
+    return jsonb_build_object('status', 'APPLIED', 'entity_id', v_entity, 'server_row_version', v_new_ver, 'post_flags', '[]'::jsonb);
+
+  elsif v_kind = 'MEDIA_REGISTER' then
+    if coalesce((v_pay ->> 'gps_captured')::boolean, false)
+       and ((p_m ->> 'shift_id') is null or not auth_guard.is_on_shift(p_emp, p_eff)) then
+      raise exception using errcode = 'P0001', message = 'GPS_REQUIRES_ON_SHIFT';
+    end if;
+    insert into public.task_media_assets (
+      id, organization_id, project_id, task_id, subject_type, subject_id, client_media_id,
+      captured_by, shift_id, purpose, media_type, capture_source, capture_freshness_status,
+      width_px, height_px, resolution_label, size_bytes, sha256_checksum, captured_at_device,
+      gps_captured, gps_lat_e7, gps_lon_e7, geofence_status
+    ) values (
+      v_entity, p_org, (v_pay ->> 'project_id')::uuid, (v_pay ->> 'task_id')::uuid,
+      v_pay ->> 'subject_type', (v_pay ->> 'subject_id')::uuid, (v_pay ->> 'client_media_id')::uuid,
+      p_emp, (p_m ->> 'shift_id')::uuid, v_pay ->> 'purpose', v_pay ->> 'media_type',
+      coalesce(v_pay ->> 'capture_source', 'NATIVE_OS_CAMERA'),
+      coalesce((v_pay ->> 'capture_freshness_status')::public.capture_freshness_status, 'CAPTURE_FRESH_VERIFIED'),
+      (v_pay ->> 'width_px')::int, (v_pay ->> 'height_px')::int, v_pay ->> 'resolution_label',
+      (v_pay ->> 'size_bytes')::bigint, v_pay ->> 'sha256_checksum', p_eff,
+      coalesce((v_pay ->> 'gps_captured')::boolean, false),
+      (v_pay ->> 'gps_lat_e7')::int, (v_pay ->> 'gps_lon_e7')::int,
+      coalesce(v_pay ->> 'geofence_status', 'NO_EXIF')
+    ) returning row_version into v_new_ver;
+    return jsonb_build_object('status', 'APPLIED', 'entity_id', v_entity, 'server_row_version', v_new_ver, 'post_flags', '["DEFERRED_MEDIA_PENDING"]'::jsonb);
+
+  else
+    raise exception using errcode = 'P0001', message = 'UNSUPPORTED_MUTATION_KIND';
+  end if;
+end $$;
 ```
 
 ### 21.2. Параметры узла, перечисления, слепки, геозоны

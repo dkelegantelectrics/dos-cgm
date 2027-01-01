@@ -96,9 +96,17 @@ def main() -> int:
         "claim_candidates",
         "shadow_run_observations",
         "roughin_basket_benchmarks",
+        "quote_version_overrides",
+        "quote_version_cost_overrides",
+        "catalog_price_audit_log",
     ]:
         if required_tbl not in tables_seen:
             errors.append(f"Missing CREATE TABLE '{required_tbl}' in canonical architecture DDL.")
+
+    if len(tables_seen) != 122:
+        errors.append(f"Expected 122 unique CREATE TABLE across 00..05, got {len(tables_seen)}.")
+    if len(types_seen) != 104:
+        errors.append(f"Expected 104 unique CREATE TYPE across 00..05, got {len(types_seen)}.")
 
     for required_type in [
         "norm_maturity_status",
@@ -165,6 +173,14 @@ def main() -> int:
             "CLAIM_CANDIDATE",
             "WARRANTY_DLP",
             "ROUGHIN_BASKET_DRIFT_ALERT",
+            "quote_version_overrides",
+            "quote_version_cost_overrides",
+            "catalog_price_audit_log",
+            "NEW_SKU",
+            "PROMOTE_MANUAL_LINE",
+            "MASTER_UPDATE_FROM_QUOTE",
+            "DIRECT_CATALOG_EDIT",
+            "STANDARD_CONTRIBUTION",
         ]:
             if required_key not in g_txt:
                 errors.append(f"[00_GLOSSARY_CODE_KEYS.md] Missing canonical key '{required_key}'.")

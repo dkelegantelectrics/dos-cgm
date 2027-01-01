@@ -74,8 +74,15 @@
 | Материал заказчика | Client Supplied | `CLIENT_SUPPLIED` | `boolean` | Материал `0` центов; полный `norm_minutes` монтажа; автоматическая оговорка о разграничении гарантии в PDF КП |
 | Плата за подготовку сметы | Estimation Fee | `ESTIMATION_FEE_SKU` | `sku_code` | Самостоятельная платная `ENGINEERING_SERVICE` (включая платный пересчёт при новой PDF-ревизии); никогда не вычитается скидкой при подписании |
 | Корректировка директора | Director Commercial Adjustment | `quote_adjustments` | таблица | Свёрнутый блок только для `DIRECTOR`; `reason` обязателен; печатается в PDF КП только при сумме `!= 0` |
-| Счётчик модулей | Total Modular Gangs / Accessories | `total_modular_gangs` | `integer` (шт.) | Живой счётчик шапки КП `Total Modular Gangs / Accessories: N pcs`; при дополнительной трудоёмкости — ручная строка `FIELD_LABOR` |
-| Ручная строка труда | Manual Field Labor Line | `FIELD_LABOR` (ручная строка) | строка сметы | Применяется для компенсации повышенной трудоёмкости модульных механизмов |
+| Переопределение клиентской цены и нормы в черновике | Draft Quote Client Price & Norm Override | `quote_version_overrides` | таблица `Node 1` | Compile-safe локальное переопределение клиентской цены и/или нормы времени на черновике `DRAFT` (`ESTIMATOR` и `DIRECTOR`); переживает пересборку `compileBom` и замораживается при выходе из `DRAFT` `[INV-03]`, `[INV-04]` |
+| Переопределение закупочной цены в черновике | Draft Quote Purchase Cost Override | `quote_version_cost_overrides` | таблица `Node 1` | Compile-safe локальное переопределение закупочной стоимости материала на черновике `DRAFT` (`SELECT`: `DIRECTOR`/`ACCOUNTANT`; запись: строго `DIRECTOR`; `ESTIMATOR` видит `0 rows` `[INV-04]`) |
+| Неизменяемый журнал цен мастер-каталога | Catalog Price Audit Log | `catalog_price_audit_log` | таблица `Node 1` (append-only) | Журнал всех обновлений мастер-каталога и создания новых позиций `SKU` с обязательной причиной `reason >= 3` символов (`[INV-03]`, `[INV-04]`) |
+| Создание новой позиции каталога | Create New SKU | `NEW_SKU` | `action_kind` (`catalog_price_audit_log`) | Операция `+ New SKU` (строго `DIRECTOR`, стартовый статус `norm_maturity_status = 'SHADOW_RUN'`) |
+| Сохранение ручной строки в каталог | Promote Manual Line to Catalog | `PROMOTE_MANUAL_LINE` | `action_kind` (`catalog_price_audit_log`) | Операция `+ Save to Catalog` из ручной строки черновика сметы (строго `DIRECTOR`, стартовый статус `'SHADOW_RUN'`) |
+| Обновление мастер-каталога из сметы | Master Catalog Update from Quote | `MASTER_UPDATE_FROM_QUOTE` | `action_kind` (`catalog_price_audit_log`) | Атомарное обновление цены, себестоимости или нормы мастер-каталога из строки черновика решением `DIRECTOR` без мутации замороженных версий КП |
+| Прямое редактирование позиции каталога | Direct Master Catalog Edit | `DIRECT_CATALOG_EDIT` | `action_kind` (`catalog_price_audit_log`) | Прямое обновление позиции в реестре мастер-каталога решением `DIRECTOR` с обязательным `reason` |
+| Счётчик модулей | Total Modular Gangs / Accessories | `total_modular_gangs` | `integer` (шт.) | Живой счётчик шапки КП `Total Modular Gangs / Accessories: N pcs`; при дополнительной потребности — ручная строка `is_manual = TRUE` любого из 3 `cost_class` |
+| Ручная строка сметы | Manual Quote Line | `is_manual` (`MATERIAL_SUPPLY` / `FIELD_LABOR` / `ENGINEERING_SERVICE`) | строка сметы | Допускается для всех 3 значений `cost_class` при строгом соблюдении одного `cost_class` на строку `[INV-08]` |
 | Рамка/пост | Switch Post | `SWITCH_POST` | `PlanNode.kind` | Группа `1..4` коробок в рамке |
 | Локальный бокс | Local Enclosure | `LOCAL_ENCLOSURE` | `PlanNode.kind` | Универсальный мини-щит с DIN-рейкой или клеммником в любой точке плана |
 | Нормативный модуль | Normative Module | `cy_bs7671.ts` | файл кода | Типизированные таблицы токов, просадки, $C_a$, $C_g$, заполнения труб; PDF стандарта в Git не хранится |
@@ -180,7 +187,7 @@
 | Русский термин | English term | `code_key` | Тип / единица | Операционное правило |
 | :--- | :--- | :--- | :--- | :--- |
 | Ученик | Apprentice | `Apr` | роль / грейд | Под надзором; `learning_incentive_eligible = TRUE`; `PIECEWORK_WITH_BASE_FLOOR` |
-| Помощник электромонтажника | Electrical Mate | `EM` | роль / грейд | Работает в паре с `paired_lead_id` (`E` или `AE`) |
+| Помощник электромонтажника | Electrical Mate | `EM` | роль / грейд | Работает в паре с `paired_lead_id` (`E` или `AE`); младший полевой грейд с правом на `learning_incentive_eligible` (наряду с `Apr`) |
 | Электромонтажник | Electrician | `E` | роль / грейд | Самостоятельный монтажник основного цикла |
 | Старший сертифицированный | Approved Electrician | `AE` | роль / грейд | Сложные щиты, ведение участка, наставничество, `PIP`-надзор |
 | Инженер-электрик | Electrical Engineer | `EE` | роль / грейд | Проверка щитов, программирование автоматики, `STAGE_6_TESTING_EAC`; `HOURLY_PLUS_QUALITY_BONUS` |
@@ -192,6 +199,7 @@
 | Парный руководитель | Paired Lead | `paired_lead_id` | `uuid` | Обязателен для `EM`; указывает на `E` или `AE` |
 | Нулевой kill-switch | Zero-Second Kill-Switch | `access_revoked_before` | `timestamptz` | Сравнивается с `iat` JWT на каждом запросе; блокирует доступ немедленно |
 | Проверка права | Permission Check | `auth_guard.has_perm()` | функция | Проверка права по namespace; `[INV-02]` |
+| Организация текущей сессии | Session Organization ID | `auth_guard.org_id()` | функция | Единая обёртка над `auth_guard.current_org_id()` во всех узлах `Nodes 1..5` |
 | Живая сессия | Session Is Live | `auth_guard.session_is_live()` | функция | Проверяет kill-switch |
 | Допуск к этапу | Stage Admission | `stage_admission_rules` | таблица | Матрица грейд × этап |
 | Мягкое предупреждение | Soft Warning | `SOFT_WARNING` | `gating_mode` | Предупреждает о недопуске, не блокирует |
@@ -229,7 +237,8 @@
 | Буфер и переделки | Buffer / AWP | `P3_BUFFER_AWP` | карман `3. Buffer / AWP` | `unrecovered_loss`, `calibration_buffer`, `UNCOMMUNICATED_CHANGE`, источник `eop_bonus` |
 | Налоги | Taxes | `P4_TAXES` | карман `4. Taxes` | Взносы работодателя поверх выплат труда |
 | Инженерия и надзор | Engineering & Supervision | `P5_ENG_SUPERVISION` | карман `5.` | Часы и бонусы `ESTIMATOR` / `SUPERVISOR` / `EE` |
-| Накладные | Company Expenses | `P6_COMPANY_EXPENSES` | карман `6.` | Накладные компании; предпродажные часы `ESTIMATOR` |
+| Накладные | Company Expenses | `P6_COMPANY_EXPENSES` | карман `6.` | Накладные компании; предпродажные часы `ESTIMATOR`; единственный источник финансирования учебных поощрений `Apr`/`EM` и вознаграждений `STANDARD_CONTRIBUTION` (`Stage 7`) после утверждения `DIRECTOR` |
+| Вознаграждение за вклад в стандарт Академии | Standard Contribution Reward | `STANDARD_CONTRIBUTION` | вид поощрения (`Stage 7`) | Разовое вознаграждение за принятый полевой кейс `Corporate Academy` / `Field Handbook`; финансируется строго из корпоративного `6. Company Expenses` (`P6_COMPANY_EXPENSES`) после утверждения `DIRECTOR`, никогда из `2. Motivation` или `3. Buffer / AWP` |
 | Маржа | Margin | `P7_MARGIN` | карман `7.` | Остаток; принимает отклонения и невыплаченные остатки |
 | Нормо-минуты (десятые) | Norm Minutes Tenths | `norm_minutes_tenths` | `integer` | `60 min = 600 tenths`; хранится в целых десятых |
 | Стартовая норма | Seeded Norm | `seeded_norm_minutes` | `integer` (десятые) | Норма, заданная директором вручную; проверяется `norm_benchmark_sessions` |

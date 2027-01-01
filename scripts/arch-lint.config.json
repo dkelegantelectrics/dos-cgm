@@ -1,0 +1,24 @@
+{
+  "currentStage": "1A",
+  "invariants": [
+    { "id": "INV-01", "enforcedFromStage": "1A" },
+    { "id": "INV-02", "enforcedFromStage": "1A" },
+    { "id": "INV-03", "enforcedFromStage": "1A" },
+    { "id": "INV-04", "enforcedFromStage": "1A" },
+    { "id": "INV-05", "enforcedFromStage": "1A" },
+    { "id": "INV-06", "enforcedFromStage": "1A" },
+    { "id": "INV-07", "enforcedFromStage": "1A" },
+    { "id": "INV-08", "enforcedFromStage": "1A" },
+    { "id": "INV-09", "enforcedFromStage": "1A" }
+  ],
+  "contracts": [
+    { "id": "CTR-01", "enforcedFromStage": "2" },
+    { "id": "CTR-02", "enforcedFromStage": "2" },
+    { "id": "CTR-03", "enforcedFromStage": "2" },
+    { "id": "CTR-04", "enforcedFromStage": "3" },
+    { "id": "CTR-05", "enforcedFromStage": "3" },
+    { "id": "CTR-06", "enforcedFromStage": "5" },
+    { "id": "CTR-07", "enforcedFromStage": "6" },
+    { "id": "CTR-08", "enforcedFromStage": "1B" }
+  ]
+}

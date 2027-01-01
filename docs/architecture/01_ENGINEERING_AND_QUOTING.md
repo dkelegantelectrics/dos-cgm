@@ -322,6 +322,8 @@ $\Delta Z=\text{leg}_a+\text{leg}_b$. Для межэтажных участко
 
 **`cancellation_status`** определён для задач, `catalog_item`, `point_assembly` (разд. 2.4).
 
+**Стартовый кипрский каталог и 1-клик рост (`Cyprus Seed Catalog` & `catalog_price_audit_log`).** Детерминированный JSON/CSV-загрузчик и `Zod`-валидатор стартового каталога Кипра (`ESTIMATION_FEE_SKU`, `EXT_RING_10MM`, `DIN_RAIL_BRACKET_SHELLY_PLUS` и базовые позиции профиля `CY_BS7671`) поставляются в **Stage 1C** вместе с алгоритмом `compileBom` (разд. 9.6). В операционной работе мастер-каталог пополняется атомарными процедурами `+ Save to Catalog` и `+ New SKU` (`rpc_n1_promote_manual_line_to_catalog`, строго `DIRECTOR`, стартовый `norm_maturity_status = 'SHADOW_RUN'`) с обязательной причиной `reason >= 3` символов и записью в append-only журнал `catalog_price_audit_log` (`[INV-03]`, `[INV-04]`).
+
 ### 2.2. Шесть этапов монтажа
 
 | Код этапа | Что выполняется | Hold / gate перед приёмкой |
@@ -353,7 +355,7 @@ $\Delta Z=\text{leg}_a+\text{leg}_b$. Для межэтажных участко
 | :--- | :--- | :--- |
 | Материал (кабель, труба, лоток, механизм, автомат, драйвер, профиль, `EXT_RING_10MM`, `Wago`) | `MATERIAL_SUPPLY` | Закупка в `0. Materials`; при `CLIENT_SUPPLIED` закупочная и клиентская цена материала `0 cents` |
 | Монтажный труд по нормам (`norm_minutes_tenths`) | `FIELD_LABOR` | Наполняет `1. BWP`, `2. Motivation` и далее по `03` |
-| Ручная трудовая строка (`FIELD_LABOR` модульных работ сверх счётчика) | `FIELD_LABOR` | Вводится вручную с нормой; помечается `is_manual = true` |
+| Ручная строка сметы (`is_manual = true`: материал, труд или инженерная услуга) | `MATERIAL_SUPPLY` / `FIELD_LABOR` / `ENGINEERING_SERVICE` | Разрешена для всех 3 значений `cost_class` при строгом соблюдении **ровно одного** `cost_class` на строку (`norm_minutes_tenths = 0` при `cost_class <> 'FIELD_LABOR'`; `material_purchase_cents = 0` при `cost_class <> 'MATERIAL_SUPPLY'`); может быть сохранена в каталог 1-клик действием `+ Save to Catalog` (`DIRECTOR`) |
 | Платное сверление `DK_INHOUSE` (бетон/кирпич) | `FIELD_LABOR` | Расходники сверления — отдельный `MATERIAL_SUPPLY` SKU |
 | Подготовка сметы, платный пересчёт (`ESTIMATION_FEE_SKU`) | `ENGINEERING_SERVICE` | `0` центов в `1. BWP` и `2. Motivation` |
 | Схемы `ETEK` (`ElectricalOM`), пусконаладка `EE`, программирование `KNX`/`DALI` | `ENGINEERING_SERVICE` | Только `5. Engineering & Supervision`, `4. Taxes`, `6. Company Expenses`, `7. Margin` |
@@ -467,7 +469,7 @@ Total Modular Gangs / Accessories: N pcs
 
 $N=\sum_{\text{boxes}}\#\text{gangs}+\#\text{standalone accessories}$, где `gangs` — все механизмы в рамках `European modular accessories` и `BS 1363` (розетки, выключатели, диммеры, клавиши шторы, `WC_FAN_PERM_LIVE`), а standalone — одиночные устройства вне рамки (`Switched FCU`, `DP Switch`, термостат). Счётчик пересчитывается при каждом изменении пина (`Pass 2`) и не содержит денег.
 
-Глобального коэффициента на тип аксессуаров нет. Если проект требует дополнительного труда сверх норм каталога (особые рамки, нестандартные механизмы), оператор добавляет **ручную строку** `FIELD_LABOR` (`is_manual = true`, `qty`, `norm_minutes_tenths` за единицу, `reason`). Строка наполняет карманы по общим правилам `FIELD_LABOR` (`03`).
+Глобального коэффициента на тип аксессуаров нет. Если проект требует позиции, нестандартной трудоёмкости или разовой инженерной услуги сверх автосборки графа, оператор добавляет **ручную строку** (`is_manual = true`) любого из трёх классов `cost_class` (`MATERIAL_SUPPLY`, `FIELD_LABOR`, `ENGINEERING_SERVICE`) со строго одним `cost_class` на строку (`[INV-08]`). Ручная строка наполняет карманы по общим правилам своего `cost_class` (`03`) и по решению `DIRECTOR` (`+ Save to Catalog`) превращается в постоянный SKU каталога (`SHADOW_RUN`).
 
 | Alert-ключ | Уровень | Условие |
 | :--- | :--- | :--- |
@@ -2208,11 +2210,13 @@ $$\text{Amount}_{MS1} = \left\lfloor \frac{T \cdot 4000}{10000} \right\rfloor, \
 3. assign cost_class by 9.1.2; drop CANCELLED_PRE_START; mark ABANDONED_IN_PLACE
 4. aggregate by key (sku_code, section, colour); apply L_bom; CEIL to packs (9.1.3)
 5. add auto lines: EXT_RING_10MM, DIN_RAIL_BRACKET_SHELLY_PLUS, sleeves, fasteners, Divider
-6. apply CLIENT_SUPPLIED zeroing; compute client_price_cents per rule from rules_snapshot
+6. apply CLIENT_SUPPLIED zeroing; overlay compile-safe Project Overrides (quote_version_overrides + quote_version_cost_overrides) and preserve manual draft lines (is_manual = true across all 3 cost_class values); compute client_price_cents per rule from rules_snapshot
 7. count Total Modular Gangs / Accessories (9.1.4)
 8. build [CTR-02] payload; order lines by (stage, sku_code, line_id)
 9. emit { lines[], totals, alerts[] }  -- same input => byte-identical output
 ```
+
+**Compile-Safe `Project Override` и размещение `Cyprus Seed Catalog` (`Stage 1C`).** Поскольку шаг `compileBom` пересобирает автогенерируемые строки `quote_lines` после каждого прохода `Unified Graph Solver`, локальные переопределения черновика `DRAFT` хранятся отдельно по ключу `(quote_version_id, override_target_key)` в двух роле-изолированных таблицах (`[INV-03]`, `[INV-04]`): `quote_version_overrides` (клиентская цена и норма времени — чтение `quote.price.client.read`, запись на `DRAFT` у `ESTIMATOR` и `DIRECTOR`) и `quote_version_cost_overrides` (закупочная цена материала — чтение `quote.price.purchase.read`, запись строго `DIRECTOR`, `ESTIMATOR` получает `0 rows`). Обновление мастер-каталога из карточки строки (`p_also_update_master = true` в `rpc_n1_apply_line_override_and_optional_master`) доступно строго `DIRECTOR` с `reason >= 3`, пишет неизменяемую запись `MASTER_UPDATE_FROM_QUOTE` в `catalog_price_audit_log` и никогда не изменяет замороженные `quote_versions`. Детерминированный JSON/CSV-загрузчик и `Zod`-валидатор стартового каталога Кипра (`ESTIMATION_FEE_SKU`, `EXT_RING_10MM`, `DIN_RAIL_BRACKET_SHELLY_PLUS` и базовые SKU Кипра) реализуются в **Stage 1C** вместе с `compileBom`.
 
 Алерты домена 6: `BOM_UNPRICED_SKU` (`BLOCKER`, нет цены в каталоге), `BOM_COST_CLASS_MISSING` (`BLOCKER`), `BOM_COST_CLASS_AMBIGUOUS` (`BLOCKER`, строка совмещает классы), `BOM_NORM_MISSING` (`ERROR`, `FIELD_LABOR` без нормы), `BOM_ENGINEERING_SERVICE_HAS_NORM` (`ERROR`), `BOM_PACK_LENGTH_UNKNOWN` (`ERROR`), `NEGATIVE_LINE_CONTRIBUTION` (`HARD_BLOCK` / `BLOCKER`, обязательные карманы `1..5` превышают клиентскую цену строки — блокирует `DRAFT -> SENT` и `DRAFT -> APPROVED` без переоценки или явного override `DIRECTOR` с `reason`), `RULES_PARAMETER_MISSING` (`HARD_BLOCK` / `BLOCKER`, отсутствует обязательный ключ в `rules_versions.parameters`), `QUOTE_FREEZE_BLOCKED` (`BLOCKER`, есть `BLOCKER` в доменах), `QUOTE_GROUP_LOCKED` (`ERROR`), `QUOTE_EXPIRED` (`INFO`), `DISCOUNT_REASON_MISSING` (`BLOCKER`), `OUTPUT_PROJECTION_LEAK` (`BLOCKER`, поле `*_cents` в `ENGINEERING_VIEW`/`WORKER_VIEW`-выходе).
 
@@ -4257,7 +4261,7 @@ export interface GraphSolveSummary {
 
 1. Каждая таблица: `id uuid primary key default public.gen_uuid_v7()`, `organization_id uuid not null references organizations(id)`, `created_at timestamptz not null default now()`, на изменяемых таблицах — `row_version bigint not null default 1` (увеличивает триггер `fn_bump_row_version`). `ENABLE` + `FORCE ROW LEVEL SECURITY` на каждой таблице, 0-секундный kill-switch — `auth_guard.session_is_live()` в каждой политике `[INV-02]`.
 2. Деньги — `bigint` в `*_cents`, доли — `integer` в `*_bps`, нормы — `integer` в `*_tenths`; типов `numeric` и `float` нет `[INV-01]`. Длины и высоты — целые `mm` (`z_top_m` -> `z_top_mm`, `z_center_m` -> `z_center_mm`, `external_tail_m` -> `external_tail_mm`, `vertical_length_m` -> `vertical_length_mm`).
-3. Таблицы с `*_cents` отделены от инженерных таблиц: `catalog_item_prices`, `catalog_item_costs`, `quote_line_prices`, `quote_line_costs`, `quote_version_totals`, `quote_adjustments`. Роли без права на деньги получают `0 rows` при прямом `SELECT` и работают через `ENGINEERING_VIEW` над таблицами без денег `[INV-04]`.
+3. Таблицы с `*_cents` отделены от инженерных таблиц: `catalog_item_prices`, `catalog_item_costs`, `catalog_price_audit_log`, `quote_line_prices`, `quote_line_costs`, `quote_version_overrides`, `quote_version_cost_overrides`, `quote_version_totals`, `quote_adjustments`. Роли без права на деньги получают `0 rows` при прямом `SELECT` и работают через `ENGINEERING_VIEW` над таблицами без денег `[INV-04]`.
 4. Внешние ключи на другие узлы запрещены: допустимы только `organizations(id)`, `employees(id)` (`Node 5`), `projects(id)` и `rules_versions(id)` (`Rules Engine`). Ссылки `rules_version_id` в `projects`, `graph_solves`, `quote_versions` и `node1_snapshots` — явный `REFERENCES public.rules_versions(id) ON DELETE RESTRICT`: активированная версия правил неизменяема и не удаляется `[INV-03]`.
 5. Предполагаются функции общего блока `auth_guard` базовой миграции: `auth_guard.current_org_id()`, `auth_guard.has_perm(text)`, `auth_guard.session_is_live()`.
 
@@ -5063,7 +5067,9 @@ create table quote_lines (
   qty integer not null check (qty > 0),
   uom catalog_uom not null default 'PCS',
   gangs_count integer not null default 0 check (gangs_count >= 0),
-  is_manual boolean not null default false,                 -- ручная строка FIELD_LABOR
+  is_manual boolean not null default false,                 -- ручная строка любого из 3 cost_class [INV-08]
+  is_price_overridden boolean not null default false,
+  is_norm_overridden boolean not null default false,
   norm_minutes_tenths integer not null default 0 check (norm_minutes_tenths >= 0),
   norm_maturity_status public.norm_maturity_status not null default 'SHADOW_RUN',
   cancellation_status cancellation_status not null default 'ACTIVE',
@@ -5075,7 +5081,6 @@ create table quote_lines (
   unique (id, client_supplied, cost_class),
   check (cost_class = 'ENGINEERING_SERVICE' or stage is not null),
   check (cost_class = 'FIELD_LABOR' or norm_minutes_tenths = 0),
-  check (not is_manual or cost_class = 'FIELD_LABOR'),
   check (not client_supplied or cost_class = 'MATERIAL_SUPPLY'),
   check (catalog_item_id is null or point_assembly_id is null)
 );
@@ -5100,12 +5105,76 @@ create table quote_line_costs (
   client_supplied boolean not null,
   cost_class cost_class not null,
   material_purchase_cents bigint not null default 0 check (material_purchase_cents >= 0),
+  is_cost_overridden boolean not null default false,
   created_at timestamptz not null default now(),
   row_version bigint not null default 1,
   foreign key (quote_line_id, client_supplied, cost_class)
     references quote_lines (id, client_supplied, cost_class) on update cascade on delete cascade,
   check (cost_class = 'MATERIAL_SUPPLY' or material_purchase_cents = 0),   -- закупка только в 0. Materials
   check (not client_supplied or material_purchase_cents = 0)
+);
+
+-- @invariant [INV-01] [INV-03] [INV-04] [INV-08]
+-- Compile-safe переопределение клиентской цены и нормы на черновике (SELECT: quote.price.client.read; запись DRAFT: ESTIMATOR и DIRECTOR)
+create table public.quote_version_overrides (
+  id uuid primary key default public.gen_uuid_v7(),
+  organization_id uuid not null references public.organizations(id),
+  quote_version_id uuid not null references public.quote_versions(id) on delete cascade,
+  override_target_key text not null,
+  sku_code text not null,
+  stage public.installation_stage,
+  cost_class public.cost_class not null,
+  client_supplied boolean not null default false,
+  catalog_unit_price_cents bigint not null check (catalog_unit_price_cents >= 0),
+  override_unit_price_cents bigint check (override_unit_price_cents is null or override_unit_price_cents >= 0),
+  catalog_norm_minutes_tenths integer not null default 0 check (catalog_norm_minutes_tenths >= 0),
+  override_norm_minutes_tenths integer check (override_norm_minutes_tenths is null or override_norm_minutes_tenths >= 0),
+  reason text,
+  overridden_by uuid not null references public.employees(id),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  row_version bigint not null default 1,
+  unique (quote_version_id, override_target_key),
+  check (cost_class = 'FIELD_LABOR' or (catalog_norm_minutes_tenths = 0 and override_norm_minutes_tenths is null)),
+  check (override_unit_price_cents is not null or override_norm_minutes_tenths is not null)
+);
+
+-- @invariant [INV-01] [INV-03] [INV-04]
+-- Compile-safe переопределение закупочной цены материала на черновике (SELECT: quote.price.purchase.read; запись DRAFT: строго DIRECTOR; ESTIMATOR = 0 rows)
+create table public.quote_version_cost_overrides (
+  id uuid primary key default public.gen_uuid_v7(),
+  organization_id uuid not null references public.organizations(id),
+  quote_version_id uuid not null references public.quote_versions(id) on delete cascade,
+  override_target_key text not null,
+  sku_code text not null,
+  catalog_material_purchase_cents bigint not null check (catalog_material_purchase_cents >= 0),
+  override_material_purchase_cents bigint not null check (override_material_purchase_cents >= 0),
+  reason text,
+  overridden_by uuid not null references public.employees(id),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  row_version bigint not null default 1,
+  unique (quote_version_id, override_target_key)
+);
+
+-- @invariant [INV-01] [INV-03] [INV-04]
+-- Неизменяемый журнал обновлений мастер-каталога и создания новых позиций SKU
+create table public.catalog_price_audit_log (
+  id uuid primary key default public.gen_uuid_v7(),
+  organization_id uuid not null references public.organizations(id),
+  catalog_item_id uuid not null references public.catalog_items(id),
+  sku_code text not null,
+  action_kind text not null check (action_kind in ('NEW_SKU','PROMOTE_MANUAL_LINE','MASTER_UPDATE_FROM_QUOTE','DIRECT_CATALOG_EDIT')),
+  source_quote_version_id uuid references public.quote_versions(id),
+  old_client_price_cents bigint,
+  new_client_price_cents bigint,
+  old_material_purchase_cents bigint,
+  new_material_purchase_cents bigint,
+  old_norm_minutes_tenths integer,
+  new_norm_minutes_tenths integer,
+  reason text not null check (length(btrim(reason)) >= 3),
+  actor_employee_id uuid not null references public.employees(id),
+  created_at timestamptz not null default now()
 );
 
 -- Договорная скидка: сворачиваемый блок, только DIRECTOR, обязательная reason
@@ -5222,6 +5291,12 @@ create trigger trg_quote_line_prices_frozen_parent before insert or update or de
   for each row execute function public.fn_guard_line_child();
 create trigger trg_quote_line_costs_frozen_parent before insert or update or delete on quote_line_costs
   for each row execute function public.fn_guard_line_child();
+create trigger trg_quote_version_overrides_frozen_parent before insert or update or delete on public.quote_version_overrides
+  for each row execute function public.fn_guard_version_child();
+create trigger trg_quote_version_cost_overrides_frozen_parent before insert or update or delete on public.quote_version_cost_overrides
+  for each row execute function public.fn_guard_version_child();
+create trigger trg_catalog_price_audit_log_immutable before update or delete on public.catalog_price_audit_log
+  for each row execute function public.fn_forbid_mutation();
 
 -- Слепки создаются только для утверждённой версии
 create or replace function public.fn_node1_snapshots_require_approved() returns trigger language plpgsql as $$
@@ -5388,10 +5463,328 @@ begin
     'catalog_item_costs','point_assemblies','assembly_components','containment_assemblies','saved_presets',
     'distribution_boards','db_ways','plan_nodes','led_drivers','led_strip_zones','staircase_units','risers','openings',
     'trays','tray_drop_nodes','conduit_edges','conduit_wires','bus_segments','quotes','quote_versions',
-    'quote_version_totals','quote_lines','quote_line_prices','quote_line_costs','quote_adjustments']
+    'quote_version_totals','quote_lines','quote_line_prices','quote_line_costs','quote_version_overrides',
+    'quote_version_cost_overrides','quote_adjustments']
   loop
     execute format('create trigger trg_%s_row_version before update on %I for each row execute function public.fn_bump_row_version()', t, t);
   end loop;
+end $$;
+
+-- @invariant [INV-01] [INV-03] [INV-04] [INV-08]
+-- Block A RPC 1: сохранение/сброс чернового Project Override и опциональное атомарное обновление мастер-каталога (DIRECTOR)
+create or replace function public.rpc_n1_apply_line_override_and_optional_master(
+  p_quote_line_id uuid,
+  p_override_target_key text,
+  p_override_unit_price_cents bigint default null,
+  p_override_norm_minutes_tenths integer default null,
+  p_override_material_purchase_cents bigint default null,
+  p_reset_override boolean default false,
+  p_also_update_master boolean default false,
+  p_reason text default null
+) returns jsonb
+language plpgsql
+security definer
+set search_path = pg_catalog, public, auth_guard
+as $$
+declare
+  v_org uuid := auth_guard.current_org_id();
+  v_actor uuid := auth.uid();
+  v_line public.quote_lines%rowtype;
+  v_qv public.quote_versions%rowtype;
+  v_cat_price bigint := 0;
+  v_cat_cost bigint := 0;
+  v_cat_norm integer := 0;
+  v_cur_price bigint := 0;
+  v_cur_cost bigint := 0;
+  v_eff_price bigint;
+  v_eff_norm integer;
+  v_sub bigint;
+begin
+  if not auth_guard.session_is_live() or v_org is null then
+    raise exception 'SessionRevoked' using errcode = '42501';
+  end if;
+  if length(btrim(coalesce(p_override_target_key, ''))) = 0 then
+    raise exception 'OverrideTargetKeyRequired' using errcode = 'P0001';
+  end if;
+
+  select l.* into v_line from public.quote_lines l where l.id = p_quote_line_id and l.organization_id = v_org;
+  if not found then
+    raise exception 'QuoteLineNotFound' using errcode = 'P0001';
+  end if;
+  select v.* into v_qv from public.quote_versions v where v.id = v_line.quote_version_id and v.organization_id = v_org;
+  if v_qv.status <> 'DRAFT' then
+    raise exception 'HistoricalFreezeError: quote_versions % is frozen (%)', v_qv.id, v_qv.status using errcode = 'P0001';
+  end if;
+
+  if p_also_update_master then
+    if not (auth_guard.has_perm('catalog.write') and auth_guard.has_perm('quote.price.write')) then
+      raise exception 'PermissionDenied: master catalog update requires DIRECTOR (catalog.write + quote.price.write)' using errcode = '42501';
+    end if;
+    if length(btrim(coalesce(p_reason, ''))) < 3 then
+      raise exception 'ReasonRequired: master catalog update requires reason >= 3 chars' using errcode = 'P0001';
+    end if;
+    if v_line.catalog_item_id is null then
+      raise exception 'CatalogItemRequired: line is not linked to catalog_items' using errcode = 'P0001';
+    end if;
+  end if;
+
+  if p_override_material_purchase_cents is not null then
+    if not auth_guard.has_perm('quote.price.write') then
+      raise exception 'PermissionDenied: purchase cost override requires DIRECTOR (quote.price.write)' using errcode = '42501';
+    end if;
+    if v_line.cost_class <> 'MATERIAL_SUPPLY' or v_line.client_supplied then
+      raise exception 'CostOverrideInvalidClass: purchase cost override requires non-client-supplied MATERIAL_SUPPLY' using errcode = 'P0001';
+    end if;
+  end if;
+
+  if p_override_unit_price_cents is not null or p_override_norm_minutes_tenths is not null or p_reset_override then
+    if not (auth_guard.has_perm('quote.price.client.read')
+            and (auth_guard.has_perm('quote.draft.write') or auth_guard.has_perm('quote.price.write'))) then
+      raise exception 'PermissionDenied: draft override requires ESTIMATOR or DIRECTOR' using errcode = '42501';
+    end if;
+  elsif p_override_material_purchase_cents is null then
+    raise exception 'OverridePayloadEmpty' using errcode = 'P0001';
+  end if;
+
+  if p_override_norm_minutes_tenths is not null and v_line.cost_class <> 'FIELD_LABOR' then
+    raise exception 'NormOverrideRequiresFieldLabor' using errcode = 'P0001';
+  end if;
+
+  select coalesce(lp.unit_price_cents, 0) into v_cur_price from public.quote_line_prices lp where lp.quote_line_id = v_line.id;
+  select coalesce(lc.material_purchase_cents, 0) into v_cur_cost from public.quote_line_costs lc where lc.quote_line_id = v_line.id;
+
+  if v_line.catalog_item_id is not null then
+    select ci.norm_minutes_tenths, coalesce(cp.client_price_cents, 0), coalesce(cc.purchase_cost_cents, 0)
+      into v_cat_norm, v_cat_price, v_cat_cost
+      from public.catalog_items ci
+      left join public.catalog_item_prices cp on cp.catalog_item_id = ci.id
+      left join public.catalog_item_costs cc on cc.catalog_item_id = ci.id
+     where ci.id = v_line.catalog_item_id;
+  else
+    v_cat_norm := v_line.norm_minutes_tenths;
+    v_cat_price := coalesce(v_cur_price, 0);
+    v_cat_cost := coalesce(v_cur_cost, 0);
+  end if;
+
+  if p_reset_override then
+    delete from public.quote_version_overrides
+     where quote_version_id = v_qv.id and override_target_key = p_override_target_key;
+    update public.quote_lines
+       set norm_minutes_tenths = case when cost_class = 'FIELD_LABOR' then v_cat_norm else 0 end,
+           is_price_overridden = false,
+           is_norm_overridden = false
+     where id = v_line.id;
+    update public.quote_line_prices
+       set unit_price_cents = case when v_line.client_supplied and v_line.cost_class = 'MATERIAL_SUPPLY' then 0 else v_cat_price end,
+           line_total_cents = (case when v_line.client_supplied and v_line.cost_class = 'MATERIAL_SUPPLY' then 0 else v_cat_price end) * v_line.qty
+     where quote_line_id = v_line.id;
+    if auth_guard.has_perm('quote.price.write') then
+      delete from public.quote_version_cost_overrides
+       where quote_version_id = v_qv.id and override_target_key = p_override_target_key;
+      update public.quote_line_costs
+         set material_purchase_cents = case when v_line.cost_class = 'MATERIAL_SUPPLY' and not v_line.client_supplied then v_cat_cost else 0 end,
+             is_cost_overridden = false
+       where quote_line_id = v_line.id;
+    end if;
+  else
+    if p_override_unit_price_cents is not null or p_override_norm_minutes_tenths is not null then
+      insert into public.quote_version_overrides (
+        organization_id, quote_version_id, override_target_key, sku_code, stage, cost_class, client_supplied,
+        catalog_unit_price_cents, override_unit_price_cents, catalog_norm_minutes_tenths, override_norm_minutes_tenths,
+        reason, overridden_by, updated_at
+      ) values (
+        v_org, v_qv.id, p_override_target_key, v_line.sku_code, v_line.stage, v_line.cost_class, v_line.client_supplied,
+        v_cat_price, p_override_unit_price_cents,
+        case when v_line.cost_class = 'FIELD_LABOR' then v_cat_norm else 0 end,
+        p_override_norm_minutes_tenths,
+        nullif(btrim(coalesce(p_reason, '')), ''), v_actor, now()
+      )
+      on conflict (quote_version_id, override_target_key) do update
+         set override_unit_price_cents = coalesce(excluded.override_unit_price_cents, public.quote_version_overrides.override_unit_price_cents),
+             override_norm_minutes_tenths = coalesce(excluded.override_norm_minutes_tenths, public.quote_version_overrides.override_norm_minutes_tenths),
+             reason = coalesce(excluded.reason, public.quote_version_overrides.reason),
+             overridden_by = v_actor,
+             updated_at = now();
+
+      v_eff_price := coalesce(p_override_unit_price_cents, v_cur_price);
+      v_eff_norm := case when v_line.cost_class = 'FIELD_LABOR' then coalesce(p_override_norm_minutes_tenths, v_line.norm_minutes_tenths) else 0 end;
+
+      update public.quote_lines
+         set norm_minutes_tenths = v_eff_norm,
+             is_price_overridden = is_price_overridden or (p_override_unit_price_cents is not null),
+             is_norm_overridden = is_norm_overridden or (p_override_norm_minutes_tenths is not null)
+       where id = v_line.id;
+
+      insert into public.quote_line_prices (quote_line_id, organization_id, client_supplied, cost_class, unit_price_cents, line_total_cents)
+      values (v_line.id, v_org, v_line.client_supplied, v_line.cost_class, v_eff_price, v_eff_price * v_line.qty)
+      on conflict (quote_line_id) do update
+         set unit_price_cents = excluded.unit_price_cents,
+             line_total_cents = excluded.line_total_cents;
+    end if;
+
+    if p_override_material_purchase_cents is not null then
+      insert into public.quote_version_cost_overrides (
+        organization_id, quote_version_id, override_target_key, sku_code,
+        catalog_material_purchase_cents, override_material_purchase_cents, reason, overridden_by, updated_at
+      ) values (
+        v_org, v_qv.id, p_override_target_key, v_line.sku_code,
+        v_cat_cost, p_override_material_purchase_cents, nullif(btrim(coalesce(p_reason, '')), ''), v_actor, now()
+      )
+      on conflict (quote_version_id, override_target_key) do update
+         set override_material_purchase_cents = excluded.override_material_purchase_cents,
+             reason = coalesce(excluded.reason, public.quote_version_cost_overrides.reason),
+             overridden_by = v_actor,
+             updated_at = now();
+
+      insert into public.quote_line_costs (quote_line_id, organization_id, client_supplied, cost_class, material_purchase_cents, is_cost_overridden)
+      values (v_line.id, v_org, v_line.client_supplied, v_line.cost_class, p_override_material_purchase_cents, true)
+      on conflict (quote_line_id) do update
+         set material_purchase_cents = excluded.material_purchase_cents,
+             is_cost_overridden = true;
+    end if;
+
+    if p_also_update_master then
+      if p_override_norm_minutes_tenths is not null then
+        update public.catalog_items set norm_minutes_tenths = p_override_norm_minutes_tenths where id = v_line.catalog_item_id;
+      end if;
+      if p_override_unit_price_cents is not null then
+        insert into public.catalog_item_prices (catalog_item_id, organization_id, client_supplied, cost_class, client_price_cents)
+        values (v_line.catalog_item_id, v_org, v_line.client_supplied, v_line.cost_class, p_override_unit_price_cents)
+        on conflict (catalog_item_id) do update set client_price_cents = excluded.client_price_cents;
+      end if;
+      if p_override_material_purchase_cents is not null then
+        insert into public.catalog_item_costs (catalog_item_id, organization_id, client_supplied, cost_class, purchase_cost_cents)
+        values (v_line.catalog_item_id, v_org, v_line.client_supplied, v_line.cost_class, p_override_material_purchase_cents)
+        on conflict (catalog_item_id) do update set purchase_cost_cents = excluded.purchase_cost_cents;
+      end if;
+
+      insert into public.catalog_price_audit_log (
+        organization_id, catalog_item_id, sku_code, action_kind, source_quote_version_id,
+        old_client_price_cents, new_client_price_cents,
+        old_material_purchase_cents, new_material_purchase_cents,
+        old_norm_minutes_tenths, new_norm_minutes_tenths,
+        reason, actor_employee_id
+      ) values (
+        v_org, v_line.catalog_item_id, v_line.sku_code, 'MASTER_UPDATE_FROM_QUOTE', v_qv.id,
+        v_cat_price, coalesce(p_override_unit_price_cents, v_cat_price),
+        v_cat_cost, coalesce(p_override_material_purchase_cents, v_cat_cost),
+        v_cat_norm, coalesce(p_override_norm_minutes_tenths, v_cat_norm),
+        btrim(p_reason), v_actor
+      );
+    end if;
+  end if;
+
+  if exists (select 1 from public.quote_version_totals where quote_version_id = v_qv.id) then
+    select coalesce(sum(lp.line_total_cents), 0) into v_sub
+      from public.quote_lines ql join public.quote_line_prices lp on lp.quote_line_id = ql.id
+     where ql.quote_version_id = v_qv.id and ql.cancellation_status <> 'CANCELLED_PRE_START';
+    update public.quote_version_totals
+       set subtotal_cents = v_sub,
+           total_cents = greatest(0, v_sub - adjustments_cents)
+     where quote_version_id = v_qv.id;
+  end if;
+
+  return jsonb_build_object(
+    'quote_version_id', v_qv.id,
+    'quote_line_id', v_line.id,
+    'override_target_key', p_override_target_key,
+    'master_updated', p_also_update_master,
+    'reset', p_reset_override
+  );
+end $$;
+
+-- Block A RPC 2: + Save to Catalog (PROMOTE_MANUAL_LINE) & + New SKU (NEW_SKU) — строго DIRECTOR, старт в SHADOW_RUN
+create or replace function public.rpc_n1_promote_manual_line_to_catalog(
+  p_sku_code text,
+  p_name text,
+  p_cost_class public.cost_class,
+  p_stage public.installation_stage default null,
+  p_uom public.catalog_uom default 'PCS',
+  p_client_price_cents bigint default 0,
+  p_purchase_cost_cents bigint default 0,
+  p_norm_minutes_tenths integer default 0,
+  p_client_supplied boolean default false,
+  p_warranty_clause_key text default null,
+  p_catalog_sub_group text default null,
+  p_quote_line_id uuid default null,
+  p_reason text default null
+) returns uuid
+language plpgsql
+security definer
+set search_path = pg_catalog, public, auth_guard
+as $$
+declare
+  v_org uuid := auth_guard.current_org_id();
+  v_actor uuid := auth.uid();
+  v_cat_id uuid;
+  v_line public.quote_lines%rowtype;
+  v_qv public.quote_versions%rowtype;
+  v_action text := 'NEW_SKU';
+  v_qv_id uuid := null;
+  v_eff_norm integer := case when p_cost_class = 'FIELD_LABOR' then coalesce(p_norm_minutes_tenths, 0) else 0 end;
+  v_eff_cost bigint := case when p_cost_class = 'MATERIAL_SUPPLY' and not coalesce(p_client_supplied, false) then coalesce(p_purchase_cost_cents, 0) else 0 end;
+  v_eff_price bigint := case when coalesce(p_client_supplied, false) and p_cost_class = 'MATERIAL_SUPPLY' then 0 else coalesce(p_client_price_cents, 0) end;
+begin
+  if not auth_guard.session_is_live() or v_org is null then
+    raise exception 'SessionRevoked' using errcode = '42501';
+  end if;
+  if not (auth_guard.has_perm('catalog.write') and auth_guard.has_perm('quote.price.write')) then
+    raise exception 'PermissionDenied: catalog promotion requires DIRECTOR (catalog.write + quote.price.write)' using errcode = '42501';
+  end if;
+  if length(btrim(coalesce(p_reason, ''))) < 3 then
+    raise exception 'ReasonRequired: catalog creation requires reason >= 3 chars' using errcode = 'P0001';
+  end if;
+
+  if p_quote_line_id is not null then
+    select l.* into v_line from public.quote_lines l where l.id = p_quote_line_id and l.organization_id = v_org;
+    if not found then
+      raise exception 'QuoteLineNotFound' using errcode = 'P0001';
+    end if;
+    select v.* into v_qv from public.quote_versions v where v.id = v_line.quote_version_id and v.organization_id = v_org;
+    if v_qv.status <> 'DRAFT' then
+      raise exception 'HistoricalFreezeError: quote_versions % is frozen (%)', v_qv.id, v_qv.status using errcode = 'P0001';
+    end if;
+    v_action := 'PROMOTE_MANUAL_LINE';
+    v_qv_id := v_qv.id;
+  end if;
+
+  insert into public.catalog_items (
+    organization_id, sku_code, name, cost_class, stage, catalog_sub_group, uom,
+    norm_minutes_tenths, norm_maturity_status, client_supplied, warranty_clause_key
+  ) values (
+    v_org, btrim(p_sku_code), btrim(p_name), p_cost_class, p_stage, p_catalog_sub_group, p_uom,
+    v_eff_norm, 'SHADOW_RUN', coalesce(p_client_supplied, false), p_warranty_clause_key
+  ) returning id into v_cat_id;
+
+  insert into public.catalog_item_prices (catalog_item_id, organization_id, client_supplied, cost_class, client_price_cents)
+  values (v_cat_id, v_org, coalesce(p_client_supplied, false), p_cost_class, v_eff_price);
+
+  insert into public.catalog_item_costs (catalog_item_id, organization_id, client_supplied, cost_class, purchase_cost_cents)
+  values (v_cat_id, v_org, coalesce(p_client_supplied, false), p_cost_class, v_eff_cost);
+
+  if p_quote_line_id is not null then
+    update public.quote_lines
+       set catalog_item_id = v_cat_id,
+           sku_code = btrim(p_sku_code),
+           norm_maturity_status = 'SHADOW_RUN'
+     where id = p_quote_line_id;
+  end if;
+
+  insert into public.catalog_price_audit_log (
+    organization_id, catalog_item_id, sku_code, action_kind, source_quote_version_id,
+    old_client_price_cents, new_client_price_cents,
+    old_material_purchase_cents, new_material_purchase_cents,
+    old_norm_minutes_tenths, new_norm_minutes_tenths,
+    reason, actor_employee_id
+  ) values (
+    v_org, v_cat_id, btrim(p_sku_code), v_action, v_qv_id,
+    null, v_eff_price,
+    null, v_eff_cost,
+    null, v_eff_norm,
+    btrim(p_reason), v_actor
+  );
+
+  return v_cat_id;
 end $$;
 ```
 
@@ -5469,6 +5862,9 @@ select public.fn_install_policies('catalog_item_costs',  'quote.price.purchase.r
 select public.fn_install_policies('quote_line_prices',   'quote.price.client.read',   array['quote.price.write']);
 select public.fn_install_policies('quote_line_costs',    'quote.price.purchase.read', array['quote.price.write']);
 select public.fn_install_policies('quote_version_totals','quote.price.client.read',   array['quote.price.write']);
+select public.fn_install_policies('quote_version_overrides', 'quote.price.client.read', array['quote.draft.write','quote.price.write']);
+select public.fn_install_policies('quote_version_cost_overrides', 'quote.price.purchase.read', array['quote.price.write']);
+select public.fn_install_policies('catalog_price_audit_log', 'quote.price.purchase.read', array['catalog.write'], array['sel','ins']);
 select public.fn_install_policies('quote_adjustments',   'quote.price.purchase.read', array['quote.adjust']);
 
 -- Решения решателя и заявки Pass 1: только чтение и вставка, обновления нет
@@ -5588,7 +5984,9 @@ grant select on all tables in schema engineering_view, client_view to authentica
 | `quote_versions` | — | `W` (`DRAFT`) | `W*` | `R` | `W` (`APPROVED`: `quote.approve`) | `R` |
 | `quote_lines` (без денег) | — | `W` | `W*` | `R` | `W` | `R` |
 | `quote_line_prices`, `quote_version_totals` | — | — | `R` | — | `W` | `R` |
-| `quote_line_costs` | — | — | — | — | `W` | `R` |
+| `quote_version_overrides` (клиентская цена / норма `DRAFT`) | — | — | `W*` | — | `W` | `R` |
+| `quote_line_costs`, `quote_version_cost_overrides` (закупка `DRAFT`) | — | — | — | — | `W` | `R` |
+| `catalog_price_audit_log` (append-only) | — | — | — | — | `I` | `R` |
 | `quote_adjustments` | — | — | — | — | `W` (`quote.adjust`) | `R` |
 | `node1_snapshots` `TASK_PROJECTION` `[CTR-01]` | — | `R` | `R` | `R` | `I` | `R` |
 | `node1_snapshots` `BUDGET_ALLOCATION` `[CTR-02]`, `BILLING` `[CTR-03]` | — | — | — | — | `I` | `R` |
