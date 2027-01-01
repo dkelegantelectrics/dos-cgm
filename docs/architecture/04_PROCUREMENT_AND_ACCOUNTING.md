@@ -193,12 +193,12 @@
 
 ### 4.4. Эталонный пример
 
-Строка накладной: кабель и крепёж, `cost_basis_cents = 238 117` (`€2,381.17`). Доли: `PROJECT_MATERIAL` PRJ-308 `6000 bps`, `PROJECT_MATERIAL` PRJ-311 `3000 bps`, `COMPANY_EXPENSE` (`TOOLS_CONSUMABLES`) `1000 bps`.
+Строка накладной: кабель и крепёж, `cost_basis_cents = 238 117` (`€2,381.17`). Доли: `PROJECT_MATERIAL` `TV01_PRJ` `6000 bps`, `PROJECT_MATERIAL` `TV02_PRJ` `3000 bps`, `COMPANY_EXPENSE` (`TOOLS_CONSUMABLES`) `1000 bps`.
 
 | `split_no` | Цель | bps | Расчёт | `amount_cents` |
 | :---: | :--- | ---: | :--- | ---: |
-| 1 | `PROJECT_MATERIAL` PRJ-308 | 6000 | `floor(238117 * 6000 / 10000) = 142870` | 142 870 |
-| 2 | `PROJECT_MATERIAL` PRJ-311 | 3000 | `floor(238117 * 3000 / 10000) = 71435` | 71 435 |
+| 1 | `PROJECT_MATERIAL` `TV01_PRJ` | 6000 | `floor(238117 * 6000 / 10000) = 142870` | 142 870 |
+| 2 | `PROJECT_MATERIAL` `TV02_PRJ` | 3000 | `floor(238117 * 3000 / 10000) = 71435` | 71 435 |
 | 3 | `COMPANY_EXPENSE` `TOOLS_CONSUMABLES` | 1000 | остаток `238117 - 142870 - 71435` | 23 812 |
 
 Проверка: `142870 + 71435 + 23812 = 238117`. Для `CREDIT_NOTE` на строку `-238 117` знак сохраняется: `-142 870`, `-71 435`, `-23 812`.
@@ -624,9 +624,9 @@ export function spreadAdjustment(adjCents: bigint, weights: ReadonlyMap<string, 
 
 ---
 
-## 9. Эталонная цепочка счетов `PRJ-308`
+## 9. Эталонная цепочка счетов `TV01_PRJ` (тестовый вектор `TV-01`)
 
-Договор `PRJ-308` (`€5,200.00` без НДС): группа `INSTALLATION_WORKS|REDUCED_CY_5` = `421 337`, группа `EQUIPMENT_SUPPLY|STANDARD_CY_19` = `98 663`; корректировка `DIRECTOR` = `0` (строка не создаётся). Клиент: `Andreas Charalambous`, условия `NET_15`.
+Договор `TV01_PRJ` (`€5,200.00` без НДС): группа `INSTALLATION_WORKS|REDUCED_CY_5` = `421 337`, группа `EQUIPMENT_SUPPLY|STANDARD_CY_19` = `98 663`; корректировка `DIRECTOR` = `0` (строка не создаётся). Клиент: `Andreas Charalambous`, условия `NET_15`.
 
 ### 9.1. Разбиение вех (центы)
 
@@ -655,7 +655,7 @@ export function spreadAdjustment(adjCents: bigint, weights: ReadonlyMap<string, 
 | 5 | `DK-2026-0045` | 27.10.2026 | `CLIENT_RECOVERY` | Фото повреждения подтверждено | `€25.00` | `€4.75` | `€29.75` |
 | 6 | `DK-2026-0046` | 02.11.2026 | `MILESTONE` `MS3_HANDOVER` | Все этапы приняты, `EAC` | `€1,040.02` | `€79.62` | `€1,119.64` |
 
-Проверки: `MS1 + MS2 + MS3 = 207 999 + 207 999 + 104 002 = 520 000` (`€5,200.00`); `Σ net` проекта без `ESTIMATION_FEE` = `5 200.00 + 180.00 + 25.00 = €5,405.00` — выручка `PRJ-308` по `03`. Чек `MS1`: `207999 + (8427 + 7498) = 223 924`; `MS3`: `104002 + (4213 + 3749) = 111 964`. Расчёт `ESTIMATION_FEE`: `15000 * 1900 / 10000 = 2850` (`€28.50`). `EXTRA_WORK`: `18000 * 1900 / 10000 = 3420`. `CLIENT_RECOVERY`: `2500 * 1900 / 10000 = 475`.
+Проверки: `MS1 + MS2 + MS3 = 207 999 + 207 999 + 104 002 = 520 000` (`€5,200.00`); `Σ net` проекта без `ESTIMATION_FEE` = `5 200.00 + 180.00 + 25.00 = €5,405.00` — выручка `TV01_PRJ` (`TV-01`) по `03`. Чек `MS1`: `207999 + (8427 + 7498) = 223 924`; `MS3`: `104002 + (4213 + 3749) = 111 964`. Расчёт `ESTIMATION_FEE`: `15000 * 1900 / 10000 = 2850` (`€28.50`). `EXTRA_WORK`: `18000 * 1900 / 10000 = 3420`. `CLIENT_RECOVERY`: `2500 * 1900 / 10000 = 475`.
 
 ---
 
@@ -710,9 +710,9 @@ export function spreadAdjustment(adjCents: bigint, weights: ReadonlyMap<string, 
 
 ```
 *InvoiceNo,*Customer,*InvoiceDate,*DueDate,Terms,Location,Memo,Item(Product/Service),ItemDescription,ItemQuantity,ItemRate,*ItemAmount,*ItemTaxCode,ItemTaxAmount,Service Date,Note to customer
-DK-2026-0042,Andreas Charalambous,05/10/2026,20/10/2026,Net 15,,PRJ-308 MS1 of 3 (40%),Installation Works,PRJ-308 Milestone 1 of 3 (40%) - Electrical installation works,1,1685.34,1685.34,5%,84.27,05/10/2026,Thank you for choosing DK Elegant Electrics Ltd
-DK-2026-0042,,,,,,,Equipment Supply,PRJ-308 Milestone 1 of 3 (40%) - Equipment supply,1,394.65,394.65,19%,74.98,05/10/2026,
-DK-2026-0043,Andreas Charalambous,12/10/2026,27/10/2026,Net 15,,PRJ-308 VO EW-01,Extra Work,PRJ-308 Extra work EW-01 - gate cable and automation,1,180.00,180.00,19%,34.20,12/10/2026,
+DK-2026-0042,Andreas Charalambous,05/10/2026,20/10/2026,Net 15,,TV01_PRJ MS1 of 3 (40%),Installation Works,TV01_PRJ Milestone 1 of 3 (40%) - Electrical installation works,1,1685.34,1685.34,5%,84.27,05/10/2026,Thank you for choosing DK Elegant Electrics Ltd
+DK-2026-0042,,,,,,,Equipment Supply,TV01_PRJ Milestone 1 of 3 (40%) - Equipment supply,1,394.65,394.65,19%,74.98,05/10/2026,
+DK-2026-0043,Andreas Charalambous,12/10/2026,27/10/2026,Net 15,,TV01_PRJ VO EW-01,Extra Work,TV01_PRJ Extra work EW-01 - gate cable and automation,1,180.00,180.00,19%,34.20,12/10/2026,
 ```
 
 ### 10.3. `CyBooks` (`CYBOOKS_INVOICE_CSV`)
@@ -768,7 +768,7 @@ invoice_number,customer_name,invoice_date,currency,status,line_description,line_
 | 39 | `customer_shipping_postcode` | text | `O` | `shipping_postcode` |
 | 40 | `customer_shipping_country` | `ISO 3166-1 alpha-2` | `O` | `shipping_country` |
 | 41 | `due_date` | date | `R` | `due_date` |
-| 42 | `reference` | text | `R` | `<project_code>/<метка вехи>`, например `PRJ-308/MS1`; у кредит-ноты — номер исходного счёта |
+| 42 | `reference` | text | `R` | `<project_code>/<метка вехи>`, например `TV01_PRJ/MS1`; у кредит-ноты — номер исходного счёта |
 | 43 | `oss_supply_type` | enum | `O` | Всегда пусто: все продажи — внутренние поставки и монтаж на Кипре |
 | 44 | `line_discount` | decimal(2) | `R` | Всегда `0.00`: скидка выражается явной строкой `COMMERCIAL_ADJUSTMENT` (8.8) |
 | 45 | `line_account_code` | text | `R` | `sales_invoice_lines.account_code` из `Rules Engine` (`accounting_account_map`): `INSTALLATION_WORKS -> 4000`, `EQUIPMENT_SUPPLY -> 4010`, `ENGINEERING_SERVICE` и `ESTIMATION_FEE -> 4020`, `EXTRA_WORK -> 4030`, `CLIENT_RECOVERY -> 4040`, `COMMERCIAL_ADJUSTMENT -> 4090` |
@@ -777,8 +777,8 @@ invoice_number,customer_name,invoice_date,currency,status,line_description,line_
 
 ```
 invoice_number,customer_name,invoice_date,currency,status,line_description,line_quantity,line_unit_price,line_tax_rule_code,customer_email,customer_vat_id,customer_type,customer_legal_name,customer_account_number,customer_first_name,customer_last_name,customer_phone,customer_website,customer_business_registration_number,customer_note,customer_bank_account_name,customer_iban,customer_swift_code,customer_tic,customer_is_triangular,customer_contact_person_first_name,customer_contact_person_last_name,customer_contact_person_email,customer_billing_street,customer_billing_street_2,customer_billing_city,customer_billing_state,customer_billing_postcode,customer_billing_country,customer_shipping_street,customer_shipping_street_2,customer_shipping_city,customer_shipping_state,customer_shipping_postcode,customer_shipping_country,due_date,reference,oss_supply_type,line_discount,line_account_code
-DK-2026-0042,Andreas Charalambous,2026-10-05,EUR,sent,PRJ-308 Milestone 1 of 3 (40%) - Electrical installation works,1,1685.34,REDUCED_CY_5,a.charalambous@example.com,,individual,,C-0017,Andreas,Charalambous,+35799123456,,,,,,,,false,,,,12 Pine Hill Road,,Limassol,,4108,CY,12 Pine Hill Road,,Limassol,,4108,CY,2026-10-20,PRJ-308/MS1,,0.00,4000
-DK-2026-0042,Andreas Charalambous,2026-10-05,EUR,sent,PRJ-308 Milestone 1 of 3 (40%) - Equipment supply,1,394.65,STANDARD_CY_19,a.charalambous@example.com,,individual,,C-0017,Andreas,Charalambous,+35799123456,,,,,,,,false,,,,12 Pine Hill Road,,Limassol,,4108,CY,12 Pine Hill Road,,Limassol,,4108,CY,2026-10-20,PRJ-308/MS1,,0.00,4010
+DK-2026-0042,Andreas Charalambous,2026-10-05,EUR,sent,TV01_PRJ Milestone 1 of 3 (40%) - Electrical installation works,1,1685.34,REDUCED_CY_5,a.charalambous@example.com,,individual,,C-0017,Andreas,Charalambous,+35799123456,,,,,,,,false,,,,12 Pine Hill Road,,Limassol,,4108,CY,12 Pine Hill Road,,Limassol,,4108,CY,2026-10-20,TV01_PRJ/MS1,,0.00,4000
+DK-2026-0042,Andreas Charalambous,2026-10-05,EUR,sent,TV01_PRJ Milestone 1 of 3 (40%) - Equipment supply,1,394.65,STANDARD_CY_19,a.charalambous@example.com,,individual,,C-0017,Andreas,Charalambous,+35799123456,,,,,,,,false,,,,12 Pine Hill Road,,Limassol,,4108,CY,12 Pine Hill Road,,Limassol,,4108,CY,2026-10-20,TV01_PRJ/MS1,,0.00,4010
 ```
 
 ### 10.4. Журнал `DOS_JOURNAL_CSV` (зарплаты и закупки)
@@ -805,7 +805,7 @@ journal_no,journal_date,period_key,line_no,account_code,debit,credit,currency,de
 | 12 | `project_code` | text | Только `PROJECT_MATERIAL` |
 | 13 | `vat_code` | enum | Код НДС строки закупки или пусто |
 
-**Журнал зарплат (`PAYROLL_ENTRY`).** Источник — входящая часть `[CTR-06]` (`payroll_journal[]`: `payroll_run_id`, `employee_id`, `gross_cents`, `employer_burden_cents`); период закрыт (`LOCKED` / `PAID` в `Node 3`). Для каждого сотрудника 4 строки: `Dr 7000` / `Cr 2100` на `gross_cents`, `Dr 7010` / `Cr 2110` на `employer_burden_cents`. Журнал сбалансирован: $\sum \text{debit} = \sum \text{credit}$ (проверяется `CHECK` на пакете). Что видит бухгалтер: **только** брутто и бремя работодателя по сотруднику и периоду. Ставки, нормы, часы, составляющие премий, `HELD`-остатки, `bonus_debt` и комп-профили в слепок и файл не попадают (`[INV-04]`); сотрудник идентифицируется `employee_id` (данные личности — в ведомости `finance.payroll.%`). Строки журнала зарплат читаются только при наличии прав `finance.cybooks.read` и `finance.payroll.read` (`ACCOUNTANT`; `DIRECTOR`).
+**Журнал зарплат (`PAYROLL_ENTRY` — `Slip-First`).** Источник — входящая часть `[CTR-06]` (`payroll_journal[]`: `payroll_run_id`, `employee_id`, `gross_cents`, `employer_burden_cents`); период закрыт (`LOCKED` / `PAID` в `Node 3`). Суммы `gross_cents` (`slip_taxable_gross_cents`) и `employer_burden_cents` (`(slip_taxable_gross_cents * employer_burden_bps) / 10000n`, целочисленный `floor`) вычисляются в `Node 3` строго **`Slip-First`** по итоговому месячному расчётному листу сотрудника, поэтому экспорт в `CyBooks / QuickBooks` всегда сходится ровно в `0` центов без промежуточных строк расхождения округления между проектами (внутри `Node 3` доли `1. BWP`, `2. Motivation` и `4. Taxes` разносятся по проектам методом `Largest Remainder`, `03` §3.6). Для каждого сотрудника 4 строки: `Dr 7000` / `Cr 2100` на `gross_cents`, `Dr 7010` / `Cr 2110` на `employer_burden_cents`. Журнал сбалансирован: $\sum \text{debit} = \sum \text{credit}$ (проверяется `CHECK` на пакете). Что видит бухгалтер: **только** брутто и бремя работодателя по сотруднику и периоду. Ставки, нормы, часы, составляющие премий, `HELD`-остатки, `bonus_debt` и комп-профили в слепок и файл не попадают (`[INV-04]`); сотрудник идентифицируется `employee_id` (данные личности — в ведомости `finance.payroll.%`). Строки журнала зарплат читаются только при наличии прав `finance.cybooks.read` и `finance.payroll.read` (`ACCOUNTANT`; `DIRECTOR`).
 
 **Журнал закупок (`PURCHASE_*`).** Источник — `ALLOCATED` накладные периода: по одной проводке на долю аллокации (`Dr 5000` для `PROJECT_MATERIAL`, `Dr 60xx` для `COMPANY_EXPENSE` по категории), `Dr 1400` на возвратный входной НДС, `Cr 2200` на `gross`. Для `ART_11B_REVERSE_CHARGE`: `Dr 1400` / `Cr 2300` на `reverse_charge_self_assessed_cents`. У `CREDIT_NOTE` стороны меняются местами, суммы остаются неотрицательными.
 
@@ -829,8 +829,8 @@ PAY-2026-10,2026-10-31,2026-10,8,2110,0.00,374.46,EUR,Statutory contributions pa
 
 ```
 journal_no,journal_date,period_key,line_no,account_code,debit,credit,currency,description,source_type,source_ref,project_code,vat_code
-PUR-2026-10,2026-10-31,2026-10,1,5000,1428.70,0.00,EUR,Project material,PURCHASE_ALLOCATION,0198c0de-0003-7000-8000-00000000c001/1/1,PRJ-308,STANDARD_CY_19
-PUR-2026-10,2026-10-31,2026-10,2,5000,714.35,0.00,EUR,Project material,PURCHASE_ALLOCATION,0198c0de-0003-7000-8000-00000000c001/1/2,PRJ-311,STANDARD_CY_19
+PUR-2026-10,2026-10-31,2026-10,1,5000,1428.70,0.00,EUR,Project material,PURCHASE_ALLOCATION,0198c0de-0003-7000-8000-00000000c001/1/1,TV01_PRJ,STANDARD_CY_19
+PUR-2026-10,2026-10-31,2026-10,2,5000,714.35,0.00,EUR,Project material,PURCHASE_ALLOCATION,0198c0de-0003-7000-8000-00000000c001/1/2,TV02_PRJ,STANDARD_CY_19
 PUR-2026-10,2026-10-31,2026-10,3,6020,238.12,0.00,EUR,Tools and consumables,PURCHASE_ALLOCATION,0198c0de-0003-7000-8000-00000000c001/1/3,,STANDARD_CY_19
 PUR-2026-10,2026-10-31,2026-10,4,1400,452.42,0.00,EUR,Input VAT,PURCHASE_VAT,0198c0de-0003-7000-8000-00000000c001/1,,STANDARD_CY_19
 PUR-2026-10,2026-10-31,2026-10,5,2200,0.00,2833.59,EUR,Trade payables,PURCHASE_PAYABLE,0198c0de-0003-7000-8000-00000000c001,,STANDARD_CY_19

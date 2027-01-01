@@ -167,13 +167,15 @@
     |    - hr_audit_log (reason) + pg_notify('node5_snapshot_requested')
     |------> node5_snapshots (CTR-07): access_revoked_before=infinity  |
     |                                                  ------------->  |
-    |                                   5. period close: остаток bonus_debt
-    |                                      -> PENDING_APPROVAL write-off
-    |                                      unrecovered_loss в 3. Buffer / AWP
-    |                                      (механика и потолок 5000 bps — 03)
+    |                                   5. final slip closeout (03 §5.3):
+    |                                      - почасовая база и статутные выплаты 100% неприкосновенны [P0/P2]
+    |                                      - зачёт до 10000 bps (100%) остатка AVAILABLE-бонусов в bonus_debt [P1]
+    |                                      - непокрытый остаток -> PENDING_APPROVAL DEBT_WRITE_OFF (unrecovered_loss)
 ```
 
-Передача `Node 5 → Node 3` идёт только через слепок: значение `employees[].access_revoked_before = infinity` вместе с `terminated_on` в `workforce_snapshot` — единственный триггер для `Node 3` списать остаток `bonus_debt` в `unrecovered_loss` (карман `3. Buffer / AWP`) со статусом `PENDING_APPROVAL`; решение утверждает `DIRECTOR` с `reason`. `Node 5` сам `bonus_debt` не читает и не изменяет. Последний расчётный лист (`payslip`) после `ARCHIVED` выдаётся `DIRECTOR`/`ACCOUNTANT` экспортом (`finance.payroll`), так как доступ самого работника закрыт.
+Передача `Node 5 → Node 3` идёт только через слепок: значение `employees[].access_revoked_before = infinity` вместе с `terminated_on` в `workforce_snapshot` (`[CTR-07]`) запускает в `Node 3` двухшаговое закрытие финального расчётного листа (`03` §5.3):
+1. Отработанная почасовая база и законные статутные выплаты остаются на `100 %` неприкосновенными (`[P0] / [P2]`), а оставшиеся на финальном листе доступные к выплате бонусы (`AVAILABLE`) направляются на погашение `bonus_debt` с потолком до **`10000 bps` (`100 %`)** (`[P1]`, с маршрутизацией возврата в `3. Buffer / AWP` открытого `origin_project_id` либо в `6. Company Expenses`, если `origin_project_id` уже `SETTLED`).
+2. Любой оставшийся непогашенный долг списывается записью `DEBT_WRITE_OFF` (`PENDING_APPROVAL` → `APPROVED`, утверждает `DIRECTOR` с `reason`) как итоговый `unrecovered_loss` — без повторного удара по `P&L`, поскольку дефицит уже суброгирован буфером `origin_project_id` в момент переделки. `Node 5` сам `bonus_debt` не читает и не изменяет. Последний расчётный лист (`payslip`) после `ARCHIVED` выдаётся `DIRECTOR`/`ACCOUNTANT` экспортом (`finance.payroll`), так как доступ самого работника закрыт.
 
 **Таблица состояний `employment_status`:**
 
@@ -401,7 +403,7 @@ export function checkStageAdmission(
 | `THIRTEENTH_SALARY_ACCRUAL` | `ACCRUAL` | Резерв тринадцатой зарплаты (одна двенадцатая брутто) | `833` |
 | **Сумма (`employer_burden_bps`)** | | | **`3000`** |
 
-Колонка «пример значения для сверки с CyBooks (подтверждается бухгалтером)» — иллюстрация, а не юридический факт: все значения — конфигурация `Rules Engine`; рабочие значения вводит бухгалтер, утверждает `DIRECTOR`. Сумма примера `3000 bps` совпадает со значением `employer_burden_bps` эталонной симуляции `PRJ-308` из `03`.
+Колонка «пример значения для сверки с CyBooks (подтверждается бухгалтером)» — иллюстрация, а не юридический факт: все значения — конфигурация `Rules Engine`; рабочие значения вводит бухгалтер, утверждает `DIRECTOR`. Сумма примера `3000 bps` совпадает с синтетическим тестовым параметром `employer_burden_bps` вектора `TV-01` (`TV01_PRJ`) из `03`.
 
 ### 8.2. Правила суммы
 
@@ -443,7 +445,7 @@ export function checkStageAdmission(
 | Сигнал | Условие по умолчанию (ключи `Rules Engine`, §14) | Источник |
 | :--- | :--- | :--- |
 | `LOW_OUTPUT_SHIFTS` | не менее `escalation_low_output_shift_count` (`3`) смен за скользящее окно `escalation_window_days` (`14`), в которых принятые нормы ниже `pip_shift_output_floor_bps` (`7000`) дневной нормы | `[CTR-04]` (`accepted_norm_minutes_tenths`, `worked_minutes`) |
-| `LOW_MONTHLY_OUTPUT` | `2` подряд ежемесячных расчёта с `monthly_piece_to_base_bps` $= \lfloor P_{piece}\cdot 10000 / B_{worked}\rfloor$ ниже `pip_monthly_output_floor_bps` (`7000`) | итоги периода `Node 3` (`payroll_entries`) |
+| `LOW_MONTHLY_OUTPUT` | `2` подряд ежемесячных расчёта с `monthly_piece_to_base_bps` $= \lfloor P_{m,\text{piece}}\cdot 10000 / B_{m,\text{worked}}\rfloor$ ниже `pip_monthly_output_floor_bps` (`7000`); числитель $P_{m,\text{piece}}$ включает **строго** принятую сдельную выработку текущего месяца $m$ и исключает размороженные холды прошлых месяцев (`ESCROW_RELEASE`, `03` §3.2), чтобы закрытие старых вех никогда не маскировало текущее падение выработки (`[P5]`) | итоги периода `Node 3` (`payroll_entries`) |
 | `HIGH_REWORK_RATE` | доля переделок по вине сотрудника выше `escalation_rework_rate_bps` (`800`) от принятого им объёма за период | `[CTR-04]` (`rework[]`, `fault_employee_id`) |
 | `DEEP_BONUS_DEBT` | сальдо `bonus_debt` глубже `escalation_bonus_debt_floor_cents` (`15000`) `escalation_bonus_debt_periods` (`2`) периода подряд | итоги периода `Node 3` (`bonus_debt_balance_cents` по сотруднику, поставляет `Node 3` в журнале периода) |
 | `SKILL_MISMATCH` | красная метка, поставленная `DIRECTOR` вручную | решение человека |

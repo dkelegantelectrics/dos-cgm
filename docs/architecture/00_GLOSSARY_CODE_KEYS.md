@@ -6,10 +6,20 @@
 
 ---
 
-## 1. Архитектура, проект и 6 этапов монтажа
+## 1. Архитектура, конституционная иерархия `P0..P5`, проект и 6 этапов монтажа
 
 | Русский термин | English term | `code_key` | Тип / единица | Операционное правило |
 | :--- | :--- | :--- | :--- | :--- |
+| Принцип P0: безопасность и закон | Safety & Statutory Compliance | `P0` | конституционный уровень `0` (`00` §2.1) | Неприкосновенный фундамент: `CY_BS7671 / EAC`, поверенные приборы `STAGE_6_TESTING_EAC`, закон Кипра `35(I)/2007` (почасовая база неприкосновенна), `GDPR` GPS только `ON_SHIFT`, НДС и статутные взносы Кипра |
+| Принцип P1: антибанкротство и платёжеспособность | Anti-Bankruptcy & Solvency | `P1` | конституционный приоритет `1` (`00` §2.1) | Ноль необеспеченных выплат: `HELD` не выплачивается до `milestone_checklist`; дефицит переделки немедленно суброгируется из `3. Buffer / AWP` (`origin_project_id`); заниженные строки КП поднимают `HARD_BLOCK` `NEGATIVE_LINE_CONTRIBUTION` |
+| Принцип P2: справедливость и неущемление сотрудника | Employee Fairness & Non-Infringement | `P2` | конституционный приоритет `2` (`00` §2.1) | Работник не платит за простои смежников, срывы поставок, непереданные изменения и сырые нормы (`BLOCKED_BY_TRADE`, `CLIENT_RECOVERY`, `UNCOMMUNICATED_CHANGE`); `ESCROW_RELEASE` прошлых месяцев никогда не изымается под недобор текущего месяца |
+| Принцип P3: активное выравнивание стимулов | Active Behavioural Alignment | `P3` | конституционный приоритет `3` (`00` §2.1) | Ноль мотивационных «мёртвых зон»: у активного сотрудника с `bonus_debt` удерживается не более `debt_recovery_cap_bps` (`5000 bps`) строго из `AVAILABLE`-бонусов (включая `eop_bonus`); новый `HELD` не затрагивается |
+| Принцип P4: защита чистой маржи компании | Company Net Margin Protection | `P4` | конституционный приоритет `4` (`00` §2.1) | При соблюдении `P0..P3` защищает `7. Margin`: пре-аппрув `VO` (`extra_work`), подбор грейда в `rework_advisor`, контроль `Price Drift`, свёрнутые корректировки `DIRECTOR` |
+| Принцип P5: полная наблюдаемость и ноль скрытых субсидий | Total Observability & Zero Silent Subsidies | `P5` | сквозной принцип поверх `P0..P4` (`00` §2.1) | Любая межпроектная, межмесячная или буферная субсидия классифицируется по `signal_severity` (`HARD_BLOCK`, `DECISION_SIGNAL`, `SILENT_LEDGER_TAG`) без скрытия отклонений |
+| Уровень серьёзности сигнала | Signal Severity | `signal_severity` | enum (`00_MASTER_CONTEXT` §4.3) | Трёхуровневая классификация `[P5]`: `HARD_BLOCK`, `DECISION_SIGNAL`, `SILENT_LEDGER_TAG` |
+| Жёсткая блокировка перехода | Hard Block | `HARD_BLOCK` | значение `signal_severity` | Блокирует переход состояния до устранения причины или явного override `DIRECTOR` с `reason` (`P0/P1`, `NEGATIVE_LINE_CONTRIBUTION`, просроченная калибровка прибора) |
+| Управленческий сигнал решения | Decision Signal | `DECISION_SIGNAL` | значение `signal_severity` | Карточка отклонения в Control Tower (`PENDING_APPROVAL`, `PROJECT_BASE_SUBSIDY_ALERT`, `MONTHLY_BASE_TOPUP_SIGNAL`, `Price Drift`, `UNCOMMUNICATED_CHANGE`) |
+| Тихая аналитическая метка леджера | Silent Ledger Tag | `SILENT_LEDGER_TAG` | значение `signal_severity` | Запись в леджере/аналитике без push-уведомления (`Largest Remainder` поправки на `1–2` цента, внутриэтапные дневные колебания) |
 | Проект | Project | `project_id` | `uuid` | `1 project = 1 route graph = 1 estimate = 1 budget (0. Materials + 7 pockets)` |
 | Группа альтернатив | Project Group | `project_group_id` | `uuid` | Общий ключ клонов `Classic` и `Hybrid KNX / DALI`; утверждение версии КП одного проекта группы переводит его в `SIGNED`, остальные — в `SIGNING_LOCKED` |
 | Клонирование проекта | Clone Project | `CLONE_PROJECT` | событие FSM проекта | Новый проект-брат с общим `project_group_id` и ровно одной новой `quote_version` v1 в `DRAFT` (`frozen_at = NULL`); замороженные версии не копируются; далее `PURGE_DOMAIN` и пакетная конверсия узлов |
@@ -201,8 +211,9 @@
 | Карман материалов | Materials Pocket | `P0_MATERIALS` | карман `0. Materials` | Закупка проектных материалов; `0` при `CLIENT_SUPPLIED` |
 | Базовый ФОТ | Base Worker Pay | `P1_BWP` | карман `1. BWP` | Гарантированная база за часы; неприкосновенна |
 | Мотивация | Motivation | `P2_MOTIVATION` | карман `2. Motivation` | Сдельная надбавка; изолирована 1:1 по `installation_stage`; доля `motivation_share_of_norm_bps` (`2600`) от $V_{\text{labor\_cents}}$ |
-| Доли сдельного фонда | Norm Value Shares | `bwp_share_of_norm_bps` / `motivation_share_of_norm_bps` | `integer` (bps) | `7500` / `2600` от нормативной стоимости труда $V_{\text{labor\_cents}}$ (не от клиентской цены) |
-| Отрицательный вклад строки | Negative Line Contribution | `NEGATIVE_LINE_CONTRIBUTION` | alert (блокирует `Freeze`) | Карманы `1..5` превышают клиентскую цену строки $C_{\text{line\_cents}}$ |
+| Доли сдельного фонда | Norm Value Shares | `bwp_share_of_norm_bps` / `motivation_share_of_norm_bps` | `integer` (bps) | Читаются из `Rules Engine` (без `.default()`); умножаются на нормативную стоимость труда $V_{\text{labor\_cents}}$, а не на клиентскую цену |
+| Отрицательный вклад строки | Negative Line Contribution | `NEGATIVE_LINE_CONTRIBUTION` | `HARD_BLOCK` (`signal_severity`) | Обязательные карманы `1..5` превышают клиентскую цену строки $C_{\text{line\_cents}}$ ($\text{Rest} < 0$); блокирует `DRAFT -> SENT` и `DRAFT -> APPROVED` без переоценки или явного override `DIRECTOR` с обязательным `reason` |
+| Отсутствует параметр правил | Rules Parameter Missing | `RULES_PARAMETER_MISSING` | ошибка валидации `Rules Engine` | Выбрасывается `RulesParametersSchema` при отсутствии любого обязательного ключа в `rules_versions.parameters` (контракт Anti-Anchoring: ноль `.default()` на ставках) |
 | Параметры версии правил | Rules Parameters | `parameters` | `jsonb NOT NULL` | Единая колонка `rules_versions.parameters`; цикл `DRAFT -> ACTIVE -> RETIRED`, после активации неизменяема |
 | Буфер и переделки | Buffer / AWP | `P3_BUFFER_AWP` | карман `3. Buffer / AWP` | `unrecovered_loss`, `calibration_buffer`, `UNCOMMUNICATED_CHANGE`, источник `eop_bonus` |
 | Налоги | Taxes | `P4_TAXES` | карман `4. Taxes` | Взносы работодателя поверх выплат труда |
@@ -211,7 +222,7 @@
 | Маржа | Margin | `P7_MARGIN` | карман `7.` | Остаток; принимает отклонения и невыплаченные остатки |
 | Нормо-минуты (десятые) | Norm Minutes Tenths | `norm_minutes_tenths` | `integer` | `60 min = 600 tenths`; хранится в целых десятых |
 | Стартовая норма | Seeded Norm | `seeded_norm_minutes` | `integer` (десятые) | Норма, заданная директором вручную; проверяется `norm_benchmark_sessions` |
-| Цена нормо-часа | Standard Hour Rate | `standard_hour_rate_cents` | `bigint` (центы) | Из `Rules Engine`; для `v1.0` — `2000` |
+| Цена нормо-часа | Standard Hour Rate | `standard_hour_rate_cents` | `bigint` (центы) | Из `Rules Engine` (`rules_versions.parameters`); зашитые значения и `.default()` запрещены |
 | Коэффициент условий | Conditions Multiplier | `conditions_bps` | `integer` (bps) | $K_{conditions}$; `10000` = `1.0` |
 | Формула оплаты | Piecework with Base Floor | `PIECEWORK_WITH_BASE_FLOOR` | `pay_mode` | $\max(B_{worked},P_{piece})$ за месяц; база не урезается |
 | Оплата ИТР | Hourly Plus Quality Bonus | `HOURLY_PLUS_QUALITY_BONUS` | `pay_mode` | Часы + бонус качества |
@@ -222,17 +233,24 @@
 | Коэффициент участия | Contribution Factor | `contribution_factor` | значение `task_crew_splits` | Распределение `norm_minutes` на неделимых командных задачах |
 | Холд бонуса | Escrow Hold | `escrow_hold_bps` | `integer` (bps) | `0..10000`; надбавка в `HELD` до `Контур Б` |
 | Доступно к выплате | Available | `AVAILABLE` | корзина | Подлежит выплате ближайшим расчётом |
-| В холде | Held | `HELD` | корзина | Ждёт вехи `Контур Б` |
-| Бонусный долг | Bonus Debt | `bonus_debt` / `DEBT` | корзина | Живёт только в бонусном суб-леджере; потолок гашения `5000 bps` |
-| Потолок гашения | Debt Recovery Cap | `debt_recovery_cap_bps` | `integer` (bps) | `5000` |
-| Непокрытая потеря | Unrecovered Loss | `unrecovered_loss` | `bigint` | Списание остатка долга при увольнении в `3. Buffer / AWP` |
-| Бонус без брака | Zero-Defect Bonus | `zero_defect_bonus` | `bigint` | `500 bps` от `task_submission_piece_cents` принятой сдачи задачи при серии `>= 10` узлов без `REWORK` |
+| В холде | Held | `HELD` | корзина | Ждёт вехи `Контур Б`; в `DIRECTOR_VIEW` фактический `held_cents` показывается рядом с `escrow_hold_bps` (`Base-Absorbed Escrow Ceiling`) |
+| Разморозка эскроу прошлых периодов | Escrow Release | `ESCROW_RELEASE` | `ledger_tx_type` | Перевод `HELD -> AVAILABLE` по вехе `Контур Б` для начислений прошлых месяцев $m' < m$; выплачивается отдельной строкой **поверх** $\max(B_m, P_{m,\text{avail}})$ и не входит в числитель `monthly_piece_to_base_bps` |
+| Сигнал доплаты до месячной базы | Monthly Base Top-Up Signal | `MONTHLY_BASE_TOPUP_SIGNAL` | `DECISION_SIGNAL` | Выпускается при $P_m < B_m$ (`topup_cents = B_m - P_m`) по итогам текущего месяца $m$ `[P5]` |
+| Сигнал проектной субсидии базы | Project Base Subsidy Alert | `PROJECT_BASE_SUBSIDY_ALERT` | `DECISION_SIGNAL` | Выпускается для каждой пары `(employee_id, project_id)` при $P_{m,k} < B_{m,k}$ (`base_floor_subsidy_cents = B_{m,k} - P_{m,k}`), даже если избыток на другом проекте перекрыл месячную базу `[P5]` |
+| Исходный проект суброгации долга | Origin Project ID | `origin_project_id` | `uuid NOT NULL` (`bonus_debt_ledger`) | Ссылка на `projects(id)`, чей `3. Buffer / AWP` суброгировал дефицит переделки; возвраты идут в `3. Buffer / AWP` при `eop_settlement_status <> 'SETTLED'`, иначе в `6. Company Expenses` |
+| Бонусный долг | Bonus Debt | `bonus_debt` / `DEBT` | корзина | Живёт только в бонусном суб-леджере; погашается строго из `AVAILABLE` (`5000 bps` у активного, `10000 bps` при увольнении; новый `HELD` не затрагивается) |
+| Потолок гашения | Debt Recovery Cap | `debt_recovery_cap_bps` | `integer` (bps) | Потолок удержания из `AVAILABLE`-бонусов активного сотрудника (из `Rules Engine`); при увольнении действует `10000 bps` |
+| Непокрытая потеря | Unrecovered Loss | `unrecovered_loss` | `bigint` | Списание непогашенного остатка `bonus_debt` при увольнении (`DEBT_WRITE_OFF`) после `10000 bps` зачёта финальных `AVAILABLE`-бонусов |
+| Бонус без брака | Zero-Defect Bonus | `zero_defect_bonus` | `bigint` | `zero_defect_bps` от `task_submission_piece_cents` принятой сдачи задачи при серии `>= zero_defect_nodes` узлов без `REWORK` |
 | Сдельная стоимость сдачи | Task Submission Piece Value | `task_submission_piece_cents` | `bigint` | Доля сотрудника в сдельной стоимости одной принятой (`APPROVED`) сдачи; база `zero_defect_bonus` |
-| Доля брака сдачи / узла | Batch / Node Defect Rate | `batch_defect_rate_bps` / `node_total_defect_rate_bps` | `integer` (bps) | Брак к объёму одной сдачи / ко всему объёму узла проекта (`PRJ-308`: `750` / `600`) |
+| Доля брака сдачи / узла | Batch / Node Defect Rate | `batch_defect_rate_bps` / `node_total_defect_rate_bps` | `integer` (bps) | Брак к объёму одной сдачи / ко всему объёму узла проекта (`TV-01`: `750` / `600`) |
 | Бонус наставника | Mentorship Bonus | `mentorship_bonus` | `feature_flag = OFF` | При `OFF` — ноль центов, записей нет |
-| Финальный бонус проекта | End-of-Project Bonus | `eop_bonus` | `bigint` | Условие: `(Actual Base + Actual Bonuses) <= (Planned BWP + Planned Motivation)` и `Buffer > 0` |
+| Финальный бонус проекта | End-of-Project Bonus | `eop_bonus` | `bigint` | Проверяется и выплачивается на закрытии месячного расчётного периода при `(Actual Base + Actual Bonuses) <= (Planned BWP + Planned Motivation)` и `Buffer > 0` |
+| Статус расчёта EoP проекта | EoP Settlement Status | `eop_settlement_status` | enum (`Node 3`) | `'NOT_ELIGIBLE'`, `'PENDING_MONTH_CLOSE'` (техническая сдача внутри месяца ждёт закрытия периода), `'SETTLED'` (финальный расчёт закрыт) |
 | Сверхурочные | Overtime | `overtime_multiplier_bps` | `integer` (bps) | `15000` (`1.5x`) включает только `DIRECTOR` вручную |
-| Расчётный период | Payroll Run | `payroll_runs` | таблица | Один календарный месяц; режимы `SHADOW`, `LIVE` |
+| Расчётный период | Payroll Run / Period | `payroll_runs` | таблица | Один календарный месяц (`payroll_periods`); режимы `SHADOW`, `LIVE`; взносы `employer_burden_bps` считаются `Slip-First` |
+| Отсечка верификации периода | Verification Cutoff At | `verification_cutoff_at` | `timestamptz NOT NULL` (`payroll_runs`) | Окно `2–3` рабочих дня после конца месяца до `LOCKED`; задачи в `NEED_INSPECTION` после отсечки переносят сдельные минуты в следующий месяц при оплате часов в базе текущего месяца |
+| Зачёт прошлой доплаты до базы | Prior Base Top-Up Offset | `prior_base_topup_offset_cents` | `bigint NOT NULL DEFAULT 0` | Доля доплаты до базы Месяца 1 за не проверенные до `verification_cutoff_at` часы; вычитается из отложенного сдельного кредита после `APPROVED` в Месяце 2 (исключая двойную оплату смены) |
 | Режим тени | Shadow Mode | `SHADOW` | `payroll_mode` | Расчёт без выплаты; обязательный первый месяц |
 | Боевой режим | Live Mode | `LIVE` | `payroll_mode` | Реальная выплата |
 | Леджер | Ledger Transactions | `ledger_transactions` | таблица | Append-only; корзины `AVAILABLE`/`HELD`/`DEBT` |

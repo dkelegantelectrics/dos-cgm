@@ -465,7 +465,7 @@ export function formatBpsAsPercent(bps: bigint): string {
 
 ```
 +--------------------------------------------------------------+
-| 7-Pocket Budget          project: PRJ-308             [Esc]  |
+| 7-Pocket Budget          project: TV01_PRJ            [Esc]  |
 +--------------------------------------------------------------+
 | 0. Materials                           EUR      2,060.00     |
 | 1. BWP                                 EUR      1,172.50     |
@@ -494,7 +494,7 @@ export function formatBpsAsPercent(bps: bigint): string {
 ```
 +-- Explain Calculation ------------------------------------+
 | Line: Socket 2G x 6      cost_class: FIELD_LABOR          |
-| rules_version: 7         source_ref: PRJ-308/GF/K-04      |
+| rules_version: 7         source_ref: TV01_PRJ/GF/K-04     |
 | ------------------------------------------------------   |
 | norm_minutes_tenths       36    (3.6 min x 6)             |
 | standard_hour_rate_cents  2400  (EUR 24.00 / h)           |

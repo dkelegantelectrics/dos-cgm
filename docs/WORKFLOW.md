@@ -294,7 +294,7 @@ describe('quote_versions: RLS и Freeze', () => {
 | :--- | :--- | :--- |
 | `typecheck` | Строгий `tsc --noEmit`; запрет `any` в расчётных пакетах | `TypeScript` |
 | `lint-deterministic` | Запрет `parseFloat`, `toFixed`, `Math.round` над деньгами, `number` в `*_cents`, `*_bps`, `norm_minutes_tenths` (`[INV-01]`) | `ESLint` (правила проекта) |
-| `unit` | Чистое ядро: граф, остаток, 7 карманов, форматтеры; `Vitest` с property-тестами | `Vitest` |
+| `unit` | Чистое ядро: граф, правило остатка, `0 + 7` карманов, леджер `Node 3`, векторы `TV-01..TV-06` (`03` §10) и законы сохранения центов на `fast-check` (включая Anti-Anchoring `RULES_PARAMETER_MISSING` без `.default()`) | `Vitest` + `fast-check` |
 | `sql` | `0001_initial_schema.sql` на `pglite`: `RLS` под `authenticated`, kill-switch, `Freeze`, `< 15s` | `Vitest` + `pglite` |
 | `sql-static` | `*_cents` только `bigint`; у каждой таблицы `organization_id`, `gen_uuid_v7()`, `ENABLE` + `FORCE ROW LEVEL SECURITY` | скрипт проверки миграции |
 | `arch-lint` | Границы вкладок и узлов; обратные теги (§4) | `scripts/arch-lint` |
@@ -368,7 +368,7 @@ Context:     00_MASTER_CONTEXT.md [INV-03]; 01_ENGINEERING_AND_QUOTING.md (quote
 | Шаг | Условие входа | Условие выхода |
 | :--- | :--- | :--- |
 | `SQL` | Спецификация узла в `L1` | Тесты `RLS`/`Freeze` зелёные под `authenticated` |
-| `Engine` | `SQL` принят | Property-тесты зелёные; нулевые `float`/`numeric` |
+| `Engine` | `SQL` принят | Эталонные векторы `TV-01..TV-06` и `fast-check` законы сохранения центов зелёные (`0 + 7` замкнутость, `Largest Remainder`, `Slip-First` `0`-цент сверка, изоляция `ESCROW_RELEASE`, потолки `5000 / 10000 bps` только из `AVAILABLE`); нулевые `float`/`numeric` и нулевые `.default()` ставок |
 | `Locked Tests` | `Engine` принят | Список в `SESSION_HANDOFF.md`; изменения только по решению человека |
 | `Preview-First UI` | `Locked Tests` зелёные | Экран открыт на `localhost:5173`, осмотрен человеком, затем автоматические проверки `lint-ui` |
 
@@ -460,10 +460,10 @@ Preview-First: агент поднимает dev-сервер на `localhost:51
 | Stage | Название | Содержание | Критерии выхода |
 | :--- | :--- | :--- | :--- |
 | `0` | Clean Docs & Repo Bootstrap | Этот комплект: `L0`, `01`..`05`, `DESIGN.md`, `WORKFLOW.md`, `AGENTS.md`, `SESSION_HANDOFF.md`, скрипт `verify-zero-legacy.sh`, каркас `GitHub Actions` | `Zero-Legacy Grep = 0 matches`; все ссылки `[INV-nn]`, `[CTR-nn]`, `code_key` разрешаются; каждый факт в одном доме; `docs-links` зелёный; репозиторий собирается пустым каркасом |
-| `1` | Schema `0001` + Pure Graph / 7-Pocket Engine | `0001_initial_schema.sql` (все таблицы реестра владения, `RLS`, `Freeze`, kill-switch); чистое ядро графа (`Unified Graph Solver`) и движок 7 карманов на `BigInt`; `Rules Engine` | Gates `sql`, `sql-static`, `unit`, `arch-lint` зелёные; `SQL`-пакет `< 15s`; property-тесты остатка и замкнутости карманов; обратные теги для `[INV-01]`..`[INV-09]`; красная команда без `S1` |
+| `1` | Schema `0001` + Pure Graph / 7-Pocket Engine | `0001_initial_schema.sql` (все таблицы реестра владения, `RLS`, `Freeze`, kill-switch); чистое ядро графа (`Unified Graph Solver`) и движок 7 карманов на `BigInt`; `Rules Engine` (без зашитых ставок) | Gates `sql`, `sql-static`, `unit`, `arch-lint` зелёные; `SQL`-пакет `< 15s`; векторы `TV-01..TV-06` и `fast-check` законы сохранения карманов и остатка центов; обратные теги для `[INV-01]`..`[INV-09]`; красная команда без `S1` |
 | `2` | Node 1 Web (`Office Dense`) | Каталог, 6 вкладок доменов, редактор плана, смета, КП, `Explain Calculation`, `Shift+P`, `Saved Presets`, `cy_bs7671.ts` viewer; печать `A4` | Gate `lint-ui` зелёный; экраны осмотрены на `localhost:5173`; клиентское КП без утечек (тест `zero leak`); расчёт двухэтажного дома `60–105 min` воспроизводим; `[CTR-01]`..`[CTR-03]` производитель реализован; Wave 1 готова (§15) |
 | `3` | Node 2 Field PWA | `Field Rugged`, офлайн-очередь, `dod_checklist`, QA, камера `720p`, `TUS` -> `R2` -> `NAS`, VO, переделки | Офлайн-сценарии синхронизации зелёные; ноль `€` в `WORKER_VIEW`; контраст `>= 7:1`, цели `>= 48–52px`; `[CTR-04]`, `[CTR-05]` реализованы; Wave 2 готова |
-| `4` | Node 3 payroll `SHADOW -> LIVE` | Движок зарплат Кипра, `7-Pocket Ledger`, `ledger_transactions`, `bonus_debt`, ИТР, аналитика | Формула `max(Base pay, Piecework)` покрыта property-тестами; одна выплата в месяц; `[INV-05]` в SQL и тестах; режим `SHADOW` развёрнут и сверяется; красная команда без `S1` по `[INV-04]`/`[INV-05]`/`[INV-06]` |
+| `4` | Node 3 payroll `SHADOW -> LIVE` | Движок зарплат Кипра, `7-Pocket Ledger`, `ledger_transactions`, `bonus_debt` (`origin_project_id`), `verification_cutoff_at`, ИТР, аналитика | Векторы `TV-01..TV-06` и `fast-check` законы сохранения (`Accrual-Period Isolation`, `Slip-First`, `5000 / 10000 bps` `AVAILABLE`-cap, `eop_settlement_status`); одна выплата в месяц; `[INV-05]` в SQL и тестах; режим `SHADOW` развёрнут и сверяется; красная команда без `S1` по `[INV-04]`/`[INV-05]`/`[INV-06]` |
 | `5` | Node 4 exports | `SparkReceipt`, аллокации, `Price Drift`, счета клиентам `40/40/20`, `НДС`, экспорт `QuickBooks` / `CyBooks` | Экспортные пакеты детерминированы и воспроизводимы; `[CTR-03]`, `[CTR-06]` реализованы; сверка с бухгалтером `ACCOUNTANT` на тестовом периоде |
 | `6` | Node 5 + hardening / cutover | `employees`, допуски, лицензии, табель `ON_SHIFT`, активы и приборы; усиление: нагрузочные проверки, резервные копии, красная команда по всей системе, волны запуска | `[CTR-07]` реализован; все `[INV-01]`..`[INV-09]` покрыты тегами и тестами; полный проход красной команды без `S1`/`S2`; Wave 3 и Wave 4 выполнены по условиям §15 |
 

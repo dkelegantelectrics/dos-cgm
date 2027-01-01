@@ -42,6 +42,26 @@
   5. **Взаимное исключение подписания:** утверждение версии КП одного проекта группы (`SENT -> APPROVED`) переводит его в `SIGNED`, а остальные проекты с тем же `project_group_id` — в `SIGNING_LOCKED`; подписать их нельзя. Единственное снятие блокировки — `SIGNED -> CONTRACT_VOID` (`DIRECTOR`, до старта полевых работ; детали — `01` разд. 1.5).
 - Бюджет проекта состоит из кармана `0. Materials` и семи операционных карманов (подробно — `03`).
 
+### 2.1. Constitutional Principle Hierarchy (P0..P5 — Lexicographic Tie-Breaker)
+
+При любом конфликте операционных правил, формул или коммерческих целей применяется строгий лексикографический порядок приоритетов **`P0 -> P1 > P2 > P3 > P4 + P5`** (вышестоящий принцип безусловно перекрывает нижестоящие; `P5` действует сквозным образом поверх `P0..P4`):
+
+1. **`P0` — Safety & Statutory Compliance (Non-Negotiable Foundation):**
+   - Электробезопасность по профилю `CY_BS7671 / EAC` (выбор сечений жил, коэффициенты группировки $C_g$, изоляция нейтралей, обязательные поверенные приборы на `STAGE_6_TESTING_EAC`) и императивное законодательство Республики Кипр (`Protection of Wages Law 35(I)/2007` — неприкосновенная почасовая база за фактически отработанные часы, `GDPR` — запись GPS строго в статусе `ON_SHIFT`, налоговые и зарплатные нормы Кипра) перекрывают любые коммерческие настройки.
+2. **`P1` — Anti-Bankruptcy & Solvency (Priority 1):**
+   - Ноль необеспеченных денежных выплат и скрытых дыр в балансе. Условный эскроу `HELD` не является деньгами к выплате до подписания `milestone_checklist`; превышение стоимости переделки над `HELD` виновника немедленно суброгируется за счёт `3. Buffer / AWP` исходного проекта (`origin_project_id`); заниженные строки сметы, где обязательные карманы `1..5` превышают чистую клиентскую цену, поднимают `HARD_BLOCK` (`NEGATIVE_LINE_CONTRIBUTION`), блокирующий переход `DRAFT -> SENT` (и прямой `DRAFT -> APPROVED`), если строка не переоценена или не утверждена явным решением `DIRECTOR` с обязательным `reason`.
+3. **`P2` — Employee Fairness & Non-Infringement (Priority 2):**
+   - Сотрудники не поглощают убытки, вызванные смежниками, задержками поставок, коммуникационными разрывами управления или неоткалиброванными сырыми нормами (`BLOCKED_BY_TRADE`, `PRE_EXISTING_DEFECT -> CLIENT_RECOVERY`, `UNCOMMUNICATED_CHANGE`, `mask_norms_in_field_app = TRUE`). Уже проверенные и заработанные в прошлых расчётных месяцах суммы эскроу (`ESCROW_RELEASE`) никогда не изымаются для субсидирования более низкой выработки последующего месяца.
+4. **`P3` — Active Behavioural Alignment (Priority 3):**
+   - Ноль мотивационных «мёртвых зон» на всём протяжении работы действующего сотрудника: при наличии исторического `bonus_debt` активный работник сохраняет не менее половины (`10000 - debt_recovery_cap_bps`, стандартно `5000 bps` = `50%`) каждого доступного к выплате (`AVAILABLE`) бонуса, включая `eop_bonus`, сохраняя высокий стимул вплоть до `STAGE_5_SECOND_FIX` и `STAGE_6_TESTING_EAC`.
+5. **`P4` — Company Net Margin Protection (Priority 4):**
+   - При соблюдении `P0..P3` система защищает и максимизирует `7. Margin` через дисциплину предварительно утверждённых `extra_work` (`VO`), оптимизацию грейда исполнителя в `rework_advisor`, сигналы закупочного отклонения `Price Drift` и свёрнутые коммерческие корректировки, доступные только `DIRECTOR`.
+6. **`P5` — Total Observability & Early Signalling / Zero Silent Subsidies (Cross-Cutting across `P0..P4`):**
+   - Финансовая защита сотрудника (`P2`) или поглощение расхода буфером (`P1`) никогда не скрывает само отклонение. Каждая межпроектная, межмесячная или буферная субсидия порождает структурированную запись одного из трёх уровней `signal_severity` (предотвращая усталость от уведомлений):
+     - `'HARD_BLOCK'` — блокирует переход состояния до исправления или решения `DIRECTOR` (нарушения `P0 / P1`, `NEGATIVE_LINE_CONTRIBUTION`, просроченная калибровка прибора);
+     - `'DECISION_SIGNAL'` — карточка управленческого сигнала в Control Tower (`PENDING_APPROVAL`, `PROJECT_BASE_SUBSIDY_ALERT`, `MONTHLY_BASE_TOPUP_SIGNAL`, `Price Drift`, `UNCOMMUNICATED_CHANGE`);
+     - `'SILENT_LEDGER_TAG'` — аналитическая метка леджера без push-оповещения (`Largest Remainder` поправки округления на `1–2` цента, внутриэтапные дневные колебания выработки).
+
 ---
 
 ## 3. Системные инварианты `[INV-01]`..`[INV-09]`
@@ -140,6 +160,8 @@ create type public.conductor_disposition as enum ('ACTIVE_CONDUCTOR','PURGED_UNP
 create type public.pull_status as enum ('PLANNED','PULLED','VERIFIED');
 create type public.wire_role as enum ('PERM_LIVE','NEUTRAL','CPC_EARTH','SWITCHED_LIVE','STRAPPER_2W','PUSH_SIGNAL','MOTOR_DIR','LED_DC_FEED','BUS_PAIR');
 create type public.bs_color as enum ('BROWN','BLACK_SLEEVED_BROWN','GREY_SLEEVED_BROWN','BLUE','GREEN_YELLOW','DC_RED_BLACK');
+-- [P5] Три уровня классификации сигналов, субсидий и блокировок (Nodes 1..5)
+create type public.signal_severity as enum ('HARD_BLOCK','DECISION_SIGNAL','SILENT_LEDGER_TAG');
 ```
 
 ---
@@ -335,7 +357,7 @@ create type public.bs_color as enum ('BROWN','BLACK_SLEEVED_BROWN','GREY_SLEEVED
 | Определения `code_key` | `00_GLOSSARY_CODE_KEYS.md` |
 | 6 этапов, каталог, домены, граф, `cy_bs7671.ts`, `Node X-Ray` | `01_ENGINEERING_AND_QUOTING.md` |
 | Офлайн-протокол, чек-листы, QA, медиа | `02_FIELD_EXECUTION_PWA.md` |
-| Формулы карманов, зарплаты, переделки, `PRJ-308` | `03_MOTIVATION_AND_7POCKETS_LEDGER.md` |
+| Формулы карманов, зарплаты, переделки, тестовые векторы `TV-01..TV-06` | `03_MOTIVATION_AND_7POCKETS_LEDGER.md` |
 | НДС, `SparkReceipt`, экспорт бухгалтерии | `04_PROCUREMENT_AND_ACCOUNTING.md` |
 | Роли и допуски, `employer_burden_bps`, активы | `05_HR_AND_ASSETS.md` |
 | Токены, плотности, типографика | `DESIGN.md` |

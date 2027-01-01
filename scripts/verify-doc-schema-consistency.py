@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-DOS:CGM Stage 0.1 — Canonical Markdown DDL, ENUM, FK & Glossary Consistency Gate.
+DOS:CGM Stage 0.2 — Canonical Markdown DDL, ENUM, FK & Glossary Consistency Gate.
 Scans docs/architecture/00..05_*.md sql blocks to verify single-home CREATE TYPE /
-CREATE TABLE declarations, cross-check foreign keys, and enforce shared stage/role enums.
+CREATE TABLE declarations, cross-check foreign keys, and enforce shared stage/role/signal enums.
 """
 from __future__ import annotations
 
@@ -111,6 +111,24 @@ def main() -> int:
             "PURGED_UNPULLED",
             "CONTRACT_VOID",
             "SIGNING_LOCKED",
+            "P0",
+            "P1",
+            "P2",
+            "P3",
+            "P4",
+            "P5",
+            "signal_severity",
+            "HARD_BLOCK",
+            "DECISION_SIGNAL",
+            "SILENT_LEDGER_TAG",
+            "ESCROW_RELEASE",
+            "PROJECT_BASE_SUBSIDY_ALERT",
+            "MONTHLY_BASE_TOPUP_SIGNAL",
+            "NEGATIVE_LINE_CONTRIBUTION",
+            "RULES_PARAMETER_MISSING",
+            "eop_settlement_status",
+            "prior_base_topup_offset_cents",
+            "verification_cutoff_at",
         ]:
             if required_key not in g_txt:
                 errors.append(f"[00_GLOSSARY_CODE_KEYS.md] Missing canonical key '{required_key}'.")

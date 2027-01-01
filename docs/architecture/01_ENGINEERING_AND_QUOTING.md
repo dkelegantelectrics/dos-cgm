@@ -1974,6 +1974,11 @@ $$N = \sum_{b \in \text{backboxes}} \sum_{g \in \text{gangs}(b)} \mathbb{1}[g \t
 
 Формулы распределения по карманам (`0. Materials`, `1. BWP`, `2. Motivation`, `3. Buffer / AWP`, `4. Taxes`, `5. Engineering & Supervision`, `6. Company Expenses`, `7. Margin`) и правило остатка центов — **только в `03_MOTIVATION_AND_7POCKETS_LEDGER.md`** (Single-Home Rule); этот раздел не дублирует формул.
 
+**Контракт Anti-Anchoring (`Rules Engine`) и ворота `Quote Approval Gate` (`[P1]`, `[P5]`):**
+
+1. **Ноль зашитых ставок (`.default()` запрещён).** В `Zod`-схемах (`RulesParametersSchema`), расчётном коде `TypeScript` и `DEFAULT`-выражениях столбцов `PostgreSQL` запрещены любые зашитые числовые значения финансовых, налоговых, карманных и наценочных ставок (`*_cents`, `*_bps`). При отсутствии любого обязательного ключа в `rules_versions.parameters` (`rules_snapshot`) валидатор немедленно выбрасывает `RULES_PARAMETER_MISSING`.
+2. **`HARD_BLOCK` `NEGATIVE_LINE_CONTRIBUTION`.** Если в любой строке `FIELD_LABOR` или `ENGINEERING_SERVICE` сумма обязательных карманов `1..5` превышает чистую клиентскую цену строки без НДС ($\text{Rest} = C - (P_1+P_2+P_3+P_4+P_5) < 0$), компилятор сметы выставляет сигнал уровня `signal_severity = 'HARD_BLOCK'` с кодом `NEGATIVE_LINE_CONTRIBUTION`, блокирующий переходы `DRAFT -> SENT` (T1) и `DRAFT -> APPROVED` (T3), пока строка не переоценена или не утверждена явным решением `DIRECTOR` (`quote.approve`) с обязательным `reason`.
+
 **`Shift+P` — ящик 7 карманов (только `DIRECTOR_VIEW`).** Клавиша `Shift+P` открывает боковой ящик с предпросмотром бюджета на основе текущей версии сметы: чистая функция `previewBudgetPockets(lines[], rules_snapshot)` вызывает ядро `03` (тот же код, что и в `Node 3`) и показывает `0. Materials` и `1..7` с суммами в `€` через `formatEurCents()`; значения — `bigint`. Ящик доступен только `DIRECTOR`; для остальных ролей клавиша не выполняет действий, а прямое чтение таблиц карманов возвращает `0 rows` `[INV-04]`. Ящик содержит ссылку `Explain Calculation` по каждой строке.
 
 ### 9.2. `Client & Field Sheets` — четыре режима выдачи
@@ -2159,7 +2164,7 @@ $$\text{Amount}_{MS1} = \left\lfloor \frac{T \cdot 4000}{10000} \right\rfloor, \
 
 | # | Из | Событие | Условие (guard) | В | Побочные эффекты |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| T1 | `DRAFT` | `SEND` | Нет `BLOCKER`-тревог (разделы 7, 8, 10, 12); `graph_solves.status` `OK` или `WARN`; пройдена проверка `0 + 7` замкнутости; роль `DIRECTOR`/`ESTIMATOR` | `SENT` | `Historical Freeze`: `frozen_at`, `frozen_by`, `snapshot_hash`, `rules_version_id`, версия каталога; предыдущая версия сметы в `SENT` получает `SUPERSEDED` (T6). Слепки `[CTR-01..03]` не создаются |
+| T1 | `DRAFT` | `SEND` | Нет `BLOCKER`/`HARD_BLOCK`-тревог (разделы 7, 8, 10, 12); нет `NEGATIVE_LINE_CONTRIBUTION` без явного override `DIRECTOR` с `reason` (разд. 9.1.5); `graph_solves.status` `OK` или `WARN`; пройдена проверка `0 + 7` замкнутости; все ключи `rules_snapshot` валидны (иначе `RULES_PARAMETER_MISSING`); роль `DIRECTOR`/`ESTIMATOR` | `SENT` | `Historical Freeze`: `frozen_at`, `frozen_by`, `snapshot_hash`, `rules_version_id`, версия каталога; предыдущая версия сметы в `SENT` получает `SUPERSEDED` (T6). Слепки `[CTR-01..03]` не создаются |
 | T2 | `SENT` | `APPROVE` | Подпись клиента; `DIRECTOR` (`quote.approve`); проект не в `SIGNING_LOCKED`; в группе нет `SIGNED` | `APPROVED` | В одной транзакции: слепки `[CTR-01]`, `[CTR-02]` (`ApprovedEstimateSnapshot`), `[CTR-03]`; проект `OPEN -> QUOTE_APPROVED -> SIGNED`; соседи `project_group_id` → `SIGNING_LOCKED` (разд. 1.5) |
 | T3 | `DRAFT` | `APPROVE_DIRECT` | Условия T1 + T2 (подпись клиента на встрече без отправки) | `APPROVED` | Эффекты T1 (заморозка) + T2 (слепки, подписание, блокировка группы) |
 | T4 | `SENT` | `REJECT` | Клиент отклонил | `REJECTED` | Причина в аудит `reason` |
@@ -2199,7 +2204,7 @@ $$\text{Amount}_{MS1} = \left\lfloor \frac{T \cdot 4000}{10000} \right\rfloor, \
 9. emit { lines[], totals, alerts[] }  -- same input => byte-identical output
 ```
 
-Алерты домена 6: `BOM_UNPRICED_SKU` (`BLOCKER`, нет цены в каталоге), `BOM_COST_CLASS_MISSING` (`BLOCKER`), `BOM_COST_CLASS_AMBIGUOUS` (`BLOCKER`, строка совмещает классы), `BOM_NORM_MISSING` (`ERROR`, `FIELD_LABOR` без нормы), `BOM_ENGINEERING_SERVICE_HAS_NORM` (`ERROR`), `BOM_PACK_LENGTH_UNKNOWN` (`ERROR`), `QUOTE_FREEZE_BLOCKED` (`BLOCKER`, есть `BLOCKER` в доменах), `QUOTE_GROUP_LOCKED` (`ERROR`), `QUOTE_EXPIRED` (`INFO`), `DISCOUNT_REASON_MISSING` (`BLOCKER`), `OUTPUT_PROJECTION_LEAK` (`BLOCKER`, поле `*_cents` в `ENGINEERING_VIEW`/`WORKER_VIEW`-выходе).
+Алерты домена 6: `BOM_UNPRICED_SKU` (`BLOCKER`, нет цены в каталоге), `BOM_COST_CLASS_MISSING` (`BLOCKER`), `BOM_COST_CLASS_AMBIGUOUS` (`BLOCKER`, строка совмещает классы), `BOM_NORM_MISSING` (`ERROR`, `FIELD_LABOR` без нормы), `BOM_ENGINEERING_SERVICE_HAS_NORM` (`ERROR`), `BOM_PACK_LENGTH_UNKNOWN` (`ERROR`), `NEGATIVE_LINE_CONTRIBUTION` (`HARD_BLOCK` / `BLOCKER`, обязательные карманы `1..5` превышают клиентскую цену строки — блокирует `DRAFT -> SENT` и `DRAFT -> APPROVED` без переоценки или явного override `DIRECTOR` с `reason`), `RULES_PARAMETER_MISSING` (`HARD_BLOCK` / `BLOCKER`, отсутствует обязательный ключ в `rules_versions.parameters`), `QUOTE_FREEZE_BLOCKED` (`BLOCKER`, есть `BLOCKER` в доменах), `QUOTE_GROUP_LOCKED` (`ERROR`), `QUOTE_EXPIRED` (`INFO`), `DISCOUNT_REASON_MISSING` (`BLOCKER`), `OUTPUT_PROJECTION_LEAK` (`BLOCKER`, поле `*_cents` в `ENGINEERING_VIEW`/`WORKER_VIEW`-выходе).
 
 ## 10. Интерактивный «Рентген узла» (`Node X-Ray`): клик по узлу, SVG-клеммники и диаграммы `Wago 221`
 
@@ -4978,6 +4983,9 @@ create table quote_versions (
   graph_solve_id uuid references graph_solves(id),
   snapshot_schema_version integer not null default 1,
   total_modular_gangs integer not null default 0 check (total_modular_gangs >= 0),   -- Total Modular Gangs / Accessories: N pcs
+  has_negative_line_contribution boolean not null default false,
+  negative_contribution_override_by uuid references employees(id),
+  negative_contribution_override_reason text,
   snapshot_hash text check (snapshot_hash ~ '^[0-9a-f]{64}$'),
   supersedes_version_id uuid references quote_versions(id),
   frozen_at timestamptz,
@@ -5118,6 +5126,12 @@ begin
     select status into s from graph_solves where id = new.graph_solve_id;
     if s is null or s = 'BLOCKED' then
       raise exception 'QuoteFreezeBlocked: graph_solves.status must be OK or WARN' using errcode = 'P0001';
+    end if;
+    if new.has_negative_line_contribution
+       and (new.negative_contribution_override_by is null
+            or coalesce(length(btrim(new.negative_contribution_override_reason)), 0) = 0
+            or not auth_guard.has_perm('quote.approve')) then
+      raise exception 'NEGATIVE_LINE_CONTRIBUTION: mandatory pockets 1..5 exceed client line price (HARD_BLOCK requires repricing or explicit DIRECTOR override with reason)' using errcode = 'P0001';
     end if;
     new.frozen_at := now();
   end if;

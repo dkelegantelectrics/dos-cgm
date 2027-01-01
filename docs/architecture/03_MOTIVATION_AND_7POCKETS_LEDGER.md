@@ -1,7 +1,7 @@
 # 03_MOTIVATION_AND_7POCKETS_LEDGER — Узел 3: Motivation & 7-Pocket Ledger + `Rules Engine`
 
 > **Статус:** канонический источник правды Слоя `L1` для бюджета `0. Materials` + 7 операционных карманов, ежемесячной зарплаты Кипра, леджера, переделок, ИТР-оплаты, аналитики и версионируемых правил (`rules_versions`).
-> **Инварианты:** `[INV-01]` (`BigInt`), `[INV-03]` (Historical Freeze), `[INV-04]` (финансовая изоляция), `[INV-05]` (Закон `35(I)/2007`), `[INV-06]` (Human-in-the-Loop), `[INV-08]` (чистота карманов по `cost_class`). Определения — `00_MASTER_CONTEXT.md`.
+> **Конституционная иерархия и инварианты:** `P0 -> P1 > P2 > P3 > P4 + P5` (`00_MASTER_CONTEXT.md` §2.1); `[INV-01]` (`BigInt`), `[INV-03]` (Historical Freeze), `[INV-04]` (финансовая изоляция), `[INV-05]` (Закон `35(I)/2007`), `[INV-06]` (Human-in-the-Loop), `[INV-08]` (чистота карманов по `cost_class`). Определения — `00_MASTER_CONTEXT.md`.
 > **Входящие контракты:** `[CTR-02]` (строки сметы), `[CTR-04]` (принятый объём), `[CTR-05]` (допработы), `[CTR-06]` (факт закупок), `[CTR-07]` (роли и комп-профили), `[CTR-08]` (правила). **Исходящие:** `[CTR-06]` (журнал выплат для бухгалтерии).
 
 ---
@@ -15,7 +15,7 @@
 3. Append-only леджер `ledger_transactions` с корзинами `AVAILABLE` / `HELD` (§4).
 4. Экономика переделок: `Очередь 1 (SELF_REWORK)`, `Очередь 2 (REWORK_ASSIGNEE)`, `bonus_debt`, `rework_advisor` (§5).
 5. Почасовая оплата ИТР (`ESTIMATOR`, `SUPERVISOR`, `EE`) и `itr_quality_bonus` (§6).
-6. `eop_bonus` (§7), `Rules Engine` (§8), `end_to_end_analytics` (§9), эталонная симуляция `PRJ-308` (§10), DDL и RLS (§11–§12).
+6. `eop_bonus` и `eop_settlement_status` (§7), `Rules Engine` и контракт Anti-Anchoring (§8), `end_to_end_analytics` (§9), ненормативный набор эталонных тестовых векторов `TV-01..TV-06` (§10), DDL и RLS (§11–§12).
 
 Чего узел **не** делает: не принимает работу (это `Node 2`, слепок `[CTR-04]`), не выписывает счета клиентам и не ведёт закупки (`Node 4`), не хранит сотрудников и ставки грейдов (`Node 5`, слепок `[CTR-07]`). Любой ИИ в расчётах отсутствует `[INV-06]`: все формулы детерминированы.
 
@@ -50,7 +50,7 @@
 
 ### 2.3. Параметры правил (читаются из `Rules Engine`, `[CTR-08]`)
 
-| Параметр | `code_key` | Значение (для `rules_versions v1.0`) |
+| Параметр | `code_key` | Синтетический пример (только вход `TV-01`; не `default`) |
 | :--- | :--- | :--- |
 | Цена 1 нормо-часа | `standard_hour_rate_cents` | `2000` (`€20.00`) |
 | Доля `1. BWP` от нормативной стоимости $V$ | `bwp_share_of_norm_bps` | `7500` |
@@ -63,13 +63,14 @@
 | Доля наценки материалов в `6.` | `markup_to_p6_bps` | `4000` |
 | `ENGINEERING_SERVICE`: доля в `5.` | `eng_service_p5_bps` | `3500` |
 | Холд по категориям | `escrow_hold_bps` | По `installation_stage`: `STAGE_1_BOXES` `10000`; `STAGE_2_CONTAINMENT` `5000`; `STAGE_3_CABLING` `5000`; `STAGE_4_DB_ENCLOSURES` `10000`; `STAGE_5_SECOND_FIX` `2500`; `STAGE_6_TESTING_EAC` `10000`. Переопределение по `task_origin_kind`: `EXTRA_WORK` `0`; `CLIENT_RECOVERY` `0`; `REWORK` `0` |
-| Потолок гашения долга | `debt_recovery_cap_bps` | `5000` |
+| Потолок гашения долга (активный сотрудник) | `debt_recovery_cap_bps` | `5000` (при увольнении на финальном листе действует `10000 bps`, §5.3) |
 | Серия `zero_defect_bonus` | `zero_defect_nodes` / `zero_defect_bps` | `10` узлов / `500` |
 | `eop_bonus`: доля остатка буфера бригаде | `eop_crew_share_bps` | `5000` |
 | Бонус качества ИТР (цель) | `itr_bonus_target_bps` | `1500` |
+| Окно верификации конца месяца (рабочие дни) | `verification_cutoff_business_days` | `2` (`2–3` рабочих дня после конца месяца до `LOCKED`, §3.5) |
 | Флаг наставничества | `feature_flag.mentorship_bonus` | `OFF` |
 
-Значения хранятся в колонке `rules_versions.parameters jsonb NOT NULL` (единое имя колонки для `00` `[CTR-08]`, `03`, `05`); узлы читают их слепком `rules_snapshot`. Обязательные ключи `Node 3` в `parameters`: `standard_hour_rate_cents`, `bwp_share_of_norm_bps`, `motivation_share_of_norm_bps`, `buffer_bps`, `supervision_bps`, `employer_burden_bps`, `overhead_to_p6_bps`, `material_markup_bps`, `markup_to_p6_bps`, `eng_service_p5_bps`, `escrow_hold_bps` (объект по `installation_stage` + переопределения по `task_origin_kind`), `debt_recovery_cap_bps`, `zero_defect_nodes`, `zero_defect_bps`, `eop_crew_share_bps`, `itr_bonus_target_bps`, `feature_flag.mentorship_bonus`; ключи других узлов перечислены в `00_MASTER_CONTEXT` `[CTR-08]`. Все значения — целые числа.
+Значения хранятся в колонке `rules_versions.parameters jsonb NOT NULL` (единое имя колонки для `00` `[CTR-08]`, `03`, `05`); узлы читают их слепком `rules_snapshot`. Обязательные ключи `Node 3` в `parameters`: `standard_hour_rate_cents`, `bwp_share_of_norm_bps`, `motivation_share_of_norm_bps`, `buffer_bps`, `supervision_bps`, `employer_burden_bps`, `overhead_to_p6_bps`, `material_markup_bps`, `markup_to_p6_bps`, `eng_service_p5_bps`, `escrow_hold_bps` (объект по `installation_stage` + переопределения по `task_origin_kind`), `debt_recovery_cap_bps`, `zero_defect_nodes`, `zero_defect_bps`, `eop_crew_share_bps`, `itr_bonus_target_bps`, `verification_cutoff_business_days`, `feature_flag.mentorship_bonus`; ключи других узлов перечислены в `00_MASTER_CONTEXT` `[CTR-08]`. Все числовые значения — целые числа. Зашитые значения ставок и `.default()` в `Zod`, `TypeScript` и `PostgreSQL` запрещены (§8, ошибка `RULES_PARAMETER_MISSING`).
 
 ### 2.4. Формулы построчного наполнения (всё в `BigInt`)
 
@@ -82,7 +83,7 @@ $$P_1=\left\lfloor \frac{V\cdot bwp\_share\_of\_norm\_bps}{10000}\right\rfloor,\
 $$P_4=\left\lfloor \frac{(P_1+P_2+P_5)\cdot employer\_burden\_bps}{10000}\right\rfloor$$
 $$\text{Rest}=C-(P_1+P_2+P_3+P_4+P_5),\quad P_6=\left\lfloor \frac{\text{Rest}\cdot overhead\_to\_p6\_bps}{10000}\right\rfloor,\quad P_7=\text{Rest}-P_6$$
 
-**База долей `7500` / `2600`.** `bwp_share_of_norm_bps` (`7500`) и `motivation_share_of_norm_bps` (`2600`) умножаются на **нормативную стоимость труда** $V_{\text{labor\_cents}}$ (не на клиентскую цену $C_{\text{line\_cents}}$): $0.75\cdot V + 0.25\cdot V = 1.00\cdot V$ финансирует полную сдельную оплату по норме, ещё $0.01\cdot V$ — резерв `zero_defect_bonus`. Клиентская цена $C_{\text{line\_cents}}$ замыкается остатком через `6. Company Expenses` + `7. Margin`. Если карманы `1..5` превышают $C_{\text{line\_cents}}$ ($\text{Rest}<0$), движок выставляет `NEGATIVE_LINE_CONTRIBUTION` (блокирует `Freeze` версии сметы до решения `DIRECTOR` с `reason`).
+**База долей нормативного труда и `HARD_BLOCK` `NEGATIVE_LINE_CONTRIBUTION` (`[P1]`, `[P5]`).** Параметры `bwp_share_of_norm_bps` и `motivation_share_of_norm_bps` умножаются на **нормативную стоимость труда** $V_{\text{labor\_cents}}$ (не на клиентскую цену $C_{\text{line\_cents}}$): в синтетическом примере `7500` + `2600` bps сумма $0.75\cdot V + 0.25\cdot V = 1.00\cdot V$ финансирует полную сдельную оплату по норме, а $0.01\cdot V$ — резерв `zero_defect_bonus`. Клиентская цена $C_{\text{line\_cents}}$ замыкается остатком через `6. Company Expenses` + `7. Margin`. Если обязательные карманы `1..5` превышают чистую клиентскую цену строки ($\text{Rest} = C - (P_1+P_2+P_3+P_4+P_5) < 0$), движок поднимает сигнал уровня `signal_severity = 'HARD_BLOCK'` с кодом **`NEGATIVE_LINE_CONTRIBUTION`**, жёстко блокирующий переход версии сметы `DRAFT -> SENT` (и прямой `DRAFT -> APPROVED`, `01` разд. 9.4), пока строка не переоценена или не утверждена явным решением `DIRECTOR` с обязательным `reason` (при таком override полагается $P_6 = 0$, $P_7 = \text{Rest} < 0$, сохраняя точную замкнутость строки $\sum_{k=0}^7 P_k = C$).
 
 **`MATERIAL_SUPPLY`:** $P_0=$ закупочная цена (`0` при `CLIENT_SUPPLIED`); $M=C-P_0$ (наценка); $P_6=\lfloor M\cdot markup\_to\_p6\_bps/10000\rfloor$, $P_7=M-P_6$. Строка `CLIENT_SUPPLIED` имеет $C=0$ и $P_0=0$; нормо-минуты монтажа сохраняются в связанной строке `FIELD_LABOR`.
 
@@ -143,29 +144,38 @@ $$\text{Rest}=C-(P_1+P_2+P_3+P_4+P_5),\quad P_6=\left\lfloor \frac{\text{Rest}\c
 5. Сверхурочные: часы сверх `8` в день уже входят в $B_{worked}$ пропорционально; множитель $1.5\times$ включает **только `DIRECTOR` вручную** (`overtime_multiplier_bps = 15000`, статус `PENDING_APPROVAL` → `APPROVED`, `reason` обязателен).
 6. `WORKER_VIEW` показывает рабочему собственный `payslip` после закрытия периода; при `mask_norms_in_field_app = TRUE` плановые нормы и суммы в `€` скрыты (`02`).
 
-### 3.2. Точные уравнения
+### 3.2. Точные уравнения и изоляция расчётного периода (`Accrual-Period Isolation`, `[P2] + [P5]`)
 
-Для сотрудника $e$ в периоде $m$ (дни $d$, задачи $i$):
+Для сотрудника $e$ в расчётном периоде (месяце) $m$ (дни $d$, принятые до `verification_cutoff_at` задачи $i$):
 
-$$B_{\text{worked\_cents}}(e,m)=\sum_{d}\operatorname{rnd}\!\left(B_{day}(e)\cdot H_{min}(e,d),\ 480\right)$$
+$$B_m = B_{\text{worked\_cents}}(e,m)=\sum_{d}\operatorname{rnd}\!\left(B_{day}(e)\cdot H_{min}(e,d),\ 480\right)$$
 
 где $B_{day}$ — `base_daily_rate_cents` за `8` часов (`480` мин) из `employee_comp_profiles`, $H_{min}(e,d)$ — минуты, отработанные по табелю за день $d$ (частичный день масштабирует базу строго по часам).
 
-$$P_{\text{piece\_cents}}(e,m)=\sum_{i}\operatorname{rnd}\!\Big(M_i\cdot s_{i,e}\cdot R\cdot K_i,\ 600\cdot10000\cdot10000\Big)$$
+$$P_m = P_{\text{piece\_cents}}(e,m)=\sum_{i}\operatorname{rnd}\!\Big(M_i\cdot s_{i,e}\cdot R\cdot K_i,\ 600\cdot10000\cdot10000\Big)$$
 
-где $M_i$ — принятые `accepted_norm_minutes_tenths` задачи $i$ (`[CTR-04]`), $s_{i,e}$ — доля сотрудника в `bps` из `task_crew_splits` (поле `crew_splits[]` слепка `[CTR-04]`; `contribution_factor`, для неделимых командных задач сумма долей $=10000$; для одиночной задачи $s=10000$), $K_i$ — `conditions_multiplier` в `bps` (по умолчанию $K=10000$, т.е. $1.0$), $R$ — `standard_hour_rate_cents`.
+где $M_i$ — принятые `accepted_norm_minutes_tenths` задачи $i$ текущего месяца $m$ (`[CTR-04]`), $s_{i,e}$ — доля сотрудника в `bps` из `task_crew_splits` (поле `crew_splits[]` слепка `[CTR-04]`; для неделимых командных задач сумма долей $=10000$; для одиночной задачи $s=10000$), $K_i$ — `conditions_multiplier` в `bps`, $R$ — `standard_hour_rate_cents`.
 
-$$\text{Gross}_{\text{month}}(e,m)=\max\big(B_{\text{worked\_cents}},\ P_{\text{piece\_cents}}\big)+ZDB_{\text{released}}+OT_{\text{approved}}$$
+**Правило изоляции расчётного периода (`Rule A`):**
 
-Надбавка (бонусная часть) сотрудника: $E(e,m)=\max(0,\ P_{\text{piece\_cents}}-B_{\text{worked\_cents}})$.
+1. Сравнение с месячным базовым полом $\max(B_m, P_m)$ применяется **строго** к отработанным часам текущего месяца $m$ ($B_m$) и принятой сдельной выработке текущего месяца $m$ ($P_m$).
+2. Надбавка текущего месяца $E_m = \max(0,\; P_m - B_m)$ делится на удерживаемую в эскроу часть $E_m^{\text{held}}$ и доступную к выплате часть $E_m^{\text{avail}} = E_m - E_m^{\text{held}}$; доступная сдельная сумма текущего месяца равна $P_{m,\text{avail}} = P_m - E_m^{\text{held}}$ (поэтому $\max(B_m,\; P_{m,\text{avail}}) = B_m + E_m^{\text{avail}}$).
+3. Размороженные в месяце $m$ остатки `HELD`, заработанные в предыдущих периодах $m' < m$ (**`ESCROW_RELEASE`**), выплачиваются в расчётном листе месяца $m$ отдельной аддитивной строкой **поверх** $\max(B_m,\; P_{m,\text{avail}})$ и никогда не используются для покрытия недобора текущего месяца (`[P2]`):
 
-### 3.3. Распределение надбавки по задачам и холд
+$$\text{GrossBeforeDebt}_m = \max(B_m,\; P_{m,\text{avail}}) + \text{ZeroDefect}_{m,\text{avail}} + \text{EscrowRelease}_{\text{prior}\to m} + \text{EoPBonus}_m + \text{NetDeferredCredit}_m + OT_{m,\text{approved}}$$
 
-1. $E$ распределяется по принятым задачам пропорционально их сдельной стоимости $p_i$ методом наибольшего остатка (§2.5): $E_i$.
-2. Для задачи $i$ категории $X$: $E_i^{HELD}=\lfloor E_i\cdot escrow\_hold\_bps_X/10000\rfloor$, $E_i^{AVAIL}=E_i-E_i^{HELD}$.
-3. База $B_{worked}$ всегда `AVAILABLE` и входит в выплату ближайшего расчёта.
-4. Когда `SUPERVISOR` или `EE` закрывает `Контур Б (milestone_checklist)` задачи с вердиктом `APPROVED`, записывается `HOLD_RELEASE`: $E_i^{HELD}$ переходит из `HELD` в `AVAILABLE`. Если веха не пройдена до конца месяца, `HELD` переносится на следующий период и выплачивается в расчёте месяца, в котором веха закрыта.
-5. Статус `BLOCKED_BY_TRADE` (внешняя задержка) не уменьшает базу и не обнуляет сделку: холд остаётся `HELD` до вехи.
+4. Если $P_m < B_m$, движок выпускает управленческий сигнал уровня `signal_severity = 'DECISION_SIGNAL'` **`MONTHLY_BASE_TOPUP_SIGNAL`** (`topup_cents = B_m - P_m`, `[P5]`). В метрике эффективности `monthly_piece_to_base_bps` $= \lfloor P_m \cdot 10000 / B_m \rfloor$ (`05_HR_AND_ASSETS.md` §9.1) суммы `ESCROW_RELEASE` прошлых месяцев в числитель **не** входят.
+
+### 3.3. Распределение надбавки по задачам, холд и `Base-Absorbed Escrow Ceiling`
+
+1. Надбавка текущего месяца $E_m = \max(0, P_m - B_m)$ распределяется по принятым задачам месяца $m$ пропорционально их сдельной стоимости $p_i$ методом наибольшего остатка (§2.5): $E_i$ ($\sum_i E_i = E_m$).
+2. Для задачи $i$ категории $X$: $E_i^{\text{HELD}}=\lfloor E_i\cdot escrow\_hold\_bps_X/10000\rfloor$, $E_i^{\text{AVAIL}}=E_i-E_i^{\text{HELD}}$.
+3. **`Base-Absorbed Escrow Ceiling`:** поскольку гарантированная почасовая база $B_m$ неприкосновенна (`[P0]`), в эскроу `HELD` может быть направлена только часть превышения $E_m = \max(0, P_m - B_m)$, которая при невысоком отрыве сделки от базы меньше номинального процента `escrow_hold_bps` от полной стоимости задачи $p_i$. Поэтому в проекции `DIRECTOR_VIEW` рядом с номинальным `escrow_hold_bps` всегда отображается фактический остаток `held_cents` ($E_i^{\text{HELD}}$).
+4. База $B_m$ всегда `AVAILABLE` и входит в выплату текущего месяца.
+5. Когда `SUPERVISOR` или `EE` закрывает `Контур Б (milestone_checklist)` задачи с вердиктом `APPROVED`:
+   - внутри того же открытого месяца $m$ (до `verification_cutoff_at`) записывается `HOLD_RELEASE`, переводящий $E_i^{\text{HELD}}$ в $E_m^{\text{avail}}$ ($P_{m,\text{avail}}$);
+   - в последующем месяце $m > m'$ (после закрытия периода начисления $m'$) записывается **`ESCROW_RELEASE`**, выплачиваемый поверх $\max(B_m, P_{m,\text{avail}})$ по формуле §3.2.
+6. Статус `BLOCKED_BY_TRADE` (внешняя задержка) не уменьшает базу и не обнуляет сделку: холд остаётся `HELD` до вехи (`[P2]`).
 
 ### 3.4. `zero_defect_bonus`
 
@@ -177,16 +187,32 @@ $$ZDB_{submission}=\left\lfloor \frac{task\_submission\_piece\_cents\cdot zero\_
 
 `mentorship_bonus` заложен в схему (`feature_flag.mentorship_bonus = OFF`); при `OFF` расчёт даёт `0` центов и записей в леджере не создаёт. Разметка участка старшим мастером оформляется обычной задачей в смете.
 
-### 3.5. Жизненный цикл расчётного периода (ASCII)
+### 3.5. Жизненный цикл расчётного периода и окно `verification_cutoff_at` (ASCII)
+
+Каждый расчётный период `payroll_runs` (`payroll_periods`, `period_key = YYYY-MM`) имеет дедлайн приёмки **`verification_cutoff_at timestamptz NOT NULL`** (`verification_cutoff_business_days` — настраиваемые `2–3` рабочих дня после календарного конца месяца перед фиксацией `LOCKED`).
 
 | Состояние | Событие | Новое состояние | Эффект |
 | :--- | :--- | :--- | :--- |
-| `OPEN` | Закрытие месяца `DIRECTOR` | `CALCULATED` | Движок считает `B`, `P`, `E`, холды; создаёт `payroll_entries` |
-| `CALCULATED` | Проверка `DIRECTOR` (ввод `reason` при правках) | `APPROVED` | Все удержания и премии `PENDING_APPROVAL` → `APPROVED` |
+| `OPEN` | Наступление `verification_cutoff_at` и расчёт `DIRECTOR` | `CALCULATED` | Движок фиксирует принятые задачи, откладывает `NEED_INSPECTION`, считает `B`, `P`, холды, `Slip-First` налоги; создаёт `payroll_entries` |
+| `CALCULATED` | Проверка `DIRECTOR` (ввод `reason` при правках) | `APPROVED` | Все удержания, премии и расчёты `eop_bonus` `PENDING_APPROVAL` → `APPROVED` |
 | `APPROVED` | Выгрузка ведомости и `payslip` | `LOCKED` | Строки периода заморожены `[INV-03]` |
 | `LOCKED` | Банковская выплата | `PAID` | Запись `PAYOUT` в леджере; слепок `[CTR-06]` для бухгалтерии |
 
 Режим `SHADOW`: тот же цикл, но `PAYOUT` не создаётся; результаты сверяются с фактической выплатой.
+
+**Правило пограничных задач `NEED_INSPECTION` и зачёта `prior_base_topup_offset_cents` (`Rule F`, `[P0] + [P1] + [P2]`):**
+
+1. Если сданная в конце Месяца 1 задача остаётся в статусе `NEED_INSPECTION` после `verification_cutoff_at`, её отработанные по табелю часы смены **оплачиваются в Месяце 1** внутри гарантированной почасовой базы $B_1$ (`[P0]`), а сдельные минуты задачи ($P_{\text{def}}$) переносятся на Месяц 2.
+2. Если в Месяце 1 из-за переноса образовалась доплата до базы $\text{TopUp}_1 = \max(0,\; B_1 - P_1) > 0$, часть этой доплаты, относящаяся к отложенным часам ($\text{Offset} = \min(\text{TopUp}_1,\; P_{\text{def}})$, при нескольких отложенных задачах делится методом `Largest Remainder`), фиксируется в поле **`prior_base_topup_offset_cents bigint NOT NULL DEFAULT 0`**.
+3. Когда в Месяце 2 задача проходит инспекцию (`APPROVED`), к выплате Месяца 2 начисляется чистый отложенный сдельный кредит $\text{NetDeferredCredit}_2 = \max(0,\; P_{\text{def}} - \text{prior\_base\_topup\_offset\_cents})$ (с учётом холда этапа задачи). В результате сумма выплат за Месяц 1 + Месяц 2 с точностью до цента равна истинно заработанной сумме без ущемления работника в Месяце 1 и без двойной оплаты одной и той же смены в Месяце 2.
+
+### 3.6. `Slip-First` налоги работодателя и сигнал `PROJECT_BASE_SUBSIDY_ALERT` (`Rule D`, `[P1] + [P5]`)
+
+1. **Расчёт `Slip-First`.** Налогооблагаемое брутто к выплате (`slip_taxable_gross_cents = payable_cents = GrossBeforeDebt_m - DebtRecovery_m`) и взносы работодателя Кипра
+   $$\text{EmployerBurden}_{\text{slip},m} = \left\lfloor \frac{\text{slip\_taxable\_gross\_cents} \cdot \text{employer\_burden\_bps}}{10000} \right\rfloor$$
+   вычисляются **один раз на месячный расчётный лист сотрудника** (`Slip-First`, `BigInt` `floor`), благодаря чему бухгалтерский журнал `[CTR-06]` (`DOS_JOURNAL_CSV` → `CyBooks / QuickBooks`, `04_PROCUREMENT_AND_ACCOUNTING.md` §10.4) сходится ровно в `0` центов без строк расхождения округления.
+2. **Разнесение по проектам (`SILENT_LEDGER_TAG`).** Суммы расчётного листа (`1. BWP`, сдельное превышение `2. Motivation` и взносы `4. Taxes`) распределяются между проектами, на которых сотрудник работал в месяце $m$ (прямые выплаты `ESCROW_RELEASE` и `EoPBonus` относятся на свой проект, общие суммы распределяются по весам проекта), методом **`Largest Remainder`** (§2.5; равенство остатков разрешается по `project_id` по возрастанию; запись помечается `signal_severity = 'SILENT_LEDGER_TAG'`).
+3. **Прямой сигнал межпроектной субсидии (`PROJECT_BASE_SUBSIDY_ALERT`).** Независимо от итогового сальдо месяца для каждой пары `(employee_id, project_id)` в месяце $m$, где сдельная выработка на проекте $k$ ниже почасовой базы за часы на этом проекте ($P_{m,k} < B_{m,k}$), движок выпускает сигнал уровня `signal_severity = 'DECISION_SIGNAL'` **`PROJECT_BASE_SUBSIDY_ALERT`** (`base_floor_subsidy_cents = B_{m,k} - P_{m,k}`), **даже если** сверхвыработка сотрудника на другом проекте перекрыла его суммарную месячную базу (`[P5]`: ноль скрытых субсидий).
 
 ---
 
@@ -203,7 +229,8 @@ $$ZDB_{submission}=\left\lfloor \frac{task\_submission\_piece\_cents\cdot zero\_
 | `BASE_ACCRUAL` | `AVAILABLE` | `+` | $B_{worked}$ за период |
 | `PIECE_EXCESS_AVAILABLE` | `AVAILABLE` | `+` | Часть надбавки без холда |
 | `PIECE_EXCESS_HELD` | `HELD` | `+` | Часть надбавки в холде |
-| `HOLD_RELEASE` | `HELD` / `AVAILABLE` | `−` / `+` | Пара записей по вехе `Контур Б` |
+| `HOLD_RELEASE` | `HELD` / `AVAILABLE` | `−` / `+` | Внутрипериодное снятие холда по вехе `Контур Б` в том же открытом месяце $m$ |
+| `ESCROW_RELEASE` | `HELD` / `AVAILABLE` | `−` / `+` | Разморозка `HELD` прошлых месяцев $m' < m$ по вехе `Контур Б` — выплачивается поверх $\max(B_m, P_{m,\text{avail}})$ (§3.2) |
 | `ZERO_DEFECT_BONUS` | `HELD` → `AVAILABLE` | `+` | §3.4 |
 | `REWORK_DEDUCT` | `HELD` | `−` | Удержание из надбавки виновника (§5) |
 | `REWORK_FUNDING_CREDIT` | — (проектный) | `+` | Зачёт удержания в проектный фонд переделок |
@@ -233,24 +260,28 @@ $$ZDB_{submission}=\left\lfloor \frac{task\_submission\_piece\_cents\cdot zero\_
 | `Очередь 1 (SELF_REWORK)` | Виновник (`fault_employee_id`) | Гарантированная база за часы смены сохраняется; дополнительных сдельных минут за переделку **нет** | `0`; серия `zero_defect_bonus` обнуляется |
 | `Очередь 2 (REWORK_ASSIGNEE)` | Другой сотрудник при объективной недоступности виновника (причина фиксируется, например `BUSY_OTHER_SITE`) | Обычная сдельная оплата с `crew_splits`, $K_{conditions}$ и правом досрочного закрытия | `zero_defect_bonus` исполнителя — из его категории `2. Motivation` |
 
-### 5.2. Стоимость и финансирование
+### 5.2. Стоимость, финансирование и суброгация буфера `origin_project_id` (`Rule B`, `[P1]`)
 
 $$W_{rework}=\sum \text{норма}_{точек}\ [\text{в десятых минуты}],\qquad C_{rework}=\operatorname{rnd}(W_{rework}\cdot R\cdot K,\ 600\cdot 10000)$$
 
-1. Из `HELD`-надбавки виновника удерживается $D=\min(C_{rework},\ HELD_{fault})$ (`REWORK_DEDUCT`). Если $C_{rework}>HELD_{fault}$, недостающая часть $C_{rework}-D$ открывает `bonus_debt` (§5.3). База виновника не затрагивается.
-2. Исполнитель `Очереди 2` получает оплату как за обычную задачу. Чтобы не оплачивать точки дважды из бюджета задачи, стоимость его работы покрывается из удержания $D$ (`REWORK_FUNDING_CREDIT`).
-3. **Правило предельной стоимости:** реальная добавка к выплате исполнителя $M=\text{Gross}_{with}-\text{Gross}_{without}$ (с переделкой и без неё в том же месяце). Из зачёта $D$ оплачивается $M$; остаток $D-M\ge 0$ (если исполнитель получает базу и переделка не увеличила его выплату) возвращается в `3. Buffer / AWP`.
-4. Итог по проекту: чистый убыток от переделки равен нулю, пока удержания хватает ($D=C_{rework}$ и $M=D$); непокрытая часть $C_{rework}-D$ превращается в `bonus_debt` виновника, а её невозвращённый остаток — в `unrecovered_loss`.
+1. **Поглощение эскроу дефектной вехи (`Step 1`).** Из неоплаченного `HELD` виновника по дефектной вехе удерживается до `100 %`: $D=\min(C_{rework},\ HELD_{fault})$ (`REWORK_DEDUCT`). Почасовая база виновника не затрагивается (`[P0]`).
+2. **Немедленная суброгация из `3. Buffer / AWP` исходного проекта (`Rule B`).** Если стоимость `REWORK_ASSIGNEE` превышает $HELD_{fault}$ ($C_{rework} > D$), карман `3. Buffer / AWP` проекта `origin_project_id` **немедленно поглощает (суброгирует)** дефицит $C_{rework} - D$ (`[P1]`: ноль необеспеченных выплат исполнителю переделки) и одновременно открывает на виновнике запись `bonus_debt` (`BONUS_DEBT_OPEN`) с обязательной привязкой **`origin_project_id UUID NOT NULL REFERENCES public.projects(id)`**.
+3. **Оплата исполнителя и предельная стоимость.** Исполнитель `Очереди 2` получает оплату как за обычную задачу без двойного списания из `2. Motivation` этапа: удержанная часть $D$ (`REWORK_FUNDING_CREDIT`) и суброгация из `3. Buffer / AWP` покрывают реальную предельную добавку к выплате исполнителя $M=\text{Gross}_{with}-\text{Gross}_{without}$; если $M < D$ (исполнитель остался на базе), остаток $D - M > 0$ возвращается в `3. Buffer / AWP`.
+4. **Маршрутизация будущих возвратов по `origin_project_id`.** Когда в последующих месяцах часть `bonus_debt` удерживается из доступных к выплате бонусов виновника (`BONUS_DEBT_RECOVERY`, даже во время его работы на другом Проекте B, чей собственный карман `2. Motivation` несёт `100 %` сдельной надбавки Проекта B):
+   - если проект `origin_project_id` ещё не закрыл расчёт `EoP` (`eop_settlement_status <> 'SETTLED'`), возвращённые центы восстанавливают `3. Buffer / AWP` проекта `origin_project_id`;
+   - если проект `origin_project_id` уже переведён в `eop_settlement_status = 'SETTLED'` (исторический `P&L` заморожен `[INV-03]`), возвращённые центы зачисляются в корпоративный возврат кармана `6. Company Expenses` с сохранением ссылки `origin_project_id` для сквозной аналитики `end_to_end_analytics`.
 
-### 5.3. `bonus_debt` — накопительный бонусный минус
+### 5.3. `bonus_debt` — трёхуровневый потолок взыскания только из `AVAILABLE` (`Rule C`, `[P1] + [P3]`)
 
-- Живёт **только** в бонусном суб-леджере (корзина `DEBT`), не трогает базу.
-- Потолок гашения: из новых бонусов месяца на погашение уходит не более $debt\_recovery\_cap\_bps=5000$ (`50 %`); остальное выплачивается на руки.
+`bonus_debt` живёт **строго** в бонусном суб-леджере (корзина `DEBT`) и никогда не уменьшает почасовую базу $B_m$ или статутные выплаты (`[P0] / [P2]`). Любое открытие долга, зачёт или списание создаётся со статусом `PENDING_APPROVAL` и применяется после подтверждения `DIRECTOR` с `reason` `[INV-06]`.
 
-Пример (не `PRJ-308`): $C_{rework}=4000$ (`€40.00`), $HELD_{fault}=2750$ → удержано $2750$, долг $-1250$. В следующем месяце новые надбавки $3000$: к гашению $\min(1250,\ \lfloor3000\cdot5000/10000\rfloor=1500)=1250$, на руки $1750$, долг `0`. Если бы новые надбавки были $2000$: к гашению $\min(1250,1000)=1000$, остаток долга $250$.
-
-- **Увольнение:** непогашенный остаток записывается `DEBT_WRITE_OFF` и относится на `3. Buffer / AWP` как `unrecovered_loss`.
-- Любое удержание создаётся как `PENDING_APPROVAL` и применяется после подтверждения `DIRECTOR` `[INV-06]`.
+1. **Шаг 1 — Эскроу дефектной вехи (`до 100 % HELD` самой вехи):** переделка открытой вехи списывает до `100 %` неоплаченного `HELD` виновника по этой вехе до открытия `bonus_debt` (с прозрачным показом `held_cents` рядом с `escrow_hold_bps` в `DIRECTOR_VIEW`, §3.3).
+2. **Шаг 2 — Действующий сотрудник (`5000 bps` строго от `AVAILABLE`, `[P3]`):** исторический `bonus_debt` погашается **исключительно из доступных к выплате (`AVAILABLE`) бонусов** текущего месяца:
+   $$\text{AvailableBonusPool}_m = E_m^{\text{avail}} + \text{ZeroDefect}_{m,\text{avail}} + \text{EscrowRelease}_{\text{prior}\to m} + \text{EoPBonus}_m + \text{NetDeferredCredit}_{m,\text{avail}}$$
+   с потолком `debt_recovery_cap_bps` (стандартно `5000 bps` = `50 %` через целочисленный `floor`):
+   $$\text{DebtRecovery}_m = \min\!\left(|\text{DebtBalance}|,\; \left\lfloor \frac{\text{AvailableBonusPool}_m \cdot \text{debt\_recovery\_cap\_bps}}{10000} \right\rfloor\right)$$
+   Вновь начисленный условный эскроу `HELD` ($E_m^{\text{held}}$) **никогда** не используется для гашения исторического `bonus_debt`. Активный сотрудник гарантированно получает на руки не менее половины каждого заработанного `AVAILABLE`-бонуса, включая `eop_bonus`, что исключает мотивационные «мёртвые зоны» вплоть до сдачи `STAGE_5_SECOND_FIX` и `STAGE_6_TESTING_EAC`.
+3. **Шаг 3 — Финальный расчёт при увольнении (`10000 bps` от `AVAILABLE`, `[P1] + [P0/P2]`):** при увольнении сотрудника (`[CTR-07]`: `access_revoked_before = infinity` и `terminated_on`, `05_HR_AND_ASSETS.md` §3.3) почасовая база за отработанные часы и законные статутные выплаты остаются на `100 %` неприкосновенными, а оставшиеся на финальном расчётном листе бонусы `AVAILABLE` направляются на погашение `bonus_debt` с потолком до **`10000 bps` (`100 %`)**. Оставшийся после этого непогашенный остаток закрывается записью `DEBT_WRITE_OFF` как финальный `unrecovered_loss` (без дополнительного удара по `P&L` проекта, так как дефицит уже был суброгирован буфером `origin_project_id` в момент переделки).
 
 ### 5.4. Разделение причин потерь
 
@@ -326,29 +357,75 @@ $coefficient\_bps\in[0,10000]$ вычисляется детерминирова
 
 ---
 
-## 7. `eop_bonus` — финальный бонус проекта
+## 7. `eop_bonus` и статус расчёта `eop_settlement_status` (`Rule E`, `[P1]`)
 
-Условие (проверяется после сдачи и закрытия гарантийных замечаний):
+Жизненный цикл расчёта финального бонуса проекта хранится в `eop_settlement_status` (`'NOT_ELIGIBLE' | 'PENDING_MONTH_CLOSE' | 'SETTLED'`):
+
+1. **`NOT_ELIGIBLE`** — проект в работе до технической сдачи `STAGE_6_TESTING_EAC`.
+2. **`PENDING_MONTH_CLOSE`** — когда `STAGE_6_TESTING_EAC` (`FINAL_HANDOVER`) завершается внутри месяца (например, 12-го числа), техническая сдача объекта закрывается немедленно, но оценка ворот и выплата `eop_bonus` **откладываются до закрытия месячного расчётного периода** `payroll_runs` (`payroll_period`), когда `Slip-First` прямой труд (`1. BWP`, `2. Motivation`) и `4. Taxes` за месяц окончательно зафиксированы (`[P1]`).
+3. **`SETTLED`** — на закрытии месячного периода проверяются ворота `eop_bonus`, выполняется выплата (при выполнении условия и утверждении `DIRECTOR`) и остаток `3. Buffer / AWP` окончательно переносится в `7. Margin`; дальнейшие возвраты старого `bonus_debt` по этому `origin_project_id` направляются в `6. Company Expenses` (§5.2).
+
+Ворота `eop_bonus` (проверяются строго на закрытии месячного расчётного периода при `eop_settlement_status = 'PENDING_MONTH_CLOSE'`):
 
 $$(\text{Actual Base}+\text{Actual Bonuses})\ \le\ (\text{Planned BWP}+\text{Planned Motivation})\ \ \wedge\ \ \text{Remaining Buffer}>0$$
 
-где $\text{Actual Base}=\sum B_{worked}$ по проекту, $\text{Actual Bonuses}=$ надбавки сверх базы + `zero_defect_bonus` − удержания; плановые значения — с учётом утверждённых `extra_work` и `CALIBRATION_GRANT`.
+где $\text{Actual Base}=\sum B_{worked}$ по проекту, $\text{Actual Bonuses}=$ надбавки сверх базы + `zero_defect_bonus` − удержания; плановые значения — с учётом утверждённых `extra_work` и `CALIBRATION_GRANT`. Если прямой труд превысил плановую сумму `Planned BWP + Planned Motivation` даже при положительном `Remaining Buffer`, ворота не пройдены: `eop_bonus = 0`, весь остаток буфера уходит в `7. Margin` и проект переходит в `'SETTLED'`.
 
-Распределение (после подтверждения `DIRECTOR`, `PENDING_APPROVAL`):
+Распределение при пройденных воротах (после подтверждения `DIRECTOR`, `PENDING_APPROVAL` → `APPROVED`):
 
 1. Пул бригады $Pool=\lfloor Buffer_{rem}\cdot eop\_crew\_share\_bps/10000\rfloor$ — потолок списания с учётом взносов работодателя: $Wages=\lfloor Pool\cdot10000/(10000+employer\_burden\_bps)\rfloor$, $Burden=\lfloor Wages\cdot employer\_burden\_bps/10000\rfloor$ (каноническое целочисленное отсечение `floor`, `05_HR_AND_ASSETS.md` §8.3), $Draw=Wages+Burden\le Pool$.
-2. $Wages$ делится между участниками проекта пропорционально их сдельной стоимости методом наибольшего остатка (§2.5).
-3. Остаток $Buffer_{rem}-Draw$ переходит в `7. Margin`.
+2. $Wages$ делится между участниками проекта пропорционально их сдельной стоимости методом наибольшего остатка (§2.5); у активных сотрудников с открытым `bonus_debt` доля `eop_bonus` входит в `AvailableBonusPool_m` под стандартный потолок `5000 bps` (`[P3]`, §5.3).
+3. Остаток $Buffer_{rem}-Draw$ переходит в `7. Margin`, а `eop_settlement_status` фиксируется в `'SETTLED'`.
 
 Условие проверяет суммарный прямой труд, поэтому быстрая и медленная бригада не создают перекос между собой.
 
 ---
 
-## 8. `Rules Engine` (`rules_versions`)
+## 8. `Rules Engine` (`rules_versions`) и контракт Anti-Anchoring (`Rule G`)
 
 `Rules Engine` — отдельный слой версионированных значений (`rules_versions.parameters jsonb NOT NULL`, обязательные ключи — §2.3). Жизненный цикл строго односторонний: `DRAFT -> ACTIVE -> RETIRED`. После активации запись неизменяема и не удаляется `[INV-03]` (`fn_rules_versions_immutable`): запрещены `DELETE`, изменение `parameters`, `version_label`, `organization_id`, `activated_at` и возврат в `DRAFT`; единственное допустимое изменение — `ACTIVE -> RETIRED` с установкой `retired_at`. Новая версия создаётся с `effective_from`. Каждый слепок, бюджет, версия сметы и расчётный период хранит `rules_version_id` с `REFERENCES rules_versions(id) ON DELETE RESTRICT`.
 
-Группы параметров: денежные ставки и доли карманов (§2.3), холды по категориям, ставки `ITR`, пороги `price_drift_bps`, режимы НДС Кипра (`ART_11B_REVERSE_CHARGE` `0`, `STANDARD_CY_19` `1900`, `REDUCED_CY_5` `500`), потолок гашения долга, серии `zero_defect`, доля `eop`, флаги функций (`mentorship_bonus = OFF`), `mask_norms_in_field_app` по умолчанию, физические хвосты и коэффициенты запаса длин. Активация новой версии выполняется только `DIRECTOR` (`rules.%`) с `reason`.
+**Контракт Anti-Anchoring (`RulesParametersSchema`):**
+
+- В `Zod`-схемах (`RulesParametersSchema`), расчётном коде `TypeScript` и `DEFAULT`-ограничениях таблиц `PostgreSQL` **запрещены любые зашитые финансовые, карманные, холдовые и налоговые ставки** (`.default(...)` на `*_cents` / `*_bps` ставках запрещён).
+- Отсутствие любого обязательного ключа при чтении `rules_versions.parameters` немедленно выбрасывает детерминированную ошибку **`RULES_PARAMETER_MISSING`**.
+
+```ts
+// @contract [CTR-08] [INV-01] — ноль .default() на финансовых и налоговых ставках
+export const RulesParametersSchema = z.object({
+  standard_hour_rate_cents: z.bigint().positive(),
+  bwp_share_of_norm_bps: z.number().int().min(0).max(10000),
+  motivation_share_of_norm_bps: z.number().int().min(0).max(10000),
+  buffer_bps: z.number().int().min(0).max(10000),
+  supervision_bps: z.number().int().min(0).max(10000),
+  employer_burden_bps: z.number().int().min(0).max(10000),
+  overhead_to_p6_bps: z.number().int().min(0).max(10000),
+  material_markup_bps: z.number().int().min(0).max(50000),
+  markup_to_p6_bps: z.number().int().min(0).max(10000),
+  eng_service_p5_bps: z.number().int().min(0).max(10000),
+  escrow_hold_bps: z.object({
+    by_stage: z.record(InstallationStageSchema, z.number().int().min(0).max(10000)),
+    by_origin_override: z.record(TaskOriginKindSchema, z.number().int().min(0).max(10000)),
+  }),
+  debt_recovery_cap_bps: z.number().int().min(0).max(10000),
+  zero_defect_nodes: z.number().int().positive(),
+  zero_defect_bps: z.number().int().min(0).max(10000),
+  eop_crew_share_bps: z.number().int().min(0).max(10000),
+  itr_bonus_target_bps: z.number().int().min(0).max(10000),
+  verification_cutoff_business_days: z.number().int().min(1).max(5),
+  'feature_flag.mentorship_bonus': z.enum(['ON', 'OFF']),
+});
+
+export function parseRulesParameters(raw: unknown) {
+  const parsed = RulesParametersSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new Error(`RULES_PARAMETER_MISSING: ${parsed.error.issues.map((i) => i.path.join('.')).join(', ')}`);
+  }
+  return parsed.data;
+}
+```
+
+Группы параметров: денежные ставки и доли карманов (§2.3), холды по категориям, ставки `ITR`, пороги `price_drift_bps`, режимы НДС Кипра (`ART_11B_REVERSE_CHARGE`, `STANDARD_CY_19`, `REDUCED_CY_5`), потолок гашения долга, серии `zero_defect`, доля `eop`, окно `verification_cutoff_business_days`, флаги функций (`mentorship_bonus`), `mask_norms_in_field_app`, физические хвосты и коэффициенты запаса длин. Активация новой версии выполняется только `DIRECTOR` (`rules.%`) с `reason`.
 
 ---
 
@@ -366,159 +443,158 @@ $$(\text{Actual Base}+\text{Actual Bonuses})\ \le\ (\text{Planned BWP}+\text{Pla
 
 ---
 
-## 10. Эталонная симуляция `PRJ-308` (сквозной пересчёт по ежемесячной зарплате Кипра и `0 + 7 Pockets`)
+## 10. Non-Normative Reference Test Vector Suite (`TV-01..TV-06`)
 
-**Объект:** электромонтаж частного дома «Сосновый», `180 м²`. **Режим:** `LIVE`. **Горизонт:** `21` рабочий день (`2026-10-05` .. `2026-11-02`), **два** месячных расчёта: `2026-10` и `2026-11`. Все суммы — без НДС, в евро; внутреннее представление — целые центы `[INV-01]`.
-Стоимость `ESTIMATION_FEE_SKU` и часы `ESTIMATOR` по этому КП ведутся отдельным подучётом `ENGINEERING_SERVICE` (§2.4) и в сумму договора `€5,200.00` не входят.
+> **NON-NORMATIVE INPUTS CONTRACT:** All monetary amounts, hourly/daily wages, norm durations, and `*_bps` parameters (`7500`, `2600`, `3000`, `5000`, `500`) inside `TV-01..TV-06` are synthetic test inputs used strictly to verify deterministic `BigInt` state transitions and cent conservation in `Vitest`. Copying any numeric rate from `TV-01..TV-06` into production constants, `Zod` `.default()`, or SQL `DEFAULT` clauses is forbidden.
 
-### 10.1. Участники и параметры
+Все шесть векторов `TV-01..TV-06` используют нейтральные идентификаторы проектов (`TV01_PRJ`, `TV02_PRJ_A`, `TV02_PRJ_B`, `TV03_PRJ_A`, `TV03_PRJ_B`, `TV05_PRJ`) и ролевые идентификаторы сотрудников (`EMP_AE_1`, `EMP_E_1`, `EMP_EM_1`, `EMP_EM_2`, `EMP_EE_1`, `EMP_SUP_1`, `EMP_DIR_1`). Все расчёты ведутся строго в целых центах (`BigInt` `*_cents`), базисных пунктах (`*_bps`) и десятых долях минуты (`norm_minutes_tenths`) `[INV-01]`.
 
-Параметры правил — §2.3 (`rules_versions v1.0`). Режим `mask_norms_in_field_app = FALSE` (нормы уже сверены, `WORKER_VIEW` показывает свои задачи и объём).
+---
 
-| Роль | Сотрудник | `base_daily_rate_cents` | Дневная норма | Режим оплаты | Роль в проекте |
-| :--- | :--- | ---: | ---: | :--- | :--- |
-| `AE` | Андрей | `12000` | `8.0` н/ч | `PIECEWORK_WITH_BASE_FLOOR` | Щит, разметка, неделимая трасса |
-| `E` | Дмитрий | `10000` | `7.0` н/ч | `PIECEWORK_WITH_BASE_FLOOR` | Трассы, допработы, `Очередь 2 (REWORK_ASSIGNEE)` |
-| `EM` | Максим | `8500` | `6.0` н/ч | `PIECEWORK_WITH_BASE_FLOOR` | Подрозетники под лазер, трассы |
-| `EE` | Игорь | `3000` в час | — | `HOURLY_PLUS_QUALITY_BONUS` | `Контур Б` щита, испытания |
-| `SUPERVISOR` | Сергей | `1800` в час | — | `HOURLY_PLUS_QUALITY_BONUS` | Ежедневная приёмка |
-| `DIRECTOR` | Владелец | — | — | — | Утверждения, `end_to_end_analytics` |
+### 10.1. `TV-01` — `Multi-Month Lifecycle & 7-Pocket Conservation Vector` (`TV01_PRJ`)
 
-### 10.2. День 0 — смета и раскладка по карманам
+**Назначение вектора:** сквозная двухмесячная сверка (`2026-10` и `2026-11`, режим `LIVE`, `mask_norms_in_field_app = FALSE`) замкнутости бюджета `0 + 7 Pockets` (`520000 -> 540500` центов), `Slip-First` взносов работодателя (`floor`), изоляции `ESCROW_RELEASE` между месяцами, `CALIBRATION_GRANT`, `CLIENT_RECOVERY`, переделки `REWORK_ASSIGNEE` с `rework_advisor`, `ZERO_DEFECT_BONUS` и закрытия `eop_bonus` на конце второго месяца. Строка `ESTIMATION_FEE_SKU` (`ENGINEERING_SERVICE`) ведётся отдельным счётом (`04` §9.3) и направляет **`0` центов** в `1. BWP` и `2. Motivation` `[INV-08]`; `feature_flag.mentorship_bonus = 'OFF'` (`mentorship_bonus = 0` центов, `0` записей леджера).
 
-Одна замороженная версия сметы (`quote_versions`), `Historical Freeze` `[INV-03]`. Проекции:
+#### A. Синтетические входы `TV-01`: акторы и параметры `rules_snapshot`
 
-| Позиция (`line`) | Этап (категория) | `WORKER_VIEW` | `ENGINEERING_VIEW` | `CLIENT_VIEW` | `DIRECTOR_VIEW` |
-| :--- | :--- | :--- | :--- | ---: | :--- |
-| `EST-101` Трассы (`600` м) | `STAGE_3_CABLING` | `0.05` н/ч/м, холд `5000` bps, `Контур А` (3 пункта) | `30.0` н/ч, `recommended_grade` `EM`/`E`, веха до зашивки | €1,350.00 | Раскладка ниже |
-| `EST-102` Подрозетники под лазер (`100` шт.) | `STAGE_1_BOXES` | `0.12` н/ч/шт, холд `10000` bps, `Контур А` (3 пункта) | `12.0` н/ч, веха лазер после штукатурки | €580.00 | Раскладка ниже |
-| `EST-201` Сборка главного щита (`40` модулей) | `STAGE_4_DB_ENCLOSURES` | `0.25` н/ч/мод., холд `10000` bps, `Контур А` (4 пункта) | `10.0` н/ч, `recommended_grade` `AE`, `ELECTRICAL_TEST` + реле | €520.00 | Раскладка ниже |
-| `EST-301` Чистовой монтаж (`80` шт.) | `STAGE_5_SECOND_FIX` | `0.15` н/ч/шт, холд `2500` bps, `Контур А` (3 пункта) | `12.0` н/ч, `FINAL_HANDOVER` | €550.00 | Раскладка ниже |
-| `MAT-ALL` Материалы | `MATERIAL_SUPPLY` | — | — | €2,200.00 | Закупка €2,000.00, наценка €200.00 (`1000` bps) |
-| **Итого** | | | **`64.0` н/ч** (`V = €1,280.00`) | **€5,200.00** | |
+Параметры `rules_snapshot` для `TV-01` берутся из колонки синтетического примера §2.3 (`standard_hour_rate_cents = 2000`, `bwp_share_of_norm_bps = 7500`, `motivation_share_of_norm_bps = 2600`, `buffer_bps = 1000`, `supervision_bps = 500`, `employer_burden_bps = 3000`, `overhead_to_p6_bps = 4000`, `material_markup_bps = 1000`, `markup_to_p6_bps = 4000`, `debt_recovery_cap_bps = 5000`, `zero_defect_nodes = 10`, `zero_defect_bps = 500`, `eop_crew_share_bps = 5000`, `itr_bonus_target_bps = 1500`). Каталог медиа на `Synology NAS`: `org/{org_id}/projects/TV01_PRJ/daily/`.
 
-`EE` Игорь добавляет к `EST-201` один индивидуальный пункт в `Контур Б (milestone_checklist)`: «Проверка уставки реле напряжения».
+| `actor_id` | Роль | Ставка (`*_cents`) | Дневная база / норма | Режим оплаты | Функция в `TV-01` |
+| :--- | :--- | ---: | :--- | :--- | :--- |
+| `EMP_AE_1` | `AE` | `base_daily_rate_cents = 12000` | `480` мин / `4800` десятых (`8.0` н/ч) | `PIECEWORK_WITH_BASE_FLOOR` | Щит `EST-201`, неделимая магистраль `EST-101` |
+| `EMP_E_1` | `E` | `base_daily_rate_cents = 10000` | `480` мин / `4200` десятых (`7.0` н/ч) | `PIECEWORK_WITH_BASE_FLOOR` | Трассы `EST-101`, `EXT-01`, `REC-01`, `REWORK_ASSIGNEE`, `EST-301` |
+| `EMP_EM_1` | `EM` | `base_daily_rate_cents = 8500` | `480` мин / `3600` десятых (`6.0` н/ч) | `PIECEWORK_WITH_BASE_FLOOR` | Подрозетники `EST-102`, трассы `EST-101`, `EST-301` |
+| `EMP_EM_2` | `EM` | `base_daily_rate_cents = 8500` | — | `PIECEWORK_WITH_BASE_FLOOR` | Внешний кандидат №3 в `rework_advisor` (`18` км, активная серия) |
+| `EMP_EE_1` | `EE` | `hourly_rate_cents = 3000` | почасовой учёт | `HOURLY_PLUS_QUALITY_BONUS` | Индивидуальный пункт `Контур Б` реле, `ELECTRICAL_TEST` |
+| `EMP_SUP_1` | `SUPERVISOR` | `hourly_rate_cents = 1800` | почасовой учёт | `HOURLY_PLUS_QUALITY_BONUS` | Ежедневная приёмка `Контур А` и вехи `Контур Б` |
+| `EMP_DIR_1` | `DIRECTOR` | — | — | — | Утверждение `VO`, `CALIBRATION_GRANT`, периодов и `eop_bonus` |
 
-**Раскладка строк по карманам (центы → евро):**
+#### B. День 0: входные строки замороженной сметы и ожидаемая раскладка `0 + 7 Pockets` (`cents`)
 
-| Строка | $V$ | `1. BWP` | `2. Motivation` | `3. Buffer / AWP` | `4. Taxes` | `5. Eng & Sup` | `6. Company Exp.` | `7. Margin` | Сумма $=C$ |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `EST-101` | 600.00 | 450.00 | 156.00 | 60.00 | 190.80 | 30.00 | 185.28 | 277.92 | 1,350.00 |
-| `EST-102` | 240.00 | 180.00 | 62.40 | 24.00 | 76.32 | 12.00 | 90.11 | 135.17 | 580.00 |
-| `EST-201` | 200.00 | 150.00 | 52.00 | 20.00 | 63.60 | 10.00 | 89.76 | 134.64 | 520.00 |
-| `EST-301` | 240.00 | 180.00 | 62.40 | 24.00 | 76.32 | 12.00 | 78.11 | 117.17 | 550.00 |
-| Σ работы | **1,280.00** | **960.00** | **332.80** | **128.00** | **407.04** | **64.00** | **443.26** | **664.90** | **3,000.00** |
-| `MAT-ALL` | | `0. Materials` **2,000.00** | | | | | 80.00 | 120.00 | 2,200.00 |
-| **Σ бюджет** | | `0:` 2,000.00; `1:` 960.00 | `2:` 332.80 | `3:` 128.00 | `4:` 407.04 | `5:` 64.00 | `6:` 523.26 | `7:` 784.90 | **5,200.00** |
+| `line_key` | `cost_class` / `stage` | `norm_minutes_tenths` | `escrow_hold_bps` | $V$ | `P0` | `P1` | `P2` | `P3` | `P4` | `P5` | `P6` | `P7` | $C$ (`client_price_cents`) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `EST-101` (`600` м) | `FIELD_LABOR` / `STAGE_3_CABLING` | `18000` (`30.0` н/ч) | `5000` | `60000` | `0` | `45000` | `15600` | `6000` | `19080` | `3000` | `18528` | `27792` | `135000` (`€1,350.00`) |
+| `EST-102` (`100` шт.) | `FIELD_LABOR` / `STAGE_1_BOXES` | `7200` (`12.0` н/ч) | `10000` | `24000` | `0` | `18000` | `6240` | `2400` | `7632` | `1200` | `9011` | `13517` | `58000` (`€580.00`) |
+| `EST-201` (`40` мод.) | `FIELD_LABOR` / `STAGE_4_DB_ENCLOSURES` | `6000` (`10.0` н/ч) | `10000` | `20000` | `0` | `15000` | `5200` | `2000` | `6360` | `1000` | `8976` | `13464` | `52000` (`€520.00`) |
+| `EST-301` (`80` шт.) | `FIELD_LABOR` / `STAGE_5_SECOND_FIX` | `7200` (`12.0` н/ч) | `2500` | `24000` | `0` | `18000` | `6240` | `2400` | `7632` | `1200` | `7811` | `11717` | `55000` (`€550.00`) |
+| `MAT-ALL` | `MATERIAL_SUPPLY` / — | `0` | — | `0` | `200000` | `0` | `0` | `0` | `0` | `0` | `8000` | `12000` | `220000` (`€2,200.00`) |
+| **Итого День 0** | | **`38400`** (`64.0` н/ч) | | **`128000`** | **`200000`** | **`96000`** | **`33280`** | **`12800`** | **`40704`** | **`6400`** | **`52326`** | **`78490`** | **`520000`** (`€5,200.00`) |
 
-Проверка замкнутости: $2000.00+960.00+332.80+128.00+407.04+64.00+523.26+784.90=5200.00$.
-Плановая валовая доля `6.+7.` — `€1,308.16`; плановая `7. Margin` — `€784.90`.
+Проверка замкнутости Дня 0: `200000 + 96000 + 33280 + 12800 + 40704 + 6400 + 52326 + 78490 = 520000`.
 
-Открывается месяц `2026-10`; на `Synology NAS` создаётся каталог `org/{org_id}/projects/PRJ-308/daily/`.
+#### C. Входной поток событий (`2026-10-05 .. 2026-11-30`) и ожидаемые переходы состояния
 
-### 10.3. Хронология
-
-| День | Дата | Событие | Эффект на леджер и карманы |
-| :---: | :--- | :--- | :--- |
-| `1` | `2026-10-05` | Андрей и Максим вместе тянут магистраль в цоколе (`EST-101`, `200` м = `10.0` н/ч) — неделимая задача, `task_crew_splits` `6000 / 4000` bps → `6.0` н/ч Андрею и `4.0` н/ч Максиму. Максим один: `60` м спален (`3.0` н/ч). `Контур А` трасс: (1) проверены актуальные изменения чертежа и привязка на месте; (2) кабель закреплён с проектным шагом; (3) концы заведены с запасом; (4) маркировка концов [фото]. Офлайн в цоколе: 6 снимков встроенной камерой `720p`; GPS-фиксации в подвале нет, один снимок получает метку `NO_EXIF`, пять — `VERIFIED`. `SUPERVISOR` вечером: `APPROVED` в пределах `verification_sla` | Принятый объём записывается в `[CTR-04]`; надбавка рассчитывается только по итогам месяца |
-| `2` | `2026-10-06` | Максим: `80` подрозетников (`EST-102`, `9.6` н/ч), `Контур А` закрыт. Андрей: `32` из `40` модулей щита (`8.0` н/ч); пункт «подключение аппаратов» не закрыт — реле напряжения не привёз клиент → `BLOCKED_BY_TRADE` (`Zero Unpaid Idle`: база за часы сохраняется) | Холды `EST-102` и `EST-201` остаются в `HELD` |
-| `3`–`5` | `2026-10-07`..`09` | Дмитрий (`D3`, `D4`) — остаток трасс `EST-101` (`12.0` н/ч, `6.0` н/ч в день). Максим (`D3`..`D5`) — `5.0` н/ч трасс + `20` подрозетников (`2.4` н/ч) | — |
-| `6`–`7` | `2026-10-12`..`13` | `extra_work`: Андрей отправляет `2-Tap Voice VO` с фото траншеи **до** начала работ; `SUPERVISOR` оценивает `4.0` н/ч; `DIRECTOR` добавляет в `CLIENT_VIEW` **+€180.00** (работы €120.00 + материалы €60.00 по цене закупки, `markup_bps = 0`, `reason = VO_AT_COST`). Позиция `EXT-01` появляется у бригады с холдом `0`; Дмитрий выполняет за `4` часа. Реле привезли, схема сложнее типовой → `DIRECTOR` выдаёт `CALIBRATION_GRANT` `+2.0` н/ч (`€40.00`) из `3. Buffer / AWP` в подкарман `2. Motivation` категории `STAGE_4_DB_ENCLOSURES` | Бюджет проекта растёт на `€180.00`; буфер `3.` уменьшается на `40.00` |
-| `10` | `2026-10-16` | `SUPERVISOR` закрывает `Контур Б` по трассам `EST-101` до зашивки | `HOLD_RELEASE` холдов `EST-101` (Андрей `10.00`, Максим `13.75`, Дмитрий `26.25`) |
-| `14`–`16` | `2026-10-22`..`26` | Веха `AFTER_PLASTER` для `EST-102`: найдено `10` точек. `4` — расколоты штукатурами (`THIRD_PARTY_DAMAGE`): сверка с `VERIFIED`-снимком `D2` → `CLIENT_RECOVERY`, **+€25.00** клиенту, Максим не штрафуется. `6` — завалены по плоскости (`REWORK`, `failed_checklist_item = «Вылет кромок в плоскости стены»`, виновник Максим): `batch_defect_rate_bps = 6 × 10000 / 80 = 750` (сдача Максима дня `2`, `80` подрозетников) и `node_total_defect_rate_bps = 6 × 10000 / 100 = 600` (все `100` подрозетников проекта) | $W_{rework}=6\times0.12=0.72$ н/ч $=$ `432` десятых минуты (`w_rework_minutes_tenths`), $C_{rework}=\lfloor 432\cdot 2000/600\rfloor=1440$ центов $=\text{€}14.40$ |
-| `16` | `2026-10-26` | `rework_advisor` (см. ниже). `SUPERVISOR` назначает Дмитрия в `Очередь 2 (REWORK_ASSIGNEE)`, причина `BUSY_OTHER_SITE`. Дмитрий за `2` часа восстанавливает `4` точки (`0.48` н/ч, `REC-01`: `CLIENT_RECOVERY`, этап `STAGE_1_BOXES`, `task_origin_kind = 'CLIENT_RECOVERY'`, холд `0 bps` — надбавка `AVAILABLE` сразу после `APPROVED` от `SUPERVISOR`) и переделывает `6` (`0.72` н/ч) | `REWORK_DEDUCT −14.40` из `HELD` Максима по `EST-102` (`27.50 → 13.10`); `HOLD_RELEASE 13.10`; серия `zero_defect_bonus` Максима обнулена |
-| `17` | `2026-10-27` | Андрей `4` часа: оставшиеся `8` модулей (`2.0` н/ч по смете + `2.0` н/ч `CALIBRATION_GRANT`); `Контур А` закрыт на `100 %` | — |
-| `18` | `2026-10-28` | `EE` Игорь проходит `Контур Б` `ELECTRICAL_TEST` (протяжка клемм, сопротивление изоляции `> 500 МОм`, петля «фаза–ноль», индивидуальный пункт «уставка реле `195–250 В`», тест под нагрузкой; `0` замечаний) | `HOLD_RELEASE` `EST-201` Андрея (`26.67 + 13.33`); узел №`12` подряд без брака при `streak_before = 11 >= 10` → `ZERO_DEFECT_BONUS` `+4.00` (база — принятая сдача остатка `EST-201`, `task_submission_piece_cents = 8000`: `8000 × 500 / 10000 = 400`) |
-| `20` | `2026-10-30` | Дмитрий (`7` часов): `40` механизмов `EST-301` (`6.0` н/ч) | Холд `2500` bps остаётся до `FINAL_HANDOVER` |
-| `—` | `2026-10-31` | Закрытие месяца `2026-10`: `OPEN → CALCULATED → APPROVED → LOCKED`; выплата `2026-11-05` | Строки периода заморожены `[INV-03]` |
-| `21` | `2026-11-02` | Максим (`8` часов): `40` механизмов `EST-301` (`6.0` н/ч). `SUPERVISOR` подписывает `FINAL_HANDOVER` | `HOLD_RELEASE` холдов `EST-301` (Максим `8.75`, Дмитрий `6.56`) |
-| `—` | `2026-11-30` | Закрытие месяца `2026-11` | Выплата `2026-12-04` |
-
-**`rework_advisor` (день 16).** Баллы по §5.5; «пульт `SUPERVISOR`» (`rework_advisor_ranks`) показывает ранг, `w_rework_minutes_tenths` (`432` десятых минуты на `6` точек: `0.72` н/ч $=43.2$ мин; `432 × 2000 / 600 = 1440` центов $=$ `€14.40` видны только `DIRECTOR`) и флаги без денег; «пульт `DIRECTOR`» (`rework_advisor_economics`) — эффект в евро.
-
-| Ранг | Кандидат | Очередь | Флаги | Балл | `selectable` | Нетто-эффект для компании (`DIRECTOR`) |
-| :---: | :--- | :--- | :--- | ---: | :---: | ---: |
-| `1` | Максим (`EM`) | `Очередь 1 (SELF_REWORK)` | `GRADE_FIT`, `BUSY_OTHER_SITE` | `105000` | `FALSE` | `€0.00` (бонусов `0`, удержание `−14.40`) |
-| `2` | Дмитрий (`E`) | `Очередь 2 (REWORK_ASSIGNEE)` | `SAME_SITE`, `GRADE_FIT` | `25000` | `TRUE` | `€0.00` (выплата `+14.40` покрыта удержанием) |
-| `3` | Олег (`EM`) | `Очередь 2 (REWORK_ASSIGNEE)` | `GRADE_FIT`, `OFF_SITE_TRAVEL` (`18` км), `ZERO_DEFECT_ACTIVE` | `400` | `TRUE` | `−€0.72` и дорога |
-| `4` | Андрей (`AE`) | `Очередь 2 (REWORK_ASSIGNEE)` | `SAME_SITE`, `GRADE_MISMATCH`, `CRITICAL_PATH_RISK` | `−4000` | `TRUE` | риск по срокам |
-
-### 10.4. Месячный расчёт: `2026-10`
-
-`B` — база по часам; `P` — сделка (`R = 20.00 €/н/ч`); `E = max(0, P − B)`.
-
-| Сотрудник | Отработано | $B_{worked}$ | $P_{piece}$ | $E$ | Холд (в `HELD`) | Удержание / бонус | `AVAILABLE` в выплату `2026-10` | Взносы `30.00 %` |
-| :--- | ---: | ---: | ---: | ---: | ---: | :--- | ---: | ---: |
-| Андрей (`AE`) | `20.0` ч (`8+8+4`) | 300.00 | 360.00 | 60.00 | 50.00 (все снятые вехами `D10`, `D18`) | `ZERO_DEFECT_BONUS +4.00` | **364.00** | 109.20 |
-| Максим (`EM`) | `40.0` ч (`5×8`) | 425.00 | 480.00 | 55.00 | 41.25 (снято: `13.75` на `D10`, `27.50 − 14.40` на `D16`) | `REWORK_DEDUCT −14.40` | **465.60** | 139.68 |
-| Дмитрий (`E`) | `29.0` ч (`8+8+4+2+7`) | 362.50 | 464.00 | 101.50 | 32.81 (`26.25` снято на `D10`; `6.56` остаётся) | — | **457.44** | 137.23 |
-| **Итого field** | | 1,087.50 | 1,304.00 | 217.00 | | | **1,287.04** | **386.11** |
-
-Детали сделки:
-
-| Сотрудник | Состав $P_{piece}$ (`€`) | Распределение $E$ по задачам (`€`) |
+| Шаг / Дата | Входное событие | Ожидаемый детерминированный выход (`cents` / `bps` / статус) |
 | :--- | :--- | :--- |
-| Андрей | `EST-101` 120.00 (`6.0` н/ч); `EST-201` 160.00 (`8.0`); `EST-201` остаток 80.00 (`4.0`) | `20.00` / `26.67` / `13.33` |
-| Максим | `EST-101` 240.00 (`12.0`); `EST-102` 240.00 (`12.0`) | `27.50` / `27.50` |
-| Дмитрий | `EST-101` 240.00 (`12.0`); `EXT-01` 80.00 (`4.0`); `REWORK` 14.40 (`0.72`); `REC-01` 9.60 (`0.48`); `EST-301` 120.00 (`6.0`) | `52.50` / `17.50` / `3.15` / `2.10` / `26.25` |
+| `D1` (`2026-10-05`) | `EST-101` магистраль `200` м (`6000` десятых = `10.0` н/ч), неделимый `task_crew_splits` `EMP_AE_1 = 6000 bps` (`3600` десятых), `EMP_EM_1 = 4000 bps` (`2400` десятых); `EMP_EM_1` соло `60` м (`1800` десятых); 6 фото `720p` (`1` `NO_EXIF`, `5` `VERIFIED`), `EMP_SUP_1` → `APPROVED` | Объём зафиксирован в `[CTR-04]` |
+| `D2` (`2026-10-06`) | `EMP_EM_1`: `80` шт. `EST-102` (`5760` десятых = `9.6` н/ч). `EMP_AE_1`: `32/40` мод. `EST-201` (`4800` десятых = `8.0` н/ч), задержка поставки реле клиента → `BLOCKED_BY_TRADE` | База за часы `EMP_AE_1` сохранена (`[P2]`); холды `EST-102` и `EST-201` в `HELD` |
+| `D3..D5` (`2026-10-07..09`) | `EMP_E_1` (`D3..D4`): остаток `EST-101` (`7200` десятых = `12.0` н/ч). `EMP_EM_1` (`D3..D5`): `3000` десятых (`5.0` н/ч) `EST-101` + `20` шт. `EST-102` (`1440` десятых = `2.4` н/ч) | Завершён `Контур А` по `EST-101` и `EST-102` |
+| `D6..D7` (`2026-10-12..13`) | `EXT-01` (`EXTRA_WORK`, `STAGE_3_CABLING`, холд `0 bps`): согласовано до старта работ `+18000` (`12000` труд `2400` десятых, $V=8000$ + `6000` материал по закупке, `markup_bps = 0`, `reason = 'VO_AT_COST'`), выполнил `EMP_E_1` за `240` мин. `EMP_DIR_1` утверждает `CALIBRATION_GRANT` на `EST-201`: `+1200` десятых (`+4000` центов `P3_BUFFER_AWP -> P2_MOTIVATION[STAGE_4_DB_ENCLOSURES]`) | Выручка проекта `520000 -> 538000`; плановый `P3` уменьшен на `4000` |
+| `D10` (`2026-10-16`) | `EMP_SUP_1` закрывает `Контур Б` по `EST-101` (`APPROVED`) | Внутримесячный `HOLD_RELEASE` холдов `EST-101` (`EMP_AE_1: 1000`, `EMP_EM_1: 1375`, `EMP_E_1: 2625`) |
+| `D14..D16` (`2026-10-22..26`) | Веха `AFTER_PLASTER` `EST-102`: `4` точки разбиты смежниками (`THIRD_PARTY_DAMAGE` → `REC-01` `CLIENT_RECOVERY`, `+2500` выручка, `288` десятых, $V=960$, холд `0 bps`); `6` точек — брак плоскости `EMP_EM_1` (`batch_defect_rate_bps = 750`, `node_total_defect_rate_bps = 600`, `w_rework_minutes_tenths = 432`, `c_rework_cents = 1440`). Назначен `EMP_E_1` (`REWORK_ASSIGNEE`, `120` мин на `REC-01` + `REWORK`) | Выручка `538000 -> 540500`; `REWORK_DEDUCT = -1440` из `HELD` `EMP_EM_1` (`2750 -> 1310`, `HOLD_RELEASE = 1310`); серия `zero_defect` `EMP_EM_1 -> 0` |
+| `D17..D18` (`2026-10-27..28`) | `EMP_AE_1` (`240` мин): оставшиеся `8` мод. `EST-201` (`1200` смета + `1200` грант = `2400` десятых, `task_submission_piece_cents = 8000`). `EMP_EE_1` закрывает `Контур Б` `ELECTRICAL_TEST` (`0` замечаний) | `HOLD_RELEASE` `EST-201` `EMP_AE_1` (`2667 + 1333 = 4000`); при `streak_before = 11 >= 10` начислен `ZERO_DEFECT_BONUS = floor(8000 * 500 / 10000) = 400` |
+| `D20` (`2026-10-30`) | `EMP_E_1` (`420` мин): `40` шт. `EST-301` (`3600` десятых = `6.0` н/ч, `piece_cents = 12000`) | Холд `2500 bps` от доли превышения (`floor(2625 * 2500 / 10000) = 656`) остаётся в `HELD` на конец `2026-10` |
+| `2026-10-31` | Закрытие периода `2026-10` после `verification_cutoff_at` (`LOCKED`) | Заморожены строки `payroll_entries` за `2026-10` `[INV-03]` |
+| `D21` (`2026-11-02`) | `EMP_EM_1` (`480` мин): оставшиеся `40` шт. `EST-301` (`3600` десятых = `6.0` н/ч). Подписан `FINAL_HANDOVER` (`STAGE_6_TESTING_EAC`) | Техническая сдача закрыта; `eop_settlement_status = 'PENDING_MONTH_CLOSE'`; `HOLD_RELEASE = 875` (`EMP_EM_1` в `2026-11`) и **`ESCROW_RELEASE = 656`** (`EMP_E_1` из `2026-10 -> 2026-11`) |
+| `2026-11-30` | Закрытие периода `2026-11` (`LOCKED`) и расчёт `eop_bonus` | `eop_settlement_status = 'SETTLED'`; финальный `closing sweep` |
 
-Проверка **правила предельной стоимости** (§5.2): без переделки $E_{Dmitry}=87.10$, с переделкой $101.50$, то есть $M=14.40=D$ — остаток $D-M=0$. Проверка `CALIBRATION_GRANT`: без выдачи $E_{Andrey}=20.00$, с выдачей $60.00$, то есть расход буфера $=40.00$ — ровно выданная сумма.
+**Ожидаемая матрица `rework_advisor` на шаге `D16` (`w_rework_minutes_tenths = 432`, `c_rework_cents = 1440`):**
 
-**ИТР за `2026-10`** (`HOURLY_PLUS_QUALITY_BONUS`): Игорь `1.0` ч × `30.00` = `30.00`; Сергей `1.5` ч × `18.00` = `27.00`; `itr_quality_bonus` при $coefficient\_bps=10000$ и `itr_bonus_target_bps = 1500`: `4.50 + 4.05 = 8.55` (`escaped_qa_defect = 0`, SLA соблюдён); всего `65.55`, взносы `19.66` (`floor(6555 × 3000 / 10000) = 1966`). Источник — `5. Engineering & Supervision` проекта.
+| `rank` | `candidate_employee_id` | `queue` | `flags` | `score` | `selectable` | `net_company_effect_cents` (`DIRECTOR_VIEW`) |
+| :---: | :--- | :--- | :--- | ---: | :---: | ---: |
+| `1` | `EMP_EM_1` (`EM`) | `SELF_REWORK` | `GRADE_FIT`, `BUSY_OTHER_SITE` | `105000` | `FALSE` | `0` (сделки `0`, удержание `-1440`) |
+| `2` | `EMP_E_1` (`E`) | `REWORK_ASSIGNEE` | `SAME_SITE`, `GRADE_FIT` | `25000` | `TRUE` | `0` (выплата `+1440` полностью покрыта `REWORK_DEDUCT = 1440`) |
+| `3` | `EMP_EM_2` (`EM`) | `REWORK_ASSIGNEE` | `GRADE_FIT`, `OFF_SITE_TRAVEL` (`18` км), `ZERO_DEFECT_ACTIVE` | `400` | `TRUE` | `-72` (`zero_defect` надбавка) + переезд |
+| `4` | `EMP_AE_1` (`AE`) | `REWORK_ASSIGNEE` | `SAME_SITE`, `GRADE_MISMATCH`, `CRITICAL_PATH_RISK` | `-4000` | `TRUE` | риск срыва критического пути |
 
-### 10.5. Месячный расчёт: `2026-11`
+#### D. Ожидаемые расчётные листы `Slip-First` (`2026-10` и `2026-11`, все суммы в `cents`)
 
-| Сотрудник | Отработано | $B_{worked}$ | $P_{piece}$ | $E$ | Холд | К выплате `2026-11` | Взносы |
+**Период `2026-10` — полевая бригада:**
+
+| `actor_id` | `worked_minutes` | `base_worked_cents` ($B_1$) | `piece_cents` ($P_1$) | `excess_cents` ($E_1$) | Декомпозиция $P_1$ → доли $E_1$ (`Largest Remainder`) | Неснятый `HELD` на `2026-10-31` | Удержание / `ZDB` | `payable_cents` (`slip_taxable_gross`) | `employer_burden_cents` (`floor(gross*3000/10000)`) | `monthly_piece_to_base_bps` |
+| :--- | ---: | ---: | ---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: |
+| `EMP_AE_1` | `1200` (`20.0` ч) | `30000` | `36000` | `6000` | `12000 / 16000 / 8000` → `2000 / 2667 / 1333` | `0` | `+400` (`ZDB`) | **`36400`** | **`10920`** | `12000` |
+| `EMP_EM_1` | `2400` (`40.0` ч) | `42500` | `48000` | `5500` | `24000 / 24000` → `2750 / 2750` | `0` | `-1440` (`REWORK`) | **`46560`** | **`13968`** | `11294` |
+| `EMP_E_1` | `1740` (`29.0` ч) | `36250` | `46400` | `10150` | `24000 / 8000 / 1440 / 960 / 12000` → `5250 / 1750 / 315 / 210 / 2625` | `656` (`EST-301`) | `0` | **`45744`** | **`13723`** | `12800` |
+| **Итого field `2026-10`** | **`5340`** | **`108750`** | **`130400`** | **`21650`** | | **`656`** | **`-1040`** | **`128704`** | **`38611`** | — |
+
+Инварианты шага `2026-10`:
+- Предельная стоимость `REWORK_ASSIGNEE` у `EMP_E_1`: без задачи переделки $E = 8710$, с переделкой $E = 10150 \implies M = 1440 = D \implies D - M = 0$.
+- Эффект `CALIBRATION_GRANT` у `EMP_AE_1`: без гранта $E = 2000$, с грантом $E = 6000 \implies \Delta E = 4000$ (ровно сумма гранта из `3. Buffer / AWP`).
+- **ИТР `2026-10`** (`P5_ENG_SUPERVISION`): `EMP_EE_1` `60` мин = `3000` + `itr_quality_bonus` `450`; `EMP_SUP_1` `90` мин = `2700` + `itr_quality_bonus` `405` (`coefficient_bps = 10000`, `escaped_qa_defects = 0`). Итого выплата ИТР **`6555` центов**, взносы `Slip-First` `floor(6555 * 3000 / 10000)` = **`1966` центов** (`4. Taxes`).
+
+**Период `2026-11` — полевая бригада (`Accrual-Period Isolation`):**
+
+| `actor_id` | `worked_minutes` | `base_worked_cents` ($B_2$) | `piece_cents` ($P_2$) | `excess_cents` ($E_2$) | `escrow_release_cents` (`2026-10 -> 2026-11`) | `payable_cents` (`slip_taxable_gross`) | `employer_burden_cents` (`floor`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Максим (`EM`) | `8.0` ч | 85.00 | 120.00 | 35.00 | `8.75` (снят `FINAL_HANDOVER`) | **120.00** | 36.00 |
-| Дмитрий (`E`) | `0.0` ч | 0.00 | 0.00 | 0.00 | `HOLD_RELEASE` `6.56` с `2026-10` | **6.56** | 1.96 |
+| `EMP_EM_1` | `480` (`8.0` ч) | `8500` | `12000` | `3500` (`875` снят внутри `2026-11`) | `0` | **`12000`** | **`3600`** |
+| `EMP_E_1` | `0` (`0.0` ч) | `0` | `0` | `0` | **`656`** (`ESCROW_RELEASE`) | **`656`** | **`196`** (`floor(656*3000/10000)`) |
+| **Итого field `2026-11`** | **`480`** | **`8500`** | **`12000`** | **`3500`** | **`656`** | **`12656`** | **`3796`** |
 
-Взносы работодателя считаются каноническим целочисленным отсечением `floor` (`05_HR_AND_ASSETS.md` §8.3): `(gross_taxable_cents * employer_burden_bps) / 10000n`; например, Дмитрий `2026-11`: `656 × 3000 / 10000 = 196` центов. `employer_burden_bps = 3000` в `PRJ-308` и состав ставок в `05` — модельные эталонные значения до подтверждения бухгалтером.
+Суммарный прямой труд до `eop_bonus`: `128704 + 12656 = 141360` центов (`P1 = 117250`, `P2 = 24110`). Суммарный факт `4. Taxes` до `eop_bonus`: `38611 + 3600 + 196 + 1966 =` **`44373` цента**.
 
-Суммарный прямой труд проекта: $\text{field}=1287.04+126.56=1413.60$; налоги `4. Taxes` факт: $386.11+36.00+1.96+19.66=443.73$.
+#### E. Ожидаемый `7-Pocket Waterfall` до и после `eop_bonus` (`520000 -> 540500` центов)
 
-**`mentorship_bonus = €0.00 [OFF]`** (`feature_flag = OFF`, записей в леджере нет).
+| Карман (`pocket_key`) | `planned_day0_cents` | `planned_cents` (после `EXT-01`, `REC-01`, гранта) | Факт до `eop_bonus` (`cents`) | Отклонение до `eop_bonus` | `eop_bonus` & `closing sweep` (`2026-11-30`) | Итоговый факт `SETTLED` (`cents`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `0. Materials` (`P0_MATERIALS`) | `200000` | `206000` | `206000` | `0` | `0` | **`206000`** |
+| `1. BWP` (`P1_BWP`) | `96000` | `102720` | `117250` | `+14530` | `0` | **`117250`** |
+| `2. Motivation` (`P2_MOTIVATION`) | `33280` | `39609` | `24110` | `-15499` | `+3729` (`eop_bonus` wages) | **`27839`** |
+| `3. Buffer / AWP` (`P3_BUFFER_AWP`) | `12800` | `9696` | `9696` | `0` | `-4847` (`draw`) `-4849` (`sweep`) | **`0`** |
+| `4. Taxes` (`P4_TAXES`) | `40704` | `43553` | `44373` | `+820` | `+1118` (`eop_bonus` burden) | **`45491`** |
+| `5. Eng & Supervision` (`P5_ENG_SUPERVISION`) | `6400` | `6848` | `6555` | `-293` | `0` | **`6555`** |
+| `6. Company Expenses` (`P6_COMPANY_EXPENSES`) | `52326` | `52828` | `52828` | `0` | `0` | **`52828`** |
+| `7. Margin` (`P7_MARGIN`) | `78490` | `79246` | **`79688`** | `+442` | `+4849` (остаток буфера) | **`84537`** |
+| **Итого выручка** | **`520000`** | **`540500`** | **`540500`** | **`0`** | **`0`** | **`540500`** |
 
-### 10.6. Сквозной `P&L Waterfall` (срез `1`): выручка `€5,200.00 → €5,405.00`
+Проверка расчёта `eop_bonus` на закрытии `2026-11`:
+- Ворота: `Actual Direct Labor = 117250 + 24110 = 141360 <= Planned (102720 + 39609 = 142329)` и `Remaining Buffer = 9696 > 0` → `condition_met = TRUE`.
+- `Pool = floor(9696 * 5000 / 10000) = 4848`; `Wages = floor(4848 * 10000 / 13000) = 3729`; `Burden = floor(3729 * 3000 / 10000) = 1118`; `Draw = 3729 + 1118 = 4847 <= 4848`.
+- Доли `Wages = 3729` по сдельной базе проекта (`EMP_AE_1: 36000`, `EMP_EM_1: 60000`, `EMP_E_1: 46400`, сумма `142400`) методом `Largest Remainder`: **`943` / `1571` / `1215`** (`943 + 1571 + 1215 = 3729`).
+- Остаток буфера `9696 - 4847 = +4849` переходит в `7. Margin`: `79688 + 4849 =` **`84537` центов** (`€845.37`).
+- Тождество сохранения центов после `SETTLED`: `206000 + 117250 + 27839 + 0 + 45491 + 6555 + 52828 + 84537 = 540500`.
+- Срезы аналитики `2..5` (`end_to_end_analytics`): `calibration_buffer = 4000`, `rework_cost_overrun = 1440 gross -> 0 net`, `grade_mismatch_cost = 0`, `CLIENT_RECOVERY = +1540 net` (`2500 - 960`), `UNCOMMUNICATED_CHANGE = 0`, `mentorship_bonus = 0 [OFF]`, `NO_EXIF = 1/31`, `escaped_qa_defects = 0`, статус эскалации всей бригады — `GREEN`.
 
-Выручка: `5,200.00` (договор) `+ 120.00` (`extra_work`, работы) `+ 60.00` (`extra_work`, материалы по закупке) `+ 25.00` (`CLIENT_RECOVERY`) $=\textbf{5,405.00}$.
+---
 
-| Карман | План день 0 | План после изменений | Факт | Отклонение (факт − план после изменений) | Причина |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| `0. Materials` | 2,000.00 | 2,060.00 | 2,060.00 | 0.00 | `+60.00` на `EXT-01` |
-| `1. BWP` | 960.00 | 1,027.20 | 1,172.50 | +145.30 | База за часы выше нормативной доли: бригада была на объекте дольше плановых дней |
-| `2. Motivation` | 332.80 | 396.09 | 241.10 | −154.99 | Надбавки `251.50` + `ZERO_DEFECT_BONUS 4.00` − удержание `14.40`; план включает `CALIBRATION_GRANT 40.00` |
-| `3. Buffer / AWP` | 128.00 | 96.96 | 96.96 | 0.00 | Остаток: `128.00 + 8.00 + 0.96 − 40.00` (кандидат `eop_bonus`) |
-| `4. Taxes` | 407.04 | 435.53 | 443.73 | +8.20 | Взносы `30.00 %` на фактические выплаты (`floor` по каждой выплате) |
-| `5. Eng & Supervision` | 64.00 | 68.48 | 65.55 | −2.93 | `57.00` часов + `8.55` бонус качества |
-| `6. Company Expenses` | 523.26 | 528.28 | 528.28 | 0.00 | Фиксированная доля при `Freeze` |
-| `7. Margin` | 784.90 | 792.46 | **796.88** | +4.42 | Сумма отклонений `0..6` (`+145.30 −154.99 +8.20 −2.93`) |
-| **Итого** | **5,200.00** | **5,405.00** | **5,405.00** | **0.00** | Замкнутость выполнена |
+### 10.2. Компактные детерминированные микро-векторы `TV-02..TV-06` (`Input -> Expected Cent Outputs`)
 
-`6. Company Expenses` + `7. Margin` фактически `€1,325.16` (`24.52 %` выручки); `7. Margin` — `14.74 %`. Прямой труд `1. + 2.` $=1172.50+241.10=1413.60$.
+#### `TV-02` — `Accrual-Period Isolation, Base Floor & Cross-Project Subsidy Alert` (`Rules A & D`, `[P2] + [P5]`)
 
-### 10.7. Срез `2`: `Loss Attribution Matrix`
+| Поле | Вход (`cents` / `bps`) | Ожидаемый детерминированный выход |
+| :--- | :--- | :--- |
+| Активность текущего месяца $m$ | `EMP_E_2` на `TV02_PRJ_A`: $B_{m,A} = 80000$, $P_{m,A} = 95000$ (холд `0`); на `TV02_PRJ_B`: $B_{m,B} = 40000$, $P_{m,B} = 20000$ | Суммарно за месяц $m$: $B_m = 120000$, $P_m = 115000$; базовый пол месяца $\max(120000,\; 115000) = \mathbf{120000}$ |
+| Эскроу прошлого месяца $m' < m$ | Разморожен вехой в месяце $m$ на `TV02_PRJ_A`: `ESCROW_RELEASE = 30000` | Добавляется **поверх** $\max(B_m, P_m)$: `payable_cents = 120000 + 30000 =` **`150000` центов** (`0` центов изъято в пользу недобора месяца $m$) |
+| Метрика эскалации и сигналы `[P5]` | Пороги `05` §9.1 и правила `03` §3.2, §3.6 | `monthly_piece_to_base_bps = floor(115000 * 10000 / 120000) =` **`9583`** (`ESCROW_RELEASE` исключён из числителя); выпускаются `DECISION_SIGNAL` **`MONTHLY_BASE_TOPUP_SIGNAL = 5000`** (`120000 - 115000`) и `DECISION_SIGNAL` **`PROJECT_BASE_SUBSIDY_ALERT = 20000`** по `TV02_PRJ_B` (`40000 - 20000`) |
 
-| Первопричина | Сумма | Комментарий |
-| :--- | ---: | :--- |
-| Ошибка сметы (`calibration_buffer`) | `€40.00` | `EST-201`, схема сложнее типовой; расход буфера = выданные минуты |
-| Брак монтажа (`rework_cost_overrun`) | `€14.40` брутто → `€0.00` нетто | Удержано у виновника Максима, выплачено Дмитрию |
-| Переплата за грейд (`grade_mismatch_cost`) | `€0.00` | `rework_advisor` не отдал задачу уровня `EM` специалисту `AE` |
-| Чужие повреждения (`CLIENT_RECOVERY`) | затраты `€9.60`, клиенту `€25.00` | Чистый плюс `+€15.40` благодаря фотоархиву |
-| `UNCOMMUNICATED_CHANGE` | `€0.00` | Все изменения подтверждены `SPEC_CHANGE_ALERT` |
-| `mentorship_bonus` | `€0.00 [OFF]` | Флаг выключен |
+#### `TV-03` — `Buffer Subrogation, Payable-Only 50% Cap & Offboarding 100% Sweep` (`Rules B & C`, `[P0..P3]`)
 
-### 10.8. Срезы `3`, `4`, `5`
+| Период | Вход (`cents` / `bps` / статус) | Ожидаемый детерминированный выход |
+| :--- | :--- | :--- |
+| **Месяц 1** (брак на `TV03_PRJ_A`) | Стоимость `REWORK_ASSIGNEE` `c_rework_cents = 10000`; неоплаченный `HELD` виновника `EMP_EM_3` на дефектной вехе `= 2000` | `2000` списано через `REWORK_DEDUCT` из `HELD`; дефицит **`-8000`** немедленно суброгирован из `3. Buffer / AWP` проекта `TV03_PRJ_A` (`[P1]`); открыт `bonus_debt = 8000` с `origin_project_id = TV03_PRJ_A` |
+| **Месяц 2** (активный сотрудник на `TV03_PRJ_B`, `TV03_PRJ_A` ещё `NOT_ELIGIBLE`) | $B_2 = 100000$, $P_2 = 115000$ ($E_2 = 15000$: новый `HELD = 6000`, `AVAILABLE = 9000`); `debt_recovery_cap_bps = 5000` | Потолок `5000 bps` применяется **строго к `AVAILABLE`** (`floor(9000 * 5000 / 10000) =` **`4500`** удержано; `0` из `6000` `HELD`); на руки выплачено `100000 + 9000 - 4500 =` **`104500` центов** (`[P3]`); `2. Motivation` `TV03_PRJ_B` списан на полные `15000`; **`+4500`** восстановлено в открытый `3. Buffer / AWP` проекта `TV03_PRJ_A`; остаток долга **`3500`** |
+| **Месяц 3** (увольнение, `TV03_PRJ_A` уже `'SETTLED'`) | Финальный лист: $B_3 = 50000$, `AVAILABLE` бонусы `= 2000`; потолок увольнения `10000 bps` (`100 %`) | Почасовая база `50000` неприкосновенна (`[P0 / P2]`); потолок `10000 bps` удерживает полные **`2000`** из `AVAILABLE` (выплата **`50000`**); так как `TV03_PRJ_A` уже `'SETTLED'`, **`+2000`** зачисляются в возврат `6. Company Expenses` (с сохранением `origin_project_id = TV03_PRJ_A`); остаток **`1500`** закрывается `DEBT_WRITE_OFF` как `unrecovered_loss` (`0` вторичного удара по `P&L`) |
 
-- **Срез `3` (`Estimation Feedback Loop`):** `EST-102` — `seeded_norm = 0.12` н/ч/шт, согласованный замер `norm_benchmark_sessions` дал `0.105` н/ч/шт (норма адекватна, запас мотивирует на скорость); фактическое время переделки `0.22` н/ч/шт против `0.12`. `EST-201` — факт превысил план на `2.0` н/ч из `10.0` (`2000` bps): система предлагает подкатегорию `assembly` «Щит с автоматикой» с нормой `0.30` н/ч/модуль.
-- **Срез `4` (качество):** №1 проваленный пункт — «Вылет кромок в плоскости стены» (`6` шт., `EST-102`); среднее время приёмки `SUPERVISOR` `4.5` ч при `verification_sla = 24` ч; доля снимков с `NO_EXIF` `3.2 %` (`1` из `31`).
-- **Срез `5` (ИТР и эскалация):** `escaped_qa_defect = 0`, SLA соблюдён. Условия `performance_escalation` определены только в `05_HR_AND_ASSETS.md` §9.1 (единственный дом); здесь — только входные метрики `PRJ-308`: `monthly_piece_to_base_bps` Андрей `36000 × 10000 / 30000 = 12000`, Максим `48000 × 10000 / 42500 = 11294`, Дмитрий `46400 × 10000 / 36250 = 12800`; брак Максима `batch_defect_rate_bps = 750` (`6 / 80`, сдача дня `2`) и `node_total_defect_rate_bps = 600` (`6 / 100`, все подрозетники проекта); `bonus_debt = 0.00` → сигналов нет, статус `GREEN` у всей бригады.
+#### `TV-04` — `Uncommunicated Spec Change & Verification Cutoff Offset` (`Rules P2/P5 & F`)
 
-### 10.9. `eop_bonus` (иллюстрация, `PENDING_APPROVAL`)
+| Подвектор | Вход (`cents`) | Ожидаемый детерминированный выход |
+| :--- | :--- | :--- |
+| **`TV-04a`** (`UNCOMMUNICATED_CHANGE`) | Переделка стоимостью `3000` центов из-за не доведённого до бригады изменения чертежа | Удержание с рабочего = **`0`**, серия `zero_defect_bonus` не сбрасывается (`[P2]`); расход **`3000`** относится на `3. Buffer / AWP` + выпускается `DECISION_SIGNAL` `UNCOMMUNICATED_CHANGE` (`[P5]`) |
+| **`TV-04b`** (окно `verification_cutoff_at`) | **Месяц 1:** $B_1 = 100000$, принятая до `verification_cutoff_at` сделка $P_1 = 92000$, задача в `NEED_INSPECTION` после отсечки имеет отложенную сделку $P_{\text{def}} = 18000$ (холд `0`). **Месяц 2:** $B_2 = 100000$, текущая сделка $P_2 = 105000$, отложенная задача получает `APPROVED` (`18000`) | **Месяц 1:** выплачивается база **`100000` центов** (`base_topup_cents = 8000`, `[P0]`) и записывается **`prior_base_topup_offset_cents = 8000`**. **Месяц 2:** чистый отложенный кредит `18000 - 8000 =` **`10000`**, брутто к выплате `max(100000, 105000) + 10000 =` **`115000` центов**. Сумма за 2 месяца: `100000 + 115000 =` **`215000 == 110000 + 105000`** (`0` двойной оплаты смены, `[P1 + P2]`) |
 
-Условие: фактический труд `1413.60` $\le$ план `1,027.20 + 396.09 = 1,423.29` — выполнено; остаток буфера `96.96` (`9696` центов) `> 0`. При `eop_crew_share_bps = 5000` (§7): $Pool=\lfloor 9696\cdot5000/10000\rfloor=4848$; $Wages=\lfloor 4848\cdot10000/13000\rfloor=3729$ (`37.29`); $Burden=\lfloor 3729\cdot3000/10000\rfloor=1118$ (`11.18`); списание из `3. Buffer / AWP` $Draw=3729+1118=4847$ (`48.47`). Распределение зарплаты по сдельной стоимости (Андрей `36000`, Максим `60000`, Дмитрий `46400`): `9.43` / `15.71` / `12.15` (метод наибольшего остатка, сумма `37.29`). Остаток буфера $9696-4847=4849$ (`48.49`) → `7. Margin`: итоговая `7. Margin` $=796.88+48.49=845.37$.
+#### `TV-05` — `EoP Bonus Gate Block & Mid-Month Deferral` (`Rule E`, `[P1]`)
 
-Замкнутость после `eop_bonus` (центы): `206000 + 117250 + (24110 + 3729) + 0 + (44373 + 1118) + 6555 + 52828 + 84537 = 540500`.
+| Шаг | Вход (`cents` / статус) | Ожидаемый детерминированный выход |
+| :--- | :--- | :--- |
+| День 12 месяца (`STAGE_6_TESTING_EAC`) | Техническая сдача `FINAL_HANDOVER` проекта `TV05_PRJ` подписана в середине месяца | Технический акт закрыт немедленно; `eop_settlement_status` переходит `'NOT_ELIGIBLE' -> 'PENDING_MONTH_CLOSE'`; выплата `eop_bonus` внутри месяца = **`0`** |
+| Конец месяца (`payroll_runs` close) | `Actual Direct Labor = 131000` `>` `Planned (BWP + Motivation) = 128000`, при этом `Remaining Buffer = 8800 > 0` | Ворота `131000 <= 128000` **не пройдены** (`condition_met = FALSE`): **`eop_bonus = 0`**, весь остаток буфера **`+8800` центов** переносится в `7. Margin`, `eop_settlement_status = 'SETTLED'` |
+
+#### `TV-06` — `CLIENT_SUPPLIED & NEGATIVE_LINE_CONTRIBUTION Hard Block` (`[INV-08]` & `Rule G`, `[P1]`)
+
+| Подвектор | Вход (`cents` / `norm_minutes_tenths`) | Ожидаемый детерминированный выход |
+| :--- | :--- | :--- |
+| **`TV-06a`** (`CLIENT_SUPPLIED = TRUE`) | Позиция светильника поставки заказчика + связанная строка монтажа `FIELD_LABOR` на `300` `norm_minutes_tenths` | Строка `MATERIAL_SUPPLY` получает `client_price_cents = 0` и **`p0_cents = 0`** в `0. Materials`; строка `FIELD_LABOR` сохраняет полные **`300` `norm_minutes_tenths`** и штатно наполняет карманы `1..7` |
+| **`TV-06b`** (`NEGATIVE_LINE_CONTRIBUTION`) | Строка `FIELD_LABOR` с ценой `client_price_cents = 2000`, для которой обязательные карманы `1..5` требуют `P_1 + P_2 + P_3 + P_4 + P_5 = 2450` (`Rest = -450`) | Движок выпускает **`HARD_BLOCK` `NEGATIVE_LINE_CONTRIBUTION`**, блокирующий `DRAFT -> SENT` (и `DRAFT -> APPROVED`) до переоценки строки либо явного override `DIRECTOR` с обязательным `reason` (при override: `p6_cents = 0`, `p7_cents = -450`, сумма `2450 + 0 - 450 = 2000`) |
 
 ---
 
@@ -536,13 +612,15 @@ create type pocket_key as enum (
 -- Shared ENUM cost_class declared in 00_MASTER_CONTEXT §4.3
 -- Shared ENUM installation_stage declared in 00_MASTER_CONTEXT §4.3 (ключ изоляции 2. Motivation)
 -- Shared ENUM task_origin_kind declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM signal_severity declared in 00_MASTER_CONTEXT §4.3
 create type rules_status as enum ('DRAFT','ACTIVE','RETIRED');
 create type budget_status as enum ('PLANNED','ACTIVE','CLOSED');
+create type eop_settlement_status as enum ('NOT_ELIGIBLE','PENDING_MONTH_CLOSE','SETTLED');
 create type payroll_status as enum ('OPEN','CALCULATED','APPROVED','LOCKED','PAID');
 create type payroll_mode as enum ('SHADOW','LIVE');
 create type ledger_bucket as enum ('AVAILABLE','HELD','DEBT');
 create type ledger_tx_type as enum (
-  'BASE_ACCRUAL','PIECE_EXCESS_AVAILABLE','PIECE_EXCESS_HELD','HOLD_RELEASE',
+  'BASE_ACCRUAL','PIECE_EXCESS_AVAILABLE','PIECE_EXCESS_HELD','HOLD_RELEASE','ESCROW_RELEASE',
   'ZERO_DEFECT_BONUS','REWORK_DEDUCT','REWORK_FUNDING_CREDIT','BONUS_DEBT_OPEN',
   'BONUS_DEBT_RECOVERY','DEBT_WRITE_OFF','CALIBRATION_GRANT','OVERTIME_APPROVED',
   'EOP_BONUS','PAYOUT','ADJUSTMENT_APPROVED');
@@ -609,11 +687,12 @@ create trigger trg_rules_versions_immutable before update or delete on rules_ver
 create table project_budgets (
   id               uuid primary key default public.gen_uuid_v7(),
   organization_id  uuid not null references organizations(id),
-  project_id       uuid not null,                       -- projects(id), Node 1 (shared identity key)
+  project_id       uuid not null references public.projects(id),   -- shared identity key (Node 1)
   quote_version_id uuid not null,                       -- ссылка по значению, слепок [CTR-02]
   rules_version_id uuid not null references rules_versions(id) on delete restrict,
   revenue_cents    bigint not null check (revenue_cents >= 0),
   status           budget_status not null default 'PLANNED',
+  eop_settlement_status eop_settlement_status not null default 'NOT_ELIGIBLE',
   row_version      bigint not null default 1,
   created_at       timestamptz not null default now(),
   closed_at        timestamptz,
@@ -650,12 +729,15 @@ create table budget_line_allocations (
   p4_cents bigint not null default 0, p5_cents bigint not null default 0,
   p6_cents bigint not null default 0, p7_cents bigint not null default 0,
   client_supplied  boolean not null default false,
+  director_override_reason text,
   created_at       timestamptz not null default now(),
-  -- чистота карманов
+  -- чистота карманов и защита NEGATIVE_LINE_CONTRIBUTION [P1]
   check (cost_class <> 'ENGINEERING_SERVICE' or (p1_cents = 0 and p2_cents = 0)),
   check (cost_class <> 'MATERIAL_SUPPLY' or (p1_cents = 0 and p2_cents = 0 and p3_cents = 0 and p4_cents = 0 and p5_cents = 0)),
   check (cost_class <> 'FIELD_LABOR' or p0_cents = 0),
   check (not client_supplied or (cost_class <> 'MATERIAL_SUPPLY') or (p0_cents = 0 and client_price_cents = 0)),
+  check ((p1_cents + p2_cents + p3_cents + p4_cents + p5_cents <= client_price_cents)
+         or (p6_cents = 0 and length(btrim(coalesce(director_override_reason, ''))) > 0)),
   -- замкнутость строки
   check (p0_cents + p1_cents + p2_cents + p3_cents + p4_cents + p5_cents + p6_cents + p7_cents = client_price_cents),
   unique (budget_id, line_id)
@@ -689,7 +771,7 @@ $$;
 ### 11.4. Зарплата и леджер
 
 ```sql
--- @invariant [INV-05]
+-- @invariant [INV-05] — ежемесячные расчётные периоды (payroll_periods)
 create table payroll_runs (
   id               uuid primary key default public.gen_uuid_v7(),
   organization_id  uuid not null references organizations(id),
@@ -697,6 +779,7 @@ create table payroll_runs (
   mode             payroll_mode not null default 'SHADOW',
   status           payroll_status not null default 'OPEN',
   rules_version_id uuid not null references rules_versions(id) on delete restrict,
+  verification_cutoff_at timestamptz not null,         -- окно 2–3 рабочих дня после конца месяца до LOCKED (§3.5)
   approved_by      uuid references employees(id),
   approved_at      timestamptz,
   payout_date      date,
@@ -714,31 +797,40 @@ create table payroll_entries (
   base_worked_cents  bigint not null check (base_worked_cents >= 0),
   piece_cents        bigint not null check (piece_cents >= 0),
   excess_cents       bigint generated always as (greatest(piece_cents - base_worked_cents, 0)) stored,
-  gross_cents        bigint generated always as (greatest(piece_cents, base_worked_cents)) stored,
-  zero_defect_cents  bigint not null default 0,
-  overtime_cents     bigint not null default 0,
-  released_hold_cents bigint not null default 0,
-  rework_deduct_cents bigint not null default 0,
-  debt_recovery_cents bigint not null default 0,
-  payable_cents      bigint not null,
-  employer_burden_cents bigint not null,
+  base_topup_cents   bigint generated always as (greatest(base_worked_cents - piece_cents, 0)) stored,
+  held_excess_cents  bigint not null default 0 check (held_excess_cents >= 0),
+  avail_excess_cents bigint not null default 0 check (avail_excess_cents >= 0),
+  zero_defect_cents  bigint not null default 0 check (zero_defect_cents >= 0),
+  overtime_cents     bigint not null default 0 check (overtime_cents >= 0),
+  escrow_release_cents bigint not null default 0 check (escrow_release_cents >= 0),   -- ESCROW_RELEASE прошлых месяцев m' < m
+  eop_bonus_cents    bigint not null default 0 check (eop_bonus_cents >= 0),
+  deferred_piece_net_cents bigint not null default 0 check (deferred_piece_net_cents >= 0),
+  prior_base_topup_offset_cents bigint not null default 0 check (prior_base_topup_offset_cents >= 0),
+  rework_deduct_cents bigint not null default 0 check (rework_deduct_cents >= 0),
+  gross_before_debt_cents bigint not null check (gross_before_debt_cents >= 0),
+  debt_recovery_cents bigint not null default 0 check (debt_recovery_cents >= 0),
+  payable_cents      bigint not null,                  -- slip_taxable_gross_cents (Slip-First)
+  employer_burden_cents bigint not null check (employer_burden_cents >= 0),
   unique (payroll_run_id, employee_id),
-  -- база неприкосновенна: выплата не меньше базы
+  check (payable_cents = gross_before_debt_cents - debt_recovery_cents),
+  -- база неприкосновенна [P0 / INV-05]: выплата не меньше базы за отработанные часы
   check (payable_cents >= base_worked_cents)
 );
 
-create table payroll_entry_tasks (                      -- разбор P_piece по задачам
+create table payroll_entry_tasks (                      -- разбор P_piece и отложенных задач NEED_INSPECTION
   id               uuid primary key default public.gen_uuid_v7(),
   organization_id  uuid not null references organizations(id),
   payroll_entry_id uuid not null references payroll_entries(id),
   task_id          uuid not null,
-  project_id       uuid not null,
+  project_id       uuid not null references public.projects(id),
   stage            installation_stage not null,
   task_origin_kind task_origin_kind not null,
   accepted_norm_minutes_tenths integer not null,
   split_bps        integer not null check (split_bps between 1 and 10000),
-  conditions_bps   integer not null default 10000 check (conditions_bps > 0),
+  conditions_bps   integer not null check (conditions_bps > 0),
   piece_cents      bigint not null,
+  deferred_from_period text,
+  prior_base_topup_offset_cents bigint not null default 0 check (prior_base_topup_offset_cents >= 0),
   excess_share_cents bigint not null default 0,
   held_cents       bigint not null default 0
 );
@@ -780,11 +872,12 @@ create table bonus_debt_ledger (
   id               uuid primary key default public.gen_uuid_v7(),
   organization_id  uuid not null references organizations(id),
   employee_id      uuid not null references employees(id),
+  origin_project_id uuid not null references public.projects(id),   -- суброгация 3. Buffer / AWP [P1] (§5.2)
   opened_period    text not null,
   opening_cents    bigint not null check (opening_cents > 0),
   recovered_cents  bigint not null default 0 check (recovered_cents >= 0),
   written_off_cents bigint not null default 0 check (written_off_cents >= 0),
-  recovery_cap_bps integer not null default 5000 check (recovery_cap_bps between 0 and 5000),
+  recovery_cap_bps integer not null check (recovery_cap_bps between 0 and 10000),  -- из Rules Engine (5000 активный; 10000 увольнение)
   status           text not null default 'OPEN' check (status in ('OPEN','CLEARED','WRITTEN_OFF')),
   written_off_to_budget uuid references project_budgets(id),   -- 3. Buffer / AWP, unrecovered_loss
   created_at       timestamptz not null default now(),
@@ -815,7 +908,7 @@ create table rework_cost_entries (
   fault_employee_id    uuid references employees(id),
   assignee_employee_id uuid references employees(id),
   w_rework_minutes_tenths integer not null check (w_rework_minutes_tenths >= 0),
-  conditions_bps   integer not null default 10000,
+  conditions_bps   integer not null check (conditions_bps > 0),
   c_rework_cents   bigint not null check (c_rework_cents >= 0),
   deducted_cents   bigint not null default 0 check (deducted_cents >= 0),
   debt_opened_cents bigint not null default 0 check (debt_opened_cents >= 0),
@@ -890,6 +983,8 @@ create table eop_bonus_runs (
   id               uuid primary key default public.gen_uuid_v7(),
   organization_id  uuid not null references organizations(id),
   budget_id        uuid not null references project_budgets(id),
+  payroll_run_id   uuid references payroll_runs(id),
+  eop_settlement_status eop_settlement_status not null default 'PENDING_MONTH_CLOSE',
   actual_direct_labor_cents bigint not null,
   planned_bwp_motivation_cents bigint not null,
   buffer_remaining_cents bigint not null,
@@ -903,7 +998,7 @@ create table eop_bonus_runs (
   decided_at       timestamptz,
   reason           text,
   check (not condition_met or buffer_remaining_cents > 0),
-  check (pool_cents = wages_cents + burden_cents)
+  check (wages_cents + burden_cents <= pool_cents)
 );
 
 -- @invariant [INV-06]
@@ -1002,7 +1097,8 @@ create policy comp_director on bonus_debt_ledger for all to authenticated
 ```sql
 create view payslip_self with (security_invoker = true) as
   select e.payroll_run_id, r.period_key, e.employee_id, e.worked_minutes,
-         e.base_worked_cents, e.piece_cents, e.gross_cents, e.payable_cents
+         e.base_worked_cents, e.piece_cents, e.escrow_release_cents,
+         e.gross_before_debt_cents, e.debt_recovery_cents, e.payable_cents
     from payroll_entries e join payroll_runs r on r.id = e.payroll_run_id
    where e.employee_id = auth.uid() and r.status in ('LOCKED','PAID');
 

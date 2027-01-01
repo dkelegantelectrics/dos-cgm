@@ -1118,7 +1118,7 @@ export interface ReworkAdvisorPanel {
 | `R2` ключ | `org/{org_id}/Projects/{project_code}_{project_slug}/Daily_Reports/{YYYY-MM-DD}/{HH-mm}_{task_key}_{employee_slug}_{NN}_{short8}.{ext}`; дата и время — `Europe/Nicosia`; `NN` — порядковый номер кадра задачи на устройстве; `short8` — последние `8` hex-знаков `media_id` (защита от коллизий между устройствами) |
 | Прочие префиксы | `org/{org_id}/xray/...` — документы `Node X-Ray`; голосовые заметки `VO` лежат в том же `Daily_Reports` с расширением `m4a` |
 | `Synology Cloud Sync` | Односторонняя синхронизация префикса `org/{org_id}/` в корень общей папки `/DOS_CGM/`; обратной записи нет |
-| Путь `NAS` | `/DOS_CGM/Projects/{project_code}_{project_slug}/Daily_Reports/{YYYY-MM-DD}/{HH-mm}_{task_key}_{employee_slug}_{NN}_{short8}.{ext}`, пример: `/DOS_CGM/Projects/PRJ-308_Sosnoviy/Daily_Reports/2026-10-05/17-35_EST-101_Maksim_01_7f3a9c2e.jpg` |
+| Путь `NAS` | `/DOS_CGM/Projects/{project_code}_{project_slug}/Daily_Reports/{YYYY-MM-DD}/{HH-mm}_{task_key}_{employee_slug}_{NN}_{short8}.{ext}`, пример: `/DOS_CGM/Projects/TV01_PRJ_Villa/Daily_Reports/2026-10-05/17-35_EST-101_EMP-EM-1_01_7f3a9c2e.jpg` |
 | Источник правды хэша | `task_media_assets.sha256_checksum`, вычисленный на устройстве |
 
 ### 17.5. FSM медиа `task_media_assets.state` и локальные состояния
