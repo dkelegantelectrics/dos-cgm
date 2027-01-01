@@ -1,0 +1,12 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "./test",
+    "outDir": "./dist-test",
+    "types": ["node"]
+  },
+  "references": [
+    { "path": "." }
+  ],
+  "include": ["test/**/*.ts"]
+}

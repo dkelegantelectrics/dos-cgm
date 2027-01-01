@@ -2,7 +2,9 @@
   "files": [],
   "references": [
     { "path": "./packages/snapshots" },
+    { "path": "./packages/snapshots/tsconfig.test.json" },
     { "path": "./packages/engine" },
+    { "path": "./packages/engine/tsconfig.test.json" },
     { "path": "./packages/db-tests" }
   ]
 }

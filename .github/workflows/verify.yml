@@ -8,7 +8,7 @@ on:
 
 jobs:
   verify:
-    name: Static Gates, Typecheck & PGlite SQL Suite
+    name: Static Gates, Unit, Snapshots & PGlite SQL Suite
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -29,5 +29,20 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run full verification gate
-        run: npm run verify
+      - name: Gate 1 — Typecheck
+        run: npm run typecheck
+
+      - name: Gate 2 — Lint Deterministic
+        run: npm run lint:deterministic
+
+      - name: Gate 3 — Unit & Property Tests (@dos-cgm/engine)
+        run: npm run test:unit
+
+      - name: Gate 4 — Snapshot Contracts (@dos-cgm/snapshots)
+        run: npm run test:snapshots
+
+      - name: Gate 5 — Static Gates (Zero-Legacy, Doc-Schema, SQL-Static, Arch-Lint)
+        run: npm run verify:static
+
+      - name: Gate 6 — PGlite SQL / RLS / Freeze Suite
+        run: npm run test:sql
