@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DOS:CGM Stage 0.2 — Canonical Markdown DDL, ENUM, FK & Glossary Consistency Gate.
+DOS:CGM Stage 0.3 — Canonical Markdown DDL, ENUM, FK & Glossary Consistency Gate.
 Scans docs/architecture/00..05_*.md sql blocks to verify single-home CREATE TYPE /
 CREATE TABLE declarations, cross-check foreign keys, and enforce shared stage/role/signal enums.
 """
@@ -89,8 +89,24 @@ def main() -> int:
                 cols = [c.strip().lower() for c in fk.group(2).split(",") if c.strip()]
                 fks.append((doc.name, tbl, target_tbl, cols))
 
-    if "floor_calibrations" not in tables_seen:
-        errors.append("Missing CREATE TABLE floor_calibrations in Node 1 DDL.")
+    for required_tbl in [
+        "floor_calibrations",
+        "task_handover_pacts",
+        "project_friction_events",
+        "claim_candidates",
+        "shadow_run_observations",
+        "roughin_basket_benchmarks",
+    ]:
+        if required_tbl not in tables_seen:
+            errors.append(f"Missing CREATE TABLE '{required_tbl}' in canonical architecture DDL.")
+
+    for required_type in [
+        "norm_maturity_status",
+        "employee_trust_level",
+        "project_stand_down_status",
+    ]:
+        if required_type not in types_seen:
+            errors.append(f"Missing shared CREATE TYPE '{required_type}' in 00_MASTER_CONTEXT §4.3.")
 
     for doc_name, src_tbl, target_tbl, cols in fks:
         if target_tbl not in tables_seen and target_tbl not in {"users"}:
@@ -129,6 +145,26 @@ def main() -> int:
             "eop_settlement_status",
             "prior_base_topup_offset_cents",
             "verification_cutoff_at",
+            "STAND_DOWN_ACTIVE",
+            "OFFLINE_SYNC_STALE",
+            "SHADOW_RUN",
+            "LIVE_VALIDATED",
+            "HIGH_TRUST_BENCHMARK",
+            "SHADOW_RUN_TRUST_REQUIRED",
+            "PRE_COVER_CONTINUITY_IR",
+            "PRE_COVER_CONDUIT_ROPE_AND_CAPS",
+            "draw_rope_left_in_place",
+            "TRUST_FAST_TRACK",
+            "INCOMING_INSPECTION_WINDOW",
+            "BYOD_PERSONAL_PWA",
+            "BORROWED_DEVICE_SESSION",
+            "BENCH_DRAWING_VIEWER",
+            "pending_photo_context",
+            "CAPTURE_FRESH_VERIFIED",
+            "LATE_GALLERY_UPLOAD",
+            "CLAIM_CANDIDATE",
+            "WARRANTY_DLP",
+            "ROUGHIN_BASKET_DRIFT_ALERT",
         ]:
             if required_key not in g_txt:
                 errors.append(f"[00_GLOSSARY_CODE_KEYS.md] Missing canonical key '{required_key}'.")

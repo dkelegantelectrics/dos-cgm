@@ -294,7 +294,7 @@ describe('quote_versions: RLS и Freeze', () => {
 | :--- | :--- | :--- |
 | `typecheck` | Строгий `tsc --noEmit`; запрет `any` в расчётных пакетах | `TypeScript` |
 | `lint-deterministic` | Запрет `parseFloat`, `toFixed`, `Math.round` над деньгами, `number` в `*_cents`, `*_bps`, `norm_minutes_tenths` (`[INV-01]`) | `ESLint` (правила проекта) |
-| `unit` | Чистое ядро: граф, правило остатка, `0 + 7` карманов, леджер `Node 3`, векторы `TV-01..TV-06` (`03` §10) и законы сохранения центов на `fast-check` (включая Anti-Anchoring `RULES_PARAMETER_MISSING` без `.default()`) | `Vitest` + `fast-check` |
+| `unit` | Чистое ядро: граф, правило остатка, `0 + 7` карманов, леджер `Node 3`, изолированный контур `SHADOW_RUN`, единый потолок `5000 bps` `AVAILABLE`-cap (активный и увольнение), векторы `TV-01..TV-07` (`03` §10) и законы сохранения центов на `fast-check` (включая Anti-Anchoring `RULES_PARAMETER_MISSING` без `.default()`) | `Vitest` + `fast-check` |
 | `sql` | `0001_initial_schema.sql` на `pglite`: `RLS` под `authenticated`, kill-switch, `Freeze`, `< 15s` | `Vitest` + `pglite` |
 | `sql-static` | `*_cents` только `bigint`; у каждой таблицы `organization_id`, `gen_uuid_v7()`, `ENABLE` + `FORCE ROW LEVEL SECURITY` | скрипт проверки миграции |
 | `arch-lint` | Границы вкладок и узлов; обратные теги (§4) | `scripts/arch-lint` |
@@ -368,7 +368,7 @@ Context:     00_MASTER_CONTEXT.md [INV-03]; 01_ENGINEERING_AND_QUOTING.md (quote
 | Шаг | Условие входа | Условие выхода |
 | :--- | :--- | :--- |
 | `SQL` | Спецификация узла в `L1` | Тесты `RLS`/`Freeze` зелёные под `authenticated` |
-| `Engine` | `SQL` принят | Эталонные векторы `TV-01..TV-06` и `fast-check` законы сохранения центов зелёные (`0 + 7` замкнутость, `Largest Remainder`, `Slip-First` `0`-цент сверка, изоляция `ESCROW_RELEASE`, потолки `5000 / 10000 bps` только из `AVAILABLE`); нулевые `float`/`numeric` и нулевые `.default()` ставок |
+| `Engine` | `SQL` принят | Эталонные векторы `TV-01..TV-07` и `fast-check` законы сохранения центов зелёные (`0 + 7` замкнутость, `Largest Remainder`, `Slip-First` `0`-цент сверка, изоляция `ESCROW_RELEASE` и неканнибализирующий контур `SHADOW_RUN`, единый потолок `5000 bps` строго из `AVAILABLE` для активных и увольняемых); нулевые `float`/`numeric` и нулевые `.default()` ставок |
 | `Locked Tests` | `Engine` принят | Список в `SESSION_HANDOFF.md`; изменения только по решению человека |
 | `Preview-First UI` | `Locked Tests` зелёные | Экран открыт на `localhost:5173`, осмотрен человеком, затем автоматические проверки `lint-ui` |
 
@@ -450,7 +450,7 @@ Preview-First: агент поднимает dev-сервер на `localhost:51
 6. `[INV-06]`: ИИ-результаты, применяемые без `PENDING_APPROVAL`; GPS вне `ON_SHIFT`.
 7. `[INV-07]`: импорты между вкладками, обход `ResourceClaim`.
 8. `[INV-08]`: строки без `cost_class` или направляющие стоимость в неверный карман.
-9. `[INV-09]`: сырые цвета в `.tsx`, выбор из галереи, камера не `720p`.
+9. `[INV-09]`: сырые цвета в `.tsx`, утечка `*_cents` / `€` на рабочие вкладки или обход 1-тап шторки `•••• €` в `Мои начисления` (`My Pay`), обход конвейера нативной камеры `2048–2560 px` (`0.5x`) / порога `MIN_PHOTO_RESOLUTION_FLOOR` (`1280x720`) / проверки `CAPTURE_FRESH_VERIFIED` против `LATE_GALLERY_UPLOAD` или очистки блоба из `IndexedDB` после `r2_uploaded_at`.
 10. Тихие пути: `catch {}`, `.catch(() => undefined)`, `ON CONFLICT DO NOTHING` без учёта, пустые `else`.
 
 ---
@@ -460,12 +460,12 @@ Preview-First: агент поднимает dev-сервер на `localhost:51
 | Stage | Название | Содержание | Критерии выхода |
 | :--- | :--- | :--- | :--- |
 | `0` | Clean Docs & Repo Bootstrap | Этот комплект: `L0`, `01`..`05`, `DESIGN.md`, `WORKFLOW.md`, `AGENTS.md`, `SESSION_HANDOFF.md`, скрипт `verify-zero-legacy.sh`, каркас `GitHub Actions` | `Zero-Legacy Grep = 0 matches`; все ссылки `[INV-nn]`, `[CTR-nn]`, `code_key` разрешаются; каждый факт в одном доме; `docs-links` зелёный; репозиторий собирается пустым каркасом |
-| `1` | Schema `0001` + Pure Graph / 7-Pocket Engine | `0001_initial_schema.sql` (все таблицы реестра владения, `RLS`, `Freeze`, kill-switch); чистое ядро графа (`Unified Graph Solver`) и движок 7 карманов на `BigInt`; `Rules Engine` (без зашитых ставок) | Gates `sql`, `sql-static`, `unit`, `arch-lint` зелёные; `SQL`-пакет `< 15s`; векторы `TV-01..TV-06` и `fast-check` законы сохранения карманов и остатка центов; обратные теги для `[INV-01]`..`[INV-09]`; красная команда без `S1` |
-| `2` | Node 1 Web (`Office Dense`) | Каталог, 6 вкладок доменов, редактор плана, смета, КП, `Explain Calculation`, `Shift+P`, `Saved Presets`, `cy_bs7671.ts` viewer; печать `A4` | Gate `lint-ui` зелёный; экраны осмотрены на `localhost:5173`; клиентское КП без утечек (тест `zero leak`); расчёт двухэтажного дома `60–105 min` воспроизводим; `[CTR-01]`..`[CTR-03]` производитель реализован; Wave 1 готова (§15) |
-| `3` | Node 2 Field PWA | `Field Rugged`, офлайн-очередь, `dod_checklist`, QA, камера `720p`, `TUS` -> `R2` -> `NAS`, VO, переделки | Офлайн-сценарии синхронизации зелёные; ноль `€` в `WORKER_VIEW`; контраст `>= 7:1`, цели `>= 48–52px`; `[CTR-04]`, `[CTR-05]` реализованы; Wave 2 готова |
-| `4` | Node 3 payroll `SHADOW -> LIVE` | Движок зарплат Кипра, `7-Pocket Ledger`, `ledger_transactions`, `bonus_debt` (`origin_project_id`), `verification_cutoff_at`, ИТР, аналитика | Векторы `TV-01..TV-06` и `fast-check` законы сохранения (`Accrual-Period Isolation`, `Slip-First`, `5000 / 10000 bps` `AVAILABLE`-cap, `eop_settlement_status`); одна выплата в месяц; `[INV-05]` в SQL и тестах; режим `SHADOW` развёрнут и сверяется; красная команда без `S1` по `[INV-04]`/`[INV-05]`/`[INV-06]` |
-| `5` | Node 4 exports | `SparkReceipt`, аллокации, `Price Drift`, счета клиентам `40/40/20`, `НДС`, экспорт `QuickBooks` / `CyBooks` | Экспортные пакеты детерминированы и воспроизводимы; `[CTR-03]`, `[CTR-06]` реализованы; сверка с бухгалтером `ACCOUNTANT` на тестовом периоде |
-| `6` | Node 5 + hardening / cutover | `employees`, допуски, лицензии, табель `ON_SHIFT`, активы и приборы; усиление: нагрузочные проверки, резервные копии, красная команда по всей системе, волны запуска | `[CTR-07]` реализован; все `[INV-01]`..`[INV-09]` покрыты тегами и тестами; полный проход красной команды без `S1`/`S2`; Wave 3 и Wave 4 выполнены по условиям §15 |
+| `1` | Schema `0001` + Pure Graph / 7-Pocket Engine | `0001_initial_schema.sql` (все таблицы реестра владения, `RLS`, `Freeze`, kill-switch); чистое ядро графа (`Unified Graph Solver`) и движок 7 карманов на `BigInt`; `Rules Engine` (без зашитых ставок) | Gates `sql`, `sql-static`, `unit`, `arch-lint` зелёные; `SQL`-пакет `< 15s`; векторы `TV-01..TV-07` и `fast-check` законы сохранения карманов и остатка центов; обратные теги для `[INV-01]`..`[INV-09]`; красная команда без `S1` |
+| `2` | Node 1 Web (`Office Dense`) | Каталог (`norm_maturity_status`), 6 вкладок доменов, редактор плана, смета, КП, `Explain Calculation`, `Shift+P`, `Saved Presets`, `cy_bs7671.ts` viewer; печать `A4` | Gate `lint-ui` зелёный; экраны осмотрены на `localhost:5173`; клиентское КП без утечек (тест `zero leak`); расчёт двухэтажного дома `60–105 min` воспроизводим; `[CTR-01]`..`[CTR-03]` производитель реализован; Wave 1 готова (§15) |
+| `3` | Node 2 BYOD Field Web PWA | Кроссплатформенное `BYOD Mobile Web PWA` (`Android Chrome` и `iOS Safari`, режимы `field_session_mode`), `Field Rugged`, офлайн-очередь, `dod_checklist`, предзаливочный водораздел `First Fix` со шнуром `draw_rope_left_in_place`, нативная камера `2048–2560 px` (`0.5x`) с 4 защитами, `TUS` -> `R2` (с очисткой блоба из `IndexedDB`) -> `NAS`, двусторонняя передача участков `task_handover_pacts`, фильтр помех `project_friction_events -> claim_candidates` (`VO / EOT`) | Офлайн-сценарии синхронизации зелёные; ноль `€` на рабочих вкладках + 1-тап шторка `•••• €` в `My Pay` (`BYOD_PERSONAL_PWA`); контраст `>= 7:1`, цели `>= 48–52px`; `[CTR-04]`, `[CTR-05]` реализованы; Wave 2 готова |
+| `4` | Node 3 payroll `SHADOW -> LIVE` | Движок зарплат Кипра, `7-Pocket Ledger`, неканнибализирующий контур `SHADOW_RUN` (`shadow_run_observations`), предохранитель `STAND_DOWN` (`P0 <-> P1`), `ledger_transactions`, переходящий остаток `bonus_debt` (`origin_project_id`, единый потолок `5000 bps`), `WARRANTY_DLP` -> `7. Margin`, `verification_cutoff_at`, ИТР, аналитика | Векторы `TV-01..TV-07` и `fast-check` законы сохранения (`Accrual-Period Isolation`, `SHADOW_RUN` isolation, `Slip-First`, единый `5000 bps` `AVAILABLE`-cap, `eop_settlement_status`); одна выплата в месяц; `[INV-05]` в SQL и тестах; режим `SHADOW` развёрнут и сверяется; красная команда без `S1` по `[INV-04]`/`[INV-05]`/`[INV-06]` |
+| `5` | Node 4 exports | `SparkReceipt`, аллокации (включая `WARRANTY_DLP`), `Price Drift`, контроль черновой корзины объекта `roughin_basket_ratio_bps` (`ROUGHIN_BASKET_DRIFT_ALERT`), счета клиентам `40/40/20`, `НДС`, чистый статутный экспорт `QuickBooks` / `CyBooks` | Экспортные пакеты детерминированы и воспроизводимы; `[CTR-03]`, `[CTR-06]` реализованы; сверка с бухгалтером `ACCOUNTANT` на тестовом периоде |
+| `6` | Node 5 + hardening / cutover | `employees` (`trust_level`, `HIGH_TRUST_BENCHMARK`, `SHADOW_RUN_TRUST_REQUIRED`), допуски, лицензии, табель `ON_SHIFT` (с защитой `STAND_DOWN_ACTIVE`), эскалация (без часов `SHADOW_RUN`), активы и приборы; усиление: нагрузочные проверки, резервные копии, красная команда по всей системе, волны запуска | `[CTR-07]` реализован; все `[INV-01]`..`[INV-09]` покрыты тегами и тестами; полный проход красной команды без `S1`/`S2`; Wave 3 и Wave 4 выполнены по условиям §15 |
 
 Правило переходов: Stage закрывается, когда выполнены критерии выхода, красная команда проведена, `Open Punchlist` не содержит `S1`, `SESSION_HANDOFF.md` обновлён и принято решение человека.
 
@@ -513,7 +513,9 @@ Preview-First: агент поднимает dev-сервер на `localhost:51
 | Смета без PDF-плана | Смета строится на откалиброванном плане этажа |
 | ИИ в ценообразовании, трассировке, бонусах | Запрещено `[INV-06]` |
 | Складской учёт остатков в фургонах | Закупки распределяются по проектам и накладным (`Node 4`) |
-| Выбор фото из галереи | `gallery_upload_allowed = FALSE` (`[INV-09]`) |
+| Загрузка старых/произвольных фото из галереи | Разрешены только мгновенная съёмка нативной камерой (`2048–2560 px`, `0.5x`) и подвальный свежий кадр смены в окне `fresh_gallery_window_minutes` (`CAPTURE_FRESH_VERIFIED`); старые кадры `LATE_GALLERY_UPLOAD` блокируются на точках невозврата (`[INV-09]`) |
+| Поэтапные поштучные BOM-блокировки на стройке | Применяется контроль нормализованной черновой корзины по проекту целиком (`roughin_basket_ratio_bps`, `Node 4` §5.6) |
+| 12-месячный проектный карман гарантийных удержаний | Гарантийные выезды `WARRANTY_DLP` списываются напрямую на текущий корпоративный `7. Margin` с аналитической меткой `POST_PROJECT_WARRANTY_COST` |
 | Тёмная тема в `Field Rugged` | Дневной контраст (`DESIGN.md`) |
 
 ### 16.3. Отложенное (`Parked`) и триггеры
@@ -521,7 +523,7 @@ Preview-First: агент поднимает dev-сервер на `localhost:51
 | Пункт | Триггер пересмотра |
 | :--- | :--- |
 | Второй тенант-организация и выбор организации в интерфейсе | Подписан договор со второй организацией |
-| Нативное приложение для `iOS` | Парк корпоративных телефонов содержит `>= 3` устройства `iOS` |
+| Отдельные нативные оболочки магазинов приложений (`App Store` / `Google Play`) | Кроссплатформенное `BYOD Mobile Web PWA` (`Android Chrome` и `iOS Safari`) перестаёт покрывать требования нового полевого сценария |
 | Одновременное совместное редактирование сметы | `> 2` сметчика регулярно правят один проект одновременно |
 | Партиционирование `ledger_transactions` | Таблица превышает `10,000,000` строк или `SQL`-пакет теряет бюджет `15s` из-за объёма |
 | Автоматический импорт каталога поставщиков | Ручное обновление цен занимает `> 4` часов в месяц |

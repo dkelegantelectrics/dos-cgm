@@ -173,7 +173,7 @@
 | # | Правило |
 | :--- | :--- |
 | 1 | Каждая строка накладной разносится на **одну или более** долей (`split_no = 1..n`, без пропусков). |
-| 2 | Доля имеет `alloc_kind`: `PROJECT_MATERIAL` (`project_id` обязателен, карман `0. Materials`) или `COMPANY_EXPENSE` (`expense_category` обязательна, `project_id` запрещён, карман `6. Company Expenses`). |
+| 2 | Доля имеет `alloc_kind`: `PROJECT_MATERIAL` (`project_id` обязателен, карман `0. Materials`), `COMPANY_EXPENSE` (`expense_category` обязательна, `project_id` запрещён, карман `6. Company Expenses`) или `WARRANTY_DLP` (`origin_project_id` обязателен только для read-only аналитики `P5` `POST_PROJECT_WARRANTY_COST`, прямое списание на корпоративный код гарантии кармана `7. Margin` без мутации закрытых проектов `[INV-03]`). |
 | 3 | Допустимые `expense_category`: `FUEL_VEHICLES`, `TOOLS_CONSUMABLES`, `OFFICE_SOFTWARE`, `RENT_UTILITIES`, `ACCOUNTING_SERVICES`, `PRESALES_OVERHEAD`, `OTHER_OVERHEAD`. |
 | 4 | **Закрытие в центах:** $\sum_{k} \text{amount\_cents}_k = \text{cost\_basis\_cents}$ строки — точное равенство, со знаком. |
 | 5 | **Знак:** все доли строки имеют знак строки. Для `INVOICE` — положительные, для `CREDIT_NOTE` — отрицательные; нулевая доля запрещена. |
@@ -185,7 +185,7 @@
 
 ### 4.2. Эффект на карманы `Node 3`
 
-`PROJECT_MATERIAL` с положительной суммой увеличивает фактический расход `0. Materials` проекта; с отрицательной (`CREDIT_NOTE`) — уменьшает. Сумма передаётся `Node 3` исходящим слепком `[CTR-06]` (`purchases[].kind`, `project_id`, `amount_cents`, `vat_code`). `COMPANY_EXPENSE` попадает в факт `6. Company Expenses` без привязки к проекту.
+`PROJECT_MATERIAL` с положительной суммой увеличивает фактический расход `0. Materials` проекта; с отрицательной (`CREDIT_NOTE`) — уменьшает (дополнительно булев флаг `is_roughin_basket` помечает черновые материалы коробок, труб, лотков, кабелей и крепежа для объектного контроля корзины §5.6 без поэтапных BOM-блокировок). Сумма передаётся `Node 3` исходящим слепком `[CTR-06]` (`purchases[].kind`, `project_id`, `origin_project_id`, `is_roughin_basket`, `amount_cents`, `vat_code`). `COMPANY_EXPENSE` попадает в факт `6. Company Expenses` без привязки к проекту. `WARRANTY_DLP` направляется напрямую в корпоративный гарантийный расход `7. Margin` текущего периода (`POCKET_7_MARGIN`) без заморозки 12-месячного проектного кармана удержаний.
 
 ### 4.3. Правило остатка (правило последней доли)
 
@@ -207,7 +207,7 @@
 
 ```ts
 // @contract [CTR-06]  (BigInt only: [INV-01])
-export type AllocKind = 'PROJECT_MATERIAL' | 'COMPANY_EXPENSE';
+export type AllocKind = 'PROJECT_MATERIAL' | 'COMPANY_EXPENSE' | 'WARRANTY_DLP';
 export type ExpenseCategory =
   | 'FUEL_VEHICLES' | 'TOOLS_CONSUMABLES' | 'OFFICE_SOFTWARE' | 'RENT_UTILITIES'
   | 'ACCOUNTING_SERVICES' | 'PRESALES_OVERHEAD' | 'OTHER_OVERHEAD';
@@ -247,6 +247,8 @@ export interface SplitInput {
   splitNo: number;
   kind: AllocKind;
   projectId: string | null;
+  originProjectId?: string | null;  // обязателен для WARRANTY_DLP (read-only P5 POST_PROJECT_WARRANTY_COST)
+  isRoughinBasket?: boolean;
   expenseCategory: ExpenseCategory | null;
   amountCents: bigint;
 }
@@ -282,11 +284,14 @@ export function validateSplitAllocation(
         v.push({ code: 'CLIENT_SUPPLIED_NOT_ALLOCATABLE', splitNo: s.splitNo, detail: line.skuCode });
       if (line.correctsLineId && s.projectId)
         creditByProject.set(s.projectId, (creditByProject.get(s.projectId) ?? 0n) + (s.amountCents < 0n ? -s.amountCents : s.amountCents));
+    } else if (s.kind === 'WARRANTY_DLP') {
+      if (s.projectId) v.push({ code: 'PROJECT_FORBIDDEN_ON_EXPENSE', splitNo: s.splitNo, detail: 'use originProjectId for WARRANTY_DLP' });
+      if (!s.originProjectId) v.push({ code: 'PROJECT_REQUIRED', splitNo: s.splitNo, detail: 'origin_project_id missing on WARRANTY_DLP' });
     } else {
       if (s.projectId) v.push({ code: 'PROJECT_FORBIDDEN_ON_EXPENSE', splitNo: s.splitNo, detail: 'expense has project_id' });
       if (!s.expenseCategory) v.push({ code: 'EXPENSE_CATEGORY_REQUIRED', splitNo: s.splitNo, detail: 'category missing' });
     }
-    const target = `${s.kind}|${s.projectId ?? ''}|${s.expenseCategory ?? ''}`;
+    const target = `${s.kind}|${s.projectId ?? ''}|${s.originProjectId ?? ''}|${s.expenseCategory ?? ''}`;
     if (seen.has(target)) v.push({ code: 'DUPLICATE_TARGET', splitNo: s.splitNo, detail: target });
     seen.add(target);
     sum += s.amountCents;
@@ -374,6 +379,15 @@ export function isDriftAlert(driftBps: bigint, thresholdBps: bigint): boolean {
 - `quote_versions` и утверждённые `quote_lines` **никогда не меняются** `[INV-03]`; `Node 4` не пишет в таблицы `Node 1`.
 - Дрейф влияет на систему только двумя путями: (а) алерт в `DIRECTOR_VIEW` и поле `price_drift[]` исходящего `[CTR-06]` (`sku_code`, `price_drift_bps`), которое видит `Node 3`; (б) решение `DIRECTOR` обновить цену каталога в `Node 1` (ручная операция `catalog.%`), после чего новая цена действует **только на новые черновики**.
 - Алерт не блокирует ни накладную, ни выставление счетов клиентам.
+
+### 5.6. Нормализованная корзина черновых материалов по проекту целиком (`Whole-Project Rough-In Material Basket Control`, `#3.5`)
+
+Вместо хрупкого поэтапного поштучного BOM-блокирования на стройке (которое создаёт ложные остановки при покупке бухт кабеля и пачек гофры впрок на несколько этажей), `Node 4` контролирует расход черновых материалов (`is_roughin_basket = TRUE`: подрозетники, гофра, лотки, кабель/жилы, крепёж) **на уровне всего проекта** по нормализованному отношению фактических чеков `SparkReceipt` к расчётному ожиданию графа `Node 1` (`graph_expected_roughin_cents` из `[CTR-02]`):
+
+$$\text{roughin\_basket\_ratio\_bps} = \left\lfloor \frac{\text{actual\_sparkreceipt\_roughin\_cents} \times 10000}{\text{graph\_expected\_roughin\_cents}} \right\rfloor$$
+
+- Сравнение ведётся как относительно графового эталона (`10000 bps`), так и между сопоставимыми объектами-аналогами (**`Project A vs Project A1`** — `comparator_project_id` в `public.roughin_basket_benchmarks`).
+- Если отклонение `|roughin_basket_ratio_bps - coalesce(comparator_ratio_bps, 10000)|` превышает порог `roughin_basket_drift_threshold_bps` (`Rules Engine`), выпускается карточка `signal_severity = 'DECISION_SIGNAL'` с кодом **`ROUGHIN_BASKET_DRIFT_ALERT`** для разбора `DIRECTOR` и `ACCOUNTANT` (перерасход, пересортица или неучтённый перенос бухт между объектами), без остановки полевых смен.
 
 ---
 
@@ -805,9 +819,9 @@ journal_no,journal_date,period_key,line_no,account_code,debit,credit,currency,de
 | 12 | `project_code` | text | Только `PROJECT_MATERIAL` |
 | 13 | `vat_code` | enum | Код НДС строки закупки или пусто |
 
-**Журнал зарплат (`PAYROLL_ENTRY` — `Slip-First`).** Источник — входящая часть `[CTR-06]` (`payroll_journal[]`: `payroll_run_id`, `employee_id`, `gross_cents`, `employer_burden_cents`); период закрыт (`LOCKED` / `PAID` в `Node 3`). Суммы `gross_cents` (`slip_taxable_gross_cents`) и `employer_burden_cents` (`(slip_taxable_gross_cents * employer_burden_bps) / 10000n`, целочисленный `floor`) вычисляются в `Node 3` строго **`Slip-First`** по итоговому месячному расчётному листу сотрудника, поэтому экспорт в `CyBooks / QuickBooks` всегда сходится ровно в `0` центов без промежуточных строк расхождения округления между проектами (внутри `Node 3` доли `1. BWP`, `2. Motivation` и `4. Taxes` разносятся по проектам методом `Largest Remainder`, `03` §3.6). Для каждого сотрудника 4 строки: `Dr 7000` / `Cr 2100` на `gross_cents`, `Dr 7010` / `Cr 2110` на `employer_burden_cents`. Журнал сбалансирован: $\sum \text{debit} = \sum \text{credit}$ (проверяется `CHECK` на пакете). Что видит бухгалтер: **только** брутто и бремя работодателя по сотруднику и периоду. Ставки, нормы, часы, составляющие премий, `HELD`-остатки, `bonus_debt` и комп-профили в слепок и файл не попадают (`[INV-04]`); сотрудник идентифицируется `employee_id` (данные личности — в ведомости `finance.payroll.%`). Строки журнала зарплат читаются только при наличии прав `finance.cybooks.read` и `finance.payroll.read` (`ACCOUNTANT`; `DIRECTOR`).
+**Журнал зарплат (`PAYROLL_ENTRY` — `Slip-First` и чистые статутные строки `CyBooks / QuickBooks`).** Источник — входящая часть `[CTR-06]` (`payroll_journal[]`: `payroll_run_id`, `employee_id`, `guaranteed_hourly_pay_cents`, `net_approved_period_bonus_cents`, `gross_cents`, `employer_burden_cents`, где `gross_cents = guaranteed_hourly_pay_cents + net_approved_period_bonus_cents`); период закрыт (`LOCKED` / `PAID` в `Node 3`). Экспорт в `CyBooks / QuickBooks` выводит строго **чистые статутные начисления (`Guaranteed Hourly Pay` + `Net Approved Period Bonus`)** и взносы работодателя (`Employer statutory burden`) — без каких-либо карательных ярлыков, внутренних зачётов переделок, `HELD`-остатков или `bonus_debt`, которые прозрачно расшифрованы сотруднику только в его личной карточке `Мои начисления` (`My Pay`, `00_MASTER_CONTEXT.md` §1.3). Суммы `gross_cents` (`slip_taxable_gross_cents`) и `employer_burden_cents` (`(slip_taxable_gross_cents * employer_burden_bps) / 10000n`, целочисленный `floor`) вычисляются в `Node 3` строго **`Slip-First`** по итоговому месячному расчётному листу сотрудника, поэтому экспорт в `CyBooks / QuickBooks` всегда сходится ровно в `0` центов без промежуточных строк расхождения округления между проектами (внутри `Node 3` доли `1. BWP`, `2. Motivation` и `4. Taxes` разносятся по проектам методом `Largest Remainder`, `03` §3.6). Для каждого сотрудника с положительным бонусом формируются чистые статутные строки брутто (`Guaranteed Hourly Pay` и `Net Approved Period Bonus`, суммарно `Dr 7000` / `Cr 2100` на `gross_cents`) и `Dr 7010` / `Cr 2110` на `employer_burden_cents`. Журнал сбалансирован: $\sum \text{debit} = \sum \text{credit}$ (проверяется `CHECK` на пакете). Ставки, нормы, часы, `HELD`-остатки, `bonus_debt` и комп-профили в слепок и файл не попадают (`[INV-04]`); сотрудник идентифицируется `employee_id`. Строки журнала зарплат читаются только при наличии прав `finance.cybooks.read` и `finance.payroll.read` (`ACCOUNTANT`; `DIRECTOR`).
 
-**Журнал закупок (`PURCHASE_*`).** Источник — `ALLOCATED` накладные периода: по одной проводке на долю аллокации (`Dr 5000` для `PROJECT_MATERIAL`, `Dr 60xx` для `COMPANY_EXPENSE` по категории), `Dr 1400` на возвратный входной НДС, `Cr 2200` на `gross`. Для `ART_11B_REVERSE_CHARGE`: `Dr 1400` / `Cr 2300` на `reverse_charge_self_assessed_cents`. У `CREDIT_NOTE` стороны меняются местами, суммы остаются неотрицательными.
+**Журнал закупок (`PURCHASE_*`, включая `WARRANTY_DLP`).** Источник — `ALLOCATED` накладные периода: по одной проводке на долю аллокации (`Dr 5000` для `PROJECT_MATERIAL`, `Dr 60xx` для `COMPANY_EXPENSE` по категории, `Dr 7950` корпоративный код гарантии `7. Margin` для `WARRANTY_DLP` с аналитическим тегом `POST_PROJECT_WARRANTY_COST`), `Dr 1400` на возвратный входной НДС, `Cr 2200` на `gross`. Для `ART_11B_REVERSE_CHARGE`: `Dr 1400` / `Cr 2300` на `reverse_charge_self_assessed_cents`. У `CREDIT_NOTE` стороны меняются местами, суммы остаются неотрицательными.
 
 #### Пример журнала (`PAY-2026-10`, два сотрудника)
 
@@ -891,19 +905,20 @@ export function externalAccountingHash(formatId: string, rows: readonly ExportRo
 
 ## 11. PostgreSQL DDL `Node 4`
 
-Фрагмент входит в единую базовую миграцию `supabase/migrations/0001_initial_schema.sql`. Таблицы `Node 4`: `customers`, `suppliers`, `purchase_invoices`, `purchase_invoice_lines`, `purchase_allocations`, `supplier_price_baselines`, `price_drift_alerts`, `billing_plans`, `billing_milestones`, `sales_invoice_counters`, `sales_invoices`, `sales_invoice_lines`, `sales_invoice_payments`, `accounting_export_batches`, `accounting_export_lines`, `node4_snapshots` (`[CTR-03]`..`[CTR-06]`), `node4_audit_log`. Внешние ключи ведут только на `organizations`, `employees`, `projects` и внутри `Node 4`; ссылки на `rules_versions`, `payroll_runs`, задачи и ваучеры других узлов — `uuid` без `FOREIGN KEY`.
+Фрагмент входит в единую базовую миграцию `supabase/migrations/0001_initial_schema.sql`. Таблицы `Node 4`: `customers`, `suppliers`, `purchase_invoices`, `purchase_invoice_lines`, `purchase_allocations`, `supplier_price_baselines`, `price_drift_alerts`, `roughin_basket_benchmarks`, `billing_plans`, `billing_milestones`, `sales_invoice_counters`, `sales_invoices`, `sales_invoice_lines`, `sales_invoice_payments`, `accounting_export_batches`, `accounting_export_lines`, `node4_snapshots` (`[CTR-03]`..`[CTR-06]`), `node4_audit_log`. Внешние ключи ведут только на `organizations`, `employees`, `projects` и внутри `Node 4`; ссылки на `rules_versions`, `payroll_runs`, задачи и ваучеры других узлов — `uuid` без `FOREIGN KEY`.
 
 ### 11.1. Перечисления и вспомогательные функции
 
 ```sql
 -- @invariant [INV-01] [INV-03]
 -- Shared ENUM cy_vat_code declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM signal_severity declared in 00_MASTER_CONTEXT §4.3
 create type public.n4_customer_type     as enum ('INDIVIDUAL','BUSINESS');
 create type public.n4_payment_terms     as enum ('DUE_ON_RECEIPT','NET_15','NET_30','NET_60');
 create type public.n4_purchase_kind     as enum ('INVOICE','CREDIT_NOTE');
 create type public.n4_purchase_status   as enum ('INGESTED','PENDING_APPROVAL','APPROVED','ALLOCATED','POSTED','REJECTED','VOIDED');
 create type public.n4_ingestion_source  as enum ('SPARKRECEIPT_OCR','SPARKRECEIPT_CSV','MANUAL_ENTRY');
-create type public.n4_alloc_kind        as enum ('PROJECT_MATERIAL','COMPANY_EXPENSE');
+create type public.n4_alloc_kind        as enum ('PROJECT_MATERIAL','COMPANY_EXPENSE','WARRANTY_DLP');
 create type public.n4_expense_category  as enum ('FUEL_VEHICLES','TOOLS_CONSUMABLES','OFFICE_SOFTWARE','RENT_UTILITIES','ACCOUNTING_SERVICES','PRESALES_OVERHEAD','OTHER_OVERHEAD');
 create type public.n4_baseline_source   as enum ('LAST_APPROVED_PURCHASE','DIRECTOR_SET','DRIFT_ACCEPTED');
 create type public.n4_drift_status      as enum ('OPEN','ACKNOWLEDGED','BASELINE_ACCEPTED','DISMISSED');
@@ -1082,7 +1097,7 @@ create table public.purchase_invoice_lines (
   check (reverse_charge_self_assessed_cents = 0 or coalesce(vat_code = 'ART_11B_REVERSE_CHARGE', false))
 );
 
--- @invariant [INV-01] [INV-08]  (0. Materials / 6. Company Expenses)
+-- @invariant [INV-01] [INV-08]  (0. Materials / 6. Company Expenses / 7. Margin WARRANTY_DLP)
 create table public.purchase_allocations (
   id                        uuid primary key default public.gen_uuid_v7(),
   organization_id           uuid not null references public.organizations(id),
@@ -1091,20 +1106,29 @@ create table public.purchase_allocations (
   split_no                  integer not null check (split_no > 0),
   alloc_kind                public.n4_alloc_kind not null,
   project_id                uuid references public.projects(id),
+  origin_project_id         uuid references public.projects(id),         -- read-only аналитика POST_PROJECT_WARRANTY_COST для WARRANTY_DLP
+  is_roughin_basket         boolean not null default false,
   expense_category          public.n4_expense_category,
   amount_cents              bigint not null check (amount_cents <> 0),
   share_bps                 integer check (share_bps between 1 and 10000),
   pocket_code               text generated always as
-      (case alloc_kind when 'PROJECT_MATERIAL' then 'POCKET_0_MATERIALS' else 'POCKET_6_COMPANY_EXPENSES' end) stored,
+      (case alloc_kind
+         when 'PROJECT_MATERIAL' then 'POCKET_0_MATERIALS'
+         when 'WARRANTY_DLP'     then 'POCKET_7_MARGIN'
+         else 'POCKET_6_COMPANY_EXPENSES'
+       end) stored,
   created_by                uuid references public.employees(id),
   created_at                timestamptz not null default now(),
   row_version               bigint not null default 1,
   unique (purchase_invoice_line_id, split_no),
   check ((alloc_kind = 'PROJECT_MATERIAL') = (project_id is not null)),
+  check ((alloc_kind = 'WARRANTY_DLP')     = (origin_project_id is not null)),
   check ((alloc_kind = 'COMPANY_EXPENSE')  = (expense_category is not null))
 );
 create unique index ux_purchase_alloc_project on public.purchase_allocations (purchase_invoice_line_id, project_id)
   where alloc_kind = 'PROJECT_MATERIAL';
+create unique index ux_purchase_alloc_warranty on public.purchase_allocations (purchase_invoice_line_id, origin_project_id)
+  where alloc_kind = 'WARRANTY_DLP';
 create unique index ux_purchase_alloc_expense on public.purchase_allocations (purchase_invoice_line_id, expense_category)
   where alloc_kind = 'COMPANY_EXPENSE';
 
@@ -1149,6 +1173,32 @@ create table public.price_drift_alerts (
   check (status in ('OPEN','ACKNOWLEDGED')
       or (resolved_by is not null and resolved_at is not null and nullif(btrim(resolution_reason), '') is not null))
 );
+
+-- @invariant [INV-01] [INV-02] — контроль нормализованной черновой корзины всего проекта (Project A vs Project A1, §5.6)
+create table public.roughin_basket_benchmarks (
+  id                                uuid primary key default public.gen_uuid_v7(),
+  organization_id                   uuid not null references public.organizations(id),
+  project_id                        uuid not null references public.projects(id),
+  comparator_project_id             uuid references public.projects(id),
+  actual_sparkreceipt_roughin_cents bigint not null check (actual_sparkreceipt_roughin_cents >= 0),
+  graph_expected_roughin_cents      bigint not null check (graph_expected_roughin_cents > 0),
+  roughin_basket_ratio_bps          integer generated always as
+      (((actual_sparkreceipt_roughin_cents * 10000) / graph_expected_roughin_cents)::integer) stored,
+  comparator_ratio_bps              integer check (comparator_ratio_bps is null or comparator_ratio_bps > 0),
+  threshold_bps                     integer not null check (threshold_bps > 0),
+  rules_version_id                  uuid not null,
+  drift_alert_active                boolean not null default false,
+  severity                          public.signal_severity not null default 'SILENT_LEDGER_TAG',
+  status                            public.n4_drift_status not null default 'OPEN',
+  resolved_by                       uuid references public.employees(id),
+  resolved_at                       timestamptz,
+  resolution_reason                 text,
+  created_at                        timestamptz not null default now(),
+  row_version                       bigint not null default 1,
+  check (comparator_project_id is null or comparator_project_id <> project_id),
+  check (not drift_alert_active or severity = 'DECISION_SIGNAL')
+);
+create index ix_roughin_baskets_project on public.roughin_basket_benchmarks (organization_id, project_id, created_at desc);
 ```
 
 ### 11.4. Биллинг, счета клиентам, платежи
@@ -1662,6 +1712,7 @@ alter table public.purchase_invoice_lines    enable row level security;  alter t
 alter table public.purchase_allocations      enable row level security;  alter table public.purchase_allocations      force row level security;
 alter table public.supplier_price_baselines  enable row level security;  alter table public.supplier_price_baselines  force row level security;
 alter table public.price_drift_alerts        enable row level security;  alter table public.price_drift_alerts        force row level security;
+alter table public.roughin_basket_benchmarks enable row level security;  alter table public.roughin_basket_benchmarks force row level security;
 alter table public.billing_plans             enable row level security;  alter table public.billing_plans             force row level security;
 alter table public.billing_milestones        enable row level security;  alter table public.billing_milestones        force row level security;
 alter table public.sales_invoice_counters    enable row level security;  alter table public.sales_invoice_counters    force row level security;
@@ -1700,6 +1751,11 @@ create policy supplier_price_baselines_insert on public.supplier_price_baselines
 create policy price_drift_alerts_select on public.price_drift_alerts for select to authenticated
   using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.read'));
 create policy price_drift_alerts_write on public.price_drift_alerts for all to authenticated
+  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'))
+  with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'));
+create policy roughin_basket_benchmarks_select on public.roughin_basket_benchmarks for select to authenticated
+  using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.read'));
+create policy roughin_basket_benchmarks_write on public.roughin_basket_benchmarks for all to authenticated
   using (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'))
   with check (organization_id = (auth.jwt() ->> 'organization_id')::uuid and auth_guard.session_is_live() and auth_guard.has_perm('procurement.write'));
 
@@ -1899,6 +1955,7 @@ select 'INPUT'::text, p.organization_id, p.period_key, coalesce(l.vat_code::text
 | `purchase_allocations` | `procurement.%` | — | — | — | — | — | — | — | `W` | `W` |
 | `supplier_price_baselines` | `procurement.%` | — | — | — | — | — | — | — | `W` (insert) | `W` (insert) |
 | `price_drift_alerts` | `procurement.%` | — | — | — | — | — | — | — | `W` (решение) | `W` (`ACKNOWLEDGED`) |
+| `roughin_basket_benchmarks` | `procurement.%` | — | — | — | — | — | — | — | `W` (решение) | `W` (расчёт/`ACKNOWLEDGED`) |
 | `customers` | `finance.ar.%` | — | — | — | — | — | — | — | `W` | `W` |
 | `billing_plans` | `finance.ar.%` | — | — | — | — | — | — | — | `W` | `W` |
 | `billing_milestones` | `finance.ar.%` | — | — | — | — | — | — | — | `W` | `W` |

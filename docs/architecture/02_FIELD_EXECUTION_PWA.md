@@ -1,7 +1,7 @@
 # 02_FIELD_EXECUTION_PWA — `Node 2`: Field Execution PWA (Слой L1)
 
 > **Статус:** каноническая спецификация `Node 2` платформы `DOS:CGM` (`v1.0`). Инварианты `[INV-01]`..`[INV-09]`, 9 ролей, реестр таблиц и контракты `[CTR-01]`..`[CTR-08]` определены в `00_MASTER_CONTEXT.md` и здесь только адресуются по ID (Single-Home Rule).
-> **Что внутри:** офлайн-архитектура Android-клиента, `Offline Mutation Envelope v1` и `rpc_v1_sync_field_mutations`, жизненный цикл задач, `Node X-Ray` и pull-листы, проёмы, чужие дефекты, блокировки, `2-Tap Voice VO`, изменения ТЗ, двухконтурные чек-листы по 6 этапам, QA-вердикты, маскирование норм, согласованные замеры норм, переделки, медиа-конвейер, `crew_splits`, табель, контракт `Field Rugged`, полный `PostgreSQL DDL` с `RLS`.
+> **Что внутри:** кроссплатформенная архитектура `BYOD Mobile Web PWA` (`Android Chrome` и `iOS Safari`, режимы `field_session_mode`, 1-тап шторка `•••• €` в `Мои начисления`), `Offline Mutation Envelope v1` и `rpc_v1_sync_field_mutations`, жизненный цикл задач, `Node X-Ray` и pull-листы, проёмы, чужие дефекты, двухступенчатый накопитель помех `project_friction_events -> claim_candidates` (`VO / EOT`) и `Real-Time Evidence SLA`, `2-Tap Voice VO`, изменения ТЗ, двухконтурные чек-листы по 6 этапам с предзаливочным водоразделом `First Fix` (`PRE_COVER_CONTINUITY_IR` / `PRE_COVER_CONDUIT_ROPE_AND_CAPS` с протяжным шнуром), QA-вердикты по точкам невозврата, маскирование норм (включая `SHADOW_RUN`), согласованные замеры норм, переделки, нативный камерный конвейер `2048–2560 px` (`0.5x`) с 4 мобильными защитами, `crew_splits`, двусторонняя передача участков `task_handover_pacts`, табель, контракт `Field Rugged`, полный `PostgreSQL DDL` с `RLS`.
 > **Источники правил:** `Node X-Ray` и генератор SVG — `01_ENGINEERING_AND_QUOTING.md`; формулы выплат, холды, `rework_advisor_scores`, правило остатка — `03_MOTIVATION_AND_7POCKETS_LEDGER.md`; роли, допуски, `ON_SHIFT`, приборы — `05_HR_AND_ASSETS.md`; токены и плотности — `DESIGN.md`; словарь `code_key` — `00_GLOSSARY_CODE_KEYS.md`.
 
 ---
@@ -16,7 +16,7 @@
  Node 1 --[CTR-01 task_projection_snapshot]--> +---------------------------+
  Node 5 --[CTR-07 workforce_snapshot]--------> |        Node 2             |--[CTR-04 work_acceptance_snapshot]--> Node 3
  Rules Engine --[CTR-08 rules_snapshot]------> |  Field Execution PWA      |
-                                               |  (Android PWA/APK +       |--[CTR-05 field_change_snapshot]-----> Node 1
+                                               |  (BYOD Mobile Web PWA +   |--[CTR-05 field_change_snapshot]-----> Node 1
                                                |   Supabase RPC + RLS)     |
                                                +---------------------------+
 ```
@@ -35,9 +35,9 @@
 
 | # | Принцип | Следствие |
 | :--- | :--- | :--- |
-| 1 | `Android-only`, `Offline-First` | Любое действие исполнителя сначала фиксируется локально; сеть нужна только для синхронизации и загрузки медиа |
+| 1 | `Cross-Platform BYOD Web PWA`, `Offline-First` | Работает в `Android Chrome` и `iOS Safari` на личных смартфонах сотрудников без обязательного парка киоск-устройств; любое действие сначала фиксируется в `IndexedDB` |
 | 2 | Идемпотентность | Каждая мутация имеет `client_mutation_id` (`UUIDv7`); повторная отправка не создаёт дублей |
-| 3 | Zero-cents | `WORKER_VIEW` и `ENGINEERING_VIEW` не содержат `*_cents`; статическая проверка запрещает `*_cents` и знак `EUR` в полевых `DTO` и `view-models` |
+| 3 | Zero-cents на рабочих вкладках + 1-тап шторка `•••• €` | Все рабочие вкладки (`WORKER_VIEW` / `ENGINEERING_VIEW`) не содержат `*_cents` и `€`; личная вкладка `Мои начисления` (`My Pay`) доступна только в `BYOD_PERSONAL_PWA` (читает проекцию `Node 3` `Rs`) за шторкой `•••• €` и полностью исключена из `BORROWED_DEVICE_SESSION` и `BENCH_DRAWING_VIEWER` |
 | 4 | Нет автоматических решений о качестве | Таймеров авто-приёмки нет; `verification_sla` только подсвечивает просрочку |
 | 5 | `Human-in-the-Loop` `[INV-06]` | Любое ИИ-предложение (транскрипт голоса, перевод заметки) — `PENDING_APPROVAL` до подтверждения человеком |
 | 6 | GPS только `ON_SHIFT` `[INV-06]`, `[INV-09]` | Координаты снимаются исключительно в момент съёмки кадра в статусе смены `ON_SHIFT`; фоновой геолокации нет |
@@ -50,7 +50,12 @@
 | `stage` | Общий ENUM `installation_stage` (`00_MASTER_CONTEXT` §4.3): `STAGE_1_BOXES`, `STAGE_2_CONTAINMENT`, `STAGE_3_CABLING`, `STAGE_4_DB_ENCLOSURES`, `STAGE_5_SECOND_FIX`, `STAGE_6_TESTING_EAC` |
 | `cancellation_status` | `ACTIVE`, `CANCELLED_PRE_START`, `ABANDONED_IN_PLACE` |
 | `field_tasks.status` | `PLANNED`, `ASSIGNED`, `IN_PROGRESS`, `BLOCKED_BY_TRADE`, `SUBMITTED`, `NEED_INSPECTION`, `REWORK`, `ACCEPTED`, `MILESTONE_CLEARED` |
-| `field_tasks.task_origin_kind` | Общий ENUM `task_origin_kind`: `BASE_CONTRACT`, `EXTRA_WORK`, `CLIENT_RECOVERY`, `REWORK`; у каждой задачи всегда есть физический `stage installation_stage NOT NULL`; холд эскроу `0 bps` для `EXTRA_WORK` и `CLIENT_RECOVERY` |
+| `field_tasks.task_origin_kind` | Общий ENUM `task_origin_kind`: `BASE_CONTRACT`, `EXTRA_WORK`, `CLIENT_RECOVERY`, `REWORK`, `WARRANTY_DLP`; у каждой задачи всегда есть физический `stage installation_stage NOT NULL`; холд эскроу `0 bps` для `EXTRA_WORK`, `CLIENT_RECOVERY` и `WARRANTY_DLP` |
+| `field_tasks.norm_maturity_status` | Общий ENUM `norm_maturity_status`: `SHADOW_RUN` (строго `HIGH_TRUST_BENCHMARK`, плановая норма скрыта в `WORKER_VIEW`), `LIVE_VALIDATED` |
+| `field_session_mode` | `BYOD_PERSONAL_PWA` (основной личный смартфон), `BORROWED_DEVICE_SESSION` (временный чужой телефон без `My Pay`), `BENCH_DRAWING_VIEWER` (read-only планшет чертежей на верстаке) |
+| `pre_cover_verification_mode` | `NONE`, `PRE_COVER_CONTINUITY_IR` (приборный протокол $\Omega$ и $\text{M}\Omega$), `PRE_COVER_CONDUIT_ROPE_AND_CAPS` (проходимость + оставленный протяжной шнур `draw_rope_left_in_place` + заглушки `end_caps_sealed`) |
+| `handover_mode` | `TRUST_FAST_TRACK` («Принять сразу на доверии»), `INCOMING_INSPECTION_WINDOW` («Сначала проверить (20 мин)») |
+| `capture_freshness_status` | `CAPTURE_FRESH_VERIFIED` (мгновенный кадр камеры или подвальный снимок нативной камеры в пределах `fresh_gallery_window_minutes` смены `ON_SHIFT`), `LATE_GALLERY_UPLOAD` (блокируется на точках невозврата) |
 | `qa verdict` | `APPROVED`, `NEED_INSPECTION`, `REWORK` |
 | `mutation status` (ответ `RPC`) | `APPLIED`, `CONFLICT_QUEUED`, `REJECTED`, `ALREADY_APPLIED` |
 | `batch_status` (ответ `RPC`) | `PROCESSED`, `UPGRADE_REQUIRED` |
@@ -63,50 +68,64 @@
 
 ---
 
-## 2. Клиентская архитектура: `Android PWA` / `APK` (`Capacitor`)
+## 2. Клиентская архитектура: Cross-Platform BYOD Mobile Web PWA (`Android Chrome` & `iOS Safari`)
 
-### 2.1. Платформа и слои
+### 2.1. Платформа, три режима сессии (`field_session_mode`) и шторка приватности `•••• €`
 
-Клиент поставляется как `PWA` с оболочкой `Capacitor` (`APK`) на преднастроенных корпоративных телефонах `Android`. Других платформ нет. Нативные плагины нужны для: камеры `720p`, файловой системы (бинарные медиа), `TUS`-загрузки в фоне (`Foreground Service`), биометрии разблокировки и сторожа сети.
+Полевой клиент поставляется как стандартное кроссплатформенное веб-приложение **`BYOD Mobile Web PWA`** (`Cloudflare Pages` + `Service Worker` + `IndexedDB`), работающее в `Android Chrome` и `iOS Safari` на личных смартфонах сотрудников без обязательного парка корпоративных киоск-телефонов и без нативной `APK`-оболочки.
+
+| Режим `field_session_mode` | Устройство и вход | Доступные вкладки и границы приватности |
+| :--- | :--- | :--- |
+| `BYOD_PERSONAL_PWA` (основной стандарт) | Личный смартфон `Android` или `iOS`; разовый вход `Google Workspace SSO` / magic link + опциональная привязка биометрии телефона (`WebAuthn / Passkey`: Face ID / отпечаток). **Ноль повторяющихся PIN-запросов во время полевой работы** | Все рабочие вкладки (`Задачи`, `Чертёж / Рентген узла`, `Протяжка`, `Чек-лист`, `Смена`, `Передача работы` — **ноль** полей `*_cents` и сумм в `€`) + отдельная вкладка профиля **`Мои начисления` (`My Pay`)**, закрытая по умолчанию 1-тап шторкой **`•••• €`** |
+| `BENCH_DRAWING_VIEWER` (опциональный планшет верстака) | Общий планшет на объекте под учётной записью просмотра участка | Только чтение: план этажа, Z-высоты и интерактивный `Node X-Ray`; ноль зарплатных, кадровых и личных данных |
+| `BORROWED_DEVICE_SESSION` (резервный вход с чужого телефона) | Эфемерная браузерная сессия (`sessionStorage`), когда личный смартфон разряжен | Рабочие вкладки смены и чек-листов; **вкладка и серверные эндпоинты `Мои начисления` (`My Pay`) полностью исключены из области токена сессии** |
+
+**Строгое разделение + удобная 1-тап шторка приватности (`Мои начисления` / `My Pay`):**
+1. Ни одна операционная вкладка не содержит личных начислений (`*_cents` / `€`), поэтому передача разблокированного смартфона напарнику для сверки схемы `Wago 221`, маршрута трубы или `pull-list` никогда не раскрывает доход.
+2. Во вкладке профиля `Мои начисления` (`My Pay`, данные читаются напрямую из персональной проекции `Node 3` с вежливыми формулировками `00_MASTER_CONTEXT.md` §1.3) суммы по умолчанию скрыты за шторкой **`•••• €`** и открываются **одним касанием по иконке глаза** (при желании сотрудник включает в настройках биометрию телефона через `WebAuthn`, без обязательного второго PIN-кода).
+3. Возврат на любую рабочую вкладку, сворачивание браузера (`visibilitychange -> hidden`, `pagehide`) или блокировка экрана автоматически закрывает шторку `•••• €` (`DESIGN.md` §7.6).
 
 ```
 +--------------------------------------------------------------------------------+
-|  UI: Field Rugged (DESIGN.md)  — Task List / Room Card / dod_checklist /       |
-|  Node X-Ray / Pull-List / Camera / VO / Blocked / Benchmark Timer              |
+|  UI: Field Rugged (DESIGN.md) — Задачи / Чертёж & Node X-Ray / Протяжка /       |
+|  Чек-лист / Смена / Передача работы (zero €)  ||  Профиль: My Pay (•••• € 1-tap)|
 +-----------------------------------+--------------------------------------------+
-                                    | view-models (zero-cents DTO)
+                                    | view-models (zero-cents operational DTO)
 +-----------------------------------v--------------------------------------------+
 |  Domain Core (TypeScript, Zod, BigInt): task FSM guards, checklist rules,      |
-|  envelope builder, conflict classifier, crew-split validator                   |
+|  envelope builder, 2048-2560px canvas resizer, handover & friction validators  |
 +-------------+-----------------------+-----------------------+------------------+
               |                       |                       |
 +-------------v--------+  +-----------v-----------+  +--------v-----------------+
-| IndexedDB (state)    |  | Capacitor Filesystem  |  | Sync Engine              |
-| stores, outbox,      |  | media blobs (720p     |  | outbox -> RPC, pull,     |
-| pull cursor          |  | jpeg/mp4/audio)       |  | TUS uploader (1 stream)  |
+| IndexedDB (state)    |  | Native Camera Intent  |  | Sync Engine              |
+| stores, outbox,      |  | capture="environment" |  | outbox -> RPC, pull,     |
+| pending_photo_context|  | 0.5x/HDR -> 2048-2560 |  | TUS -> R2 -> evict blob  |
 +----------------------+  +-----------------------+  +--------+-----------------+
                                                               |
                   rpc_v1_sync_field_mutations / rpc_v1_pull_field_state (Supabase)
-                  TUS endpoint -> Cloudflare R2
+                  TUS endpoint -> Cloudflare R2 (immediate local IDB blob eviction)
 ```
 
 ### 2.2. Хранилища `IndexedDB` (`DB name: dos_cgm_field_v1`)
 
-Бинарные файлы не хранятся в `IndexedDB`: туда пишутся только метаданные и путь файла в `Capacitor Filesystem`. Клиент запрашивает `navigator.storage.persist()` при первом запуске.
+Клиент запрашивает `navigator.storage.persist()` при первом входе `BYOD_PERSONAL_PWA`. Сжатые фотокадры (`2048–2560 px`, `~350–750 KB`) хранятся в `media_queue` только на время отправки и **немедленно вычищаются (`blob = null`) сразу после серверного подтверждения загрузки в `Cloudflare R2` (`r2_uploaded_at`)**, чтобы личные `iPhone` (`iOS Safari`) и `Android`-смартфоны никогда не упирались в квоту браузерного хранилища.
 
 | Store | `keyPath` | Индексы | Содержимое | Очистка |
 | :--- | :--- | :--- | :--- | :--- |
-| `meta` | `key` | — | `device_id`, `employee_id`, `organization_id`, `pull_cursor`, `server_clock_offset_ms`, `min_client_version`, `helper_subtitle`, `mask_norms_in_field_app`, `last_sync_at` | Никогда (кроме `PURGED_REVOKED`) |
+| `meta` | `key` | — | `device_id`, `field_session_mode`, `employee_id`, `organization_id`, `pull_cursor`, `server_clock_offset_ms`, `min_client_version`, `helper_subtitle`, `mask_norms_in_field_app`, `last_sync_at` | Никогда в `BYOD_PERSONAL_PWA` (при закрытии вкладки в `BORROWED_DEVICE_SESSION` и при `PURGED_REVOKED`) |
+| `pending_photo_context` | `context_id` | `created_at` | Синхронный снимок контекста **до** вызова `<input capture="environment">`: активный маршрут, `project_id`, `floor_id`, `room_id`, `node_id`, `checklist_item_id`, черновик ответов чек-листа, штамп времени и `ON_SHIFT` GPS-координаты | Сразу после привязки возвращённого кадра или отмены съёмки |
 | `tasks` | `task_id` | `project_id`, `status`, `room_id`, `planned_start_date`, `sync_state` | Строки `WORKER_VIEW` задач | После `ACCEPTED` + 14 дней |
 | `rooms` | `room_id` | `project_id` | `room_label`, `floor_label`, высоты, `as-built` | Вместе с проектом |
 | `checklist_templates` | `template_key+version` | `kind`, `stage` | Активные шаблоны и пункты | Заменяются новой версией |
-| `checklist_runs` | `run_id` | `task_id`, `status` | Запуски `dod_checklist` / `milestone_checklist` | После `locked_at` + 14 дней |
+| `checklist_runs` | `run_id` | `task_id`, `status` | Запуски `dod_checklist` / `milestone_checklist` (включая `pre_cover_verification_mode`) | После `locked_at` + 14 дней |
 | `checklist_items` | `item_id` | `run_id`, `state` | Пункты с копией текста и триггерами доказательств | Вместе с запуском |
 | `outbox` | `client_mutation_id` | `seq`, `status`, `kind`, `entity_id` | Очередь мутаций `Envelope v1` | После `ACKED_LOCAL` |
 | `mutation_results` | `client_mutation_id` | `status` | Последний ответ сервера по мутации | 30 дней |
-| `media_queue` | `client_media_id` | `state`, `task_id`, `priority` | Метаданные снимков/видео, путь файла, `sha256_checksum`, прогресс `TUS` | После `R2_COMPLETE` + подтверждение сервера |
+| `media_queue` | `client_media_id` | `state`, `task_id`, `priority` | Метаданные снимков/видео, временный сжатый блоб (`2048–2560 px`), `sha256_checksum`, `capture_freshness_status`, прогресс `TUS` | **Бинарный блоб удаляется мгновенно после `r2_uploaded_at`**; метаданные — через 14 дней |
 | `xray_cache` | `xray_doc_key` | `plan_node_id`, `task_id` | `SVG`-документы `Node X-Ray` (генератор — `01`) | Вместе с задачей |
 | `pull_lists` | `conduit_pull_item_id` | `conduit_id`, `pull_status`, `task_id` | Строки pull-листов по трубам | Вместе с проектом |
+| `handover_pacts` | `pact_id` | `task_id`, `state` | Двусторонние пакты передачи участка (`TRUST_FAST_TRACK` / `INCOMING_INSPECTION_WINDOW`) и офлайн QR-токены | После закрытия задачи + 14 дней |
+| `friction_events` | `friction_id` | `project_id`, `evidence_sla_met` | Полевые помехи и микро-простои (`SILENT_LEDGER_TAG` -> `CLAIM_CANDIDATE`) | После синхронизации + 30 дней |
 | `defects` | `defect_id` | `project_id`, `state` | `pre_existing_defects` и снимки-эталоны (ссылки) | После `CLOSED` + 30 дней |
 | `vo_requests` | `vo_id` | `state` | `voice_variation_orders` | После `CLOSED` + 30 дней |
 | `spec_alerts` | `alert_id` | `task_id`, `acknowledged_at` | `spec_change_alerts` | После подтверждения + 14 дней |
@@ -136,8 +155,8 @@
 | Связь появилась | `Sync Engine` отправляет `outbox` пакетами `<= 20`, затем `pull`, затем запускает `TUS`-очередь |
 | Истёк `JWT`, есть сеть | Тихое обновление по `refresh token`; при отказе — экран входа; `outbox` сохраняется |
 | Оффлайн дольше `max_offline_hours` | Жёлтая плашка `STALE`; запуск и сдача задач требуют предварительной синхронизации |
-| `RPC` вернул `SESSION_REVOKED` (`access_revoked_before > iat`, `[INV-02]`) | Клиент немедленно выполняет `PURGED_REVOKED`: стирает все `IndexedDB` stores и файлы `Capacitor Filesystem`; доступ — только к экрану входа |
-| `RPC` вернул `UPGRADE_REQUIRED` | Блокирующий экран обновления `APK`; данные и `outbox` сохраняются (см. §3.7) |
+| `RPC` вернул `SESSION_REVOKED` (`access_revoked_before > iat`, `[INV-02]`) | Клиент немедленно выполняет `PURGED_REVOKED`: стирает все `IndexedDB` stores и кэши `Service Worker`; доступ — только к экрану входа |
+| `RPC` вернул `UPGRADE_REQUIRED` | Блокирующий экран обновления `Service Worker` / `Web PWA`; данные и `outbox` сохраняются (см. §3.7) |
 
 Чтение сервером состояния сессии выполняется на каждом вызове `RPC` через `auth_guard.session_is_live()`; офлайн-клиент не может обойти отзыв доступа на следующей же синхронизации.
 
@@ -182,7 +201,8 @@
     "envelope_version": { "const": 1 },
     "envelope_id": { "type": "string", "format": "uuid", "description": "UUIDv7 пакета; один вызов RPC = один envelope" },
     "organization_id": { "type": "string", "format": "uuid" },
-    "device_id": { "type": "string", "format": "uuid", "description": "UUIDv7, создаётся при установке APK" },
+    "device_id": { "type": "string", "format": "uuid", "description": "UUIDv7 браузерного профиля BYOD PWA в IndexedDB meta" },
+    "field_session_mode": { "type": "string", "enum": ["BYOD_PERSONAL_PWA", "BORROWED_DEVICE_SESSION", "BENCH_DRAWING_VIEWER"] },
     "employee_id": { "type": "string", "format": "uuid", "description": "Должен совпадать с auth.uid()" },
     "client_app_version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
     "device_clock": {
@@ -213,12 +233,14 @@
                            "CHECKLIST_ITEM_SET", "MILESTONE_ITEM_SET", "MILESTONE_SIGN",
                            "MEDIA_REGISTER", "PULL_STATUS_SET", "BUILDER_HOLE_VERIFY",
                            "DEFECT_REPORT", "VO_REQUEST", "SPEC_ALERT_ACK",
-                           "CREW_SPLIT_SET", "TIME_ENTRY_SET",
+                           "CREW_SPLIT_SET", "HANDOVER_INITIATE", "HANDOVER_ACCEPT_TRUST", "HANDOVER_OPEN_INSPECTION",
+                           "FRICTION_EVENT_LOG", "TIME_ENTRY_SET",
                            "BENCHMARK_CONFIRM", "BENCHMARK_START", "BENCHMARK_PAUSE", "BENCHMARK_RESUME", "BENCHMARK_STOP",
                            "QA_VERDICT", "REWORK_ASSIGN", "REWORK_START", "REWORK_SUBMIT"] },
         "entity_type": { "enum": ["field_task", "task_checklist_run", "task_checklist_item", "task_media_asset",
                                   "conduit_pull_item", "builder_work_item", "pre_existing_defect",
                                   "voice_variation_order", "spec_change_alert", "task_crew_split_set",
+                                  "task_handover_pact", "project_friction_event",
                                   "daily_time_entry", "norm_benchmark_session", "qa_verdict", "rework_order",
                                   "blocked_event"] },
         "entity_id": { "type": "string", "format": "uuid", "description": "UUIDv7; для новых сущностей генерируется на устройстве" },
@@ -240,14 +262,16 @@
 
 | `kind` | Исполнитель (роли) | Целевая сущность | Политика конфликта | Ключевые серверные проверки |
 | :--- | :--- | :--- | :--- | :--- |
-| `TASK_START` | `Apr`, `EM`, `E`, `AE` | `field_task` | `STATE_GUARD` (`status IN ASSIGNED`) | Назначение, допуск этапа (`[CTR-07]`), `cancellation_status = ACTIVE`, нет неподтверждённого `SPEC_CHANGE_ALERT`, для `EXTRA_WORK` — `approved_at` и фото `до` |
+| `TASK_START` | `Apr`, `EM`, `E`, `AE` | `field_task` | `STATE_GUARD` (`status IN ASSIGNED`) | Проект не в `STAND_DOWN_ACTIVE` (`HARD_BLOCK`; активные `ON_SHIFT` задачи не прерываются), при `norm_maturity_status = 'SHADOW_RUN'` исполнитель обязан иметь `trust_level = 'HIGH_TRUST_BENCHMARK'` (`SHADOW_RUN_TRUST_REQUIRED`), назначение, допуск этапа (`[CTR-07]`), `cancellation_status = ACTIVE`, нет неподтверждённого `SPEC_CHANGE_ALERT`, для `EXTRA_WORK` — `approved_at` и фото `до` |
 | `TASK_SET_PROGRESS` | исполнители | `field_task` | `LWW_MONOTONIC` (объём не уменьшается без причины) | `done_qty_milli <= qty_milli` |
 | `TASK_SUBMIT` | исполнители | `field_task` | `STATE_GUARD` (`status IN IN_PROGRESS, REWORK`) | Контур А завершён, обязательные медиа зарегистрированы, `crew_splits` валидны для неделимых задач |
 | `TASK_BLOCK` / `TASK_UNBLOCK` | исполнители | `blocked_event` | `APPEND_ONLY` | Причина, фото-доказательство, резервная задача допустима |
 | `CHECKLIST_ITEM_SET` | исполнители | `task_checklist_item` | `PER_ITEM_LWW` | Пункт принадлежит `DOD`-запуску назначенной задачи; `requires_photo` -> `media_refs` |
 | `MILESTONE_ITEM_SET` | `EE`, `SUPERVISOR` | `task_checklist_item` | `PER_ITEM_LWW` | Показание прибора, `instrument_id`, калибровка не просрочена |
 | `MILESTONE_SIGN` | `EE`, `SUPERVISOR` | `task_checklist_run` | `STATE_GUARD` | Все блокирующие пункты `DONE`, подпись роли шаблона, `milestone_passed_at` |
-| `MEDIA_REGISTER` | все полевые роли | `task_media_asset` | `APPEND_ONLY` | `capture_source = IN_APP_CAMERA`, `sha256_checksum`, GPS только при `ON_SHIFT` |
+| `MEDIA_REGISTER` | все полевые роли | `task_media_asset` | `APPEND_ONLY` | Разрешение `>= 1280x720` (`MIN_PHOTO_RESOLUTION_FLOOR`, целевой ресайз `2048–2560 px`), `capture_freshness_status` (`LATE_GALLERY_UPLOAD` блокируется на точках невозврата без override `SUPERVISOR`), `sha256_checksum`, GPS из PWA конверта строго при `ON_SHIFT` |
+| `HANDOVER_*` | исполнители | `task_handover_pact` | `STATE_GUARD` | Двусторонняя передача участка простым языком: `TRUST_FAST_TRACK` или окно осмотра `INCOMING_INSPECTION_WINDOW` (§18.3) |
+| `FRICTION_EVENT_LOG` | исполнители, `SUPERVISOR` | `project_friction_event` | `APPEND_ONLY` | Запись `event_started_at`, `evidence_captured_at`, вычисление `evidence_sla_met` и порогов `CLAIM_CANDIDATE` (§7.5) |
 | `PULL_STATUS_SET` | `EM`, `E`, `AE` | `conduit_pull_item` | `STATE_GUARD` (`PLANNED -> PULLED -> VERIFIED`) | Элемент не `stripped_at`; `VERIFIED` — только проверяющим (`E`, `AE`, `EE`, `SUPERVISOR`) |
 | `BUILDER_HOLE_VERIFY` | `E`, `AE`, `EE`, `SUPERVISOR` | `builder_work_item` | `STATE_GUARD` | Замеры диаметра и оси `CENTER_AXIS_FFL`, фото |
 | `DEFECT_REPORT` | исполнители | `pre_existing_defect` | `APPEND_ONLY` | Фото повреждения, привязка к комнате |
@@ -315,7 +339,7 @@
 
 ### 3.7. `UPGRADE_REQUIRED`
 
-Если `client_app_version < field_runtime_settings.min_client_version`, `RPC` возвращает `batch_status = UPGRADE_REQUIRED` и `min_client_version`, не трогая мутации. Клиент: блокирует рабочие экраны, показывает кнопку обновления `APK`, продолжает локальный сбор данных в `outbox` (только чтение, ввод новых мутаций запрещён), после обновления выполняет миграцию `IndexedDB` и повторяет отправку. Мутации `v1`, созданные до обновления, остаются валидными благодаря `envelope_version`.
+Если `client_app_version < field_runtime_settings.min_client_version`, `RPC` возвращает `batch_status = UPGRADE_REQUIRED` и `min_client_version`, не трогая мутации. Клиент: блокирует рабочие экраны, показывает кнопку перезагрузки `Service Worker` (`Web PWA`), продолжает локальный сбор данных в `outbox` (только чтение, ввод новых мутаций запрещён), после обновления бандла выполняет миграцию `IndexedDB` и повторяет отправку. Мутации `v1`, созданные до обновления, остаются валидными благодаря `envelope_version`.
 
 ### 3.8. Скачивание изменений (`pull`)
 
@@ -519,6 +543,18 @@ Pull-лист — список жил, которые должны лежать 
 | `OPEN` | Резервных задач нет | `NO_BACKLOG_ALERTED` |
 | `OPEN`, `BACKLOG_ASSIGNED`, `NO_BACKLOG_ALERTED` | `TASK_UNBLOCK` | `RESOLVED` |
 
+### 7.5. Двухступенчатый накопитель помех -> `CLAIM_CANDIDATE` (`VO / EOT`) и `Real-Time Evidence SLA`
+
+Чтобы не заваливать `DIRECTOR` и заказчика десятками мелких уведомлений о 10-минутных задержках, но не терять юридическую доказательную базу для коммерческих претензий (`Variation Order` / `Extension of Time`), в узле действует двухступенчатый фильтр (`public.project_friction_events` -> `public.claim_candidates`):
+
+1. **`Real-Time Evidence SLA`:** каждое событие помехи или простоя фиксирует `event_started_at`, штамп гео-фото `evidence_captured_at` и вычисляемый флаг `evidence_sla_met = (evidence_captured_at <= event_started_at + make_interval(mins => realtime_evidence_sla_minutes))` (ключ `realtime_evidence_sla_minutes` из `Rules Engine`).
+2. **Ступень 1 — тихое накопление (`SILENT_LEDGER_TAG`):** одиночные микро-остановки ниже порога записываются в `project_friction_events` с `signal_severity = 'SILENT_LEDGER_TAG'` без push-шума в Control Tower.
+3. **Ступень 2 — выпуск `CLAIM_CANDIDATE` (`DECISION_SIGNAL`):** карточка в `claim_candidates` (`claim_kind IN ('VARIATION_ORDER', 'EXTENSION_OF_TIME', 'COMBINED_VO_EOT')`) автоматически формируется тогда и только тогда, когда выполняется хотя бы одно из трёх условий:
+   - длительность одиночной блокировки `duration_minutes_tenths >= claim_single_block_minutes_tenths`;
+   - затронута задача критического пути (`is_critical_path = TRUE`);
+   - кумулятивные потери трения по проекту/зоне в скользящем окне достигли `>= claim_cumulative_window_minutes_tenths`.
+4. Пакет `claim_candidates` агрегирует привязанные гео-фото `2048–2560 px`, показатель `evidence_sla_met` и публикуется в `[CTR-05]` и удалённую очередь проверки `DIRECTOR / EE / SUPERVISOR`.
+
 ---
 
 ## 8. `2-Tap Voice VO` — допработы (`voice_variation_orders` / `extra_work`)
@@ -644,9 +680,18 @@ Pull-лист — список жил, которые должны лежать 
 
 ---
 
-## 11. Шаблоны чек-листов по 6 этапам
+## 11. Шаблоны чек-листов по 6 этапам и предзаливочный водораздел `First Fix`
 
-Обозначения доказательств: `PHOTO(n)` — не менее `n` снимков встроенной камерой `720p`; `VIDEO` — видеозапись `720p` (до `90` секунд); `READING(unit)` — показание прибора с `instrument_id`; `—` — только отметка. Подпись `Контура Б`: `EE` — инженер, `SUP` — `SUPERVISOR`.
+Обозначения доказательств: `PHOTO(n)` — не менее `n` снимков нативной камерой смартфона с клиентским ресайзом `2048–2560 px` (`0.5x`-capable; минимум `1280x720` `MIN_PHOTO_RESOLUTION_FLOOR`); `VIDEO` — видеозапись (до `90` секунд); `READING(unit)` — показание поверенного прибора с `instrument_id`; `—` — только отметка. Подпись `Контура Б`: `EE` — инженер, `SUP` — `SUPERVISOR`.
+
+**Двухступенчатый предзаливочный водораздел `First Fix` (`STAGE_1_BOXES` / `STAGE_2_CONTAINMENT` до штукатурки и стяжки):**
+Приёмка `milestone_checklist` на черновых этапах перед заходом штукатуров и стяжечников разделена на **визуальный контур (`Visual Gate`)** и **физико-инструментальный водораздел (`pre_cover_verification_mode`)**, проставляющий юридический штамп `pre_cover_verified_at`:
+1. **`'PRE_COVER_CONTINUITY_IR'`** (замуровываемые кабели или нагревательные маты `UFH`): обязательный фото-протокол поверенного прибора с записью непрерывности ($\Omega$) и сопротивления изоляции ($\text{M}\Omega$).
+2. **`'PRE_COVER_CONDUIT_ROPE_AND_CAPS'`** (пустые гофры/трубы до `STAGE_3_CABLING`): обязательная физическая проверка + гео-фото `2048–2560 px`, подтверждающие три булевых гейта на `task_checklist_runs`:
+   - `bore_passability_verified = TRUE` — полная проходимость канала проверена кондуктором/калибром по всей длине;
+   - **`draw_rope_left_in_place = TRUE`** — **протяжной шнур (draw rope / pull cord) оставлен заведённым внутри трубы и надёжно закреплён с обоих концов**;
+   - `end_caps_sealed = TRUE` — на все торцы труб и коробок установлены защитные заглушки.
+3. **Автоматическая презумпция `CLIENT_RECOVERY`:** любая смятая труба или перебитый/замурованный протяжной шнур, обнаруженные на `STAGE_3_CABLING` после штампа `pre_cover_verified_at`, автоматически квалифицируются как доказанное повреждение третьими лицами (`PRE_EXISTING_DEFECT -> THIRD_PARTY_DAMAGE -> CLIENT_RECOVERY`) без удержаний с электромонтажника.
 
 ### 11.1. `STAGE_1_BOXES` — подрозетники, посты, корпуса
 
@@ -691,7 +736,7 @@ Pull-лист — список жил, которые должны лежать 
 | :--- | :--- | :--- | :--- | :--- |
 | 1 | `ROUTE_VS_XRAY_WALK` | Обход комнаты: фактическая трасса соответствует `Node X-Ray` | `VIDEO` | да |
 | 2 | `ASBUILT_PHOTO_COVERAGE` | `As-Built Photo Gate`: по каждой активной трубе есть снимок (§4.2) | система проверяет по `media` | да |
-| 3 | `PULL_CORD_PASS` | Проходимость труб: зонд/калибр проходит по каждой трубе | `PHOTO(1)` или отметка | да |
+| 3 | `PULL_CORD_PASS` | Водораздел `PRE_COVER_CONDUIT_ROPE_AND_CAPS`: проходимость калибром (`bore_passability_verified = TRUE`), **протяжной шнур оставлен внутри трубы и закреплён с обоих концов (`draw_rope_left_in_place = TRUE`)**, торцы закрыты заглушками (`end_caps_sealed = TRUE`) | `PHOTO(2)` (`2048–2560 px`, `0.5x`/крупный план узлов крепления шнура и заглушек) -> ставит `pre_cover_verified_at` | да |
 | 4 | `OPENINGS_READY` | Все зависимые проёмы `BUILDER_HOLE_READY` / `ACCEPTED_AS_IS` | система проверяет | да |
 
 Дополнительная веха для комнат с тёплым полом `UFH_PRE_SCREED` (`MS_S2_UFH_PRE_SCREED_V1`), подпись `EE`, **блокирующий приборный и видео-шлюз перед стяжкой**:
@@ -835,9 +880,9 @@ Pull-лист — список жил, которые должны лежать 
 
 ---
 
-## 12. Трёхстатусный QA-вердикт
+## 12. Трёхстатусный QA-вердикт и фокус удалённой очереди на `Points of No Return`
 
-Приёмку задач выполняет `SUPERVISOR` (очередь `QA` в `ENGINEERING_VIEW`). Вердикт ставится человеком; автоматического вердикта и таймеров автоприёмки нет (`[INV-06]`).
+Приёмку задач выполняет `SUPERVISOR` / `EE` / `DIRECTOR` (очередь `QA` в `ENGINEERING_VIEW`). Чтобы исключить микроменеджмент рутинных промежуточных операций, **удалённая очередь проверки (`qa_queue_v`) фильтруется строго по точкам невозврата (`is_point_of_no_return = TRUE`: замуровываемые коробки/трассы `First Fix` со шнуром и заглушками, расключение `DB`, приборные шлюзы `DEAD_TEST` / `UFH_PRE_SCREED` / `STAGE_6_TESTING_EAC`) и пакетам претензий `CLAIM_CANDIDATE`**, где чёткость снимков `2048–2560 px` (`0.5x` общие планы + читаемые номиналы автоматов, наконечники жил и дисплеи `Megger/Fluke`) позволяет закрывать вехи удалённо. Вердикт ставится человеком; автоматического вердикта и таймеров автоприёмки нет (`[INV-06]`).
 
 ### 12.1. Вердикты
 
@@ -907,7 +952,7 @@ Pull-лист — список жил, которые должны лежать 
 | Любые виджеты `€` (в `Node 2` денег нет; доступ к `payslip` определяется `03`) | `dod_checklist`, фото, статусы вердиктов, `REWORK` с причиной |
 | Прогресс «выработка против нормы» и сравнения с плановым временем | Собственные часы табеля и таймер замера (только прошедшее время, без нормы) |
 
-Флаг `mask_norms_in_field_app` задаётся `DIRECTOR` в `field_runtime_settings` (начальное значение из `rules_snapshot.norms_masking_default`). Все рабочие ведут полный учёт задач, чек-листов и фото независимо от режима.
+Флаг `mask_norms_in_field_app` задаётся `DIRECTOR` в `field_runtime_settings` (начальное значение из `rules_snapshot.norms_masking_default`). Дополнительно плановая норма **всегда скрыта** в `WORKER_VIEW` для любой задачи со статусом зрелости `norm_maturity_status = 'SHADOW_RUN'` (даже когда `mask_norms_in_field_app = FALSE` для проверенных норм `'LIVE_VALIDATED'`). Все рабочие ведут полный учёт задач, чек-листов и фото независимо от режима.
 
 ### 13.3. Zero-cents гарантия
 
@@ -1060,42 +1105,49 @@ export interface ReworkAdvisorPanel {
 
 ---
 
-## 17. Медиа-конвейер
+## 17. Медиа-конвейер: нативная камера `2048–2560 px` (`0.5x`) и 4 мобильные защиты
 
-### 17.1. Изолированная камера `720p`
+### 17.1. Нативная камера смартфона (`2048–2560 px`, `0.5x` Ultra-Wide) и 4 защиты краевых сценариев
 
 | Параметр | Значение |
 | :--- | :--- |
-| Источник | Только встроенная камера приложения (`capture_source = IN_APP_CAMERA`); выбор файла из галереи и вставка из мессенджеров исключены, `gallery_upload_allowed = FALSE` (`CHECK` на уровне `field_runtime_settings` и `task_media_assets`) |
-| Разрешение | `1280x720` (фото `JPEG`, видео `H.264`, до `90` секунд, аудио `AAC` для голосовых заметок `VO`) |
-| GPS | Координаты читаются **только в момент съёмки кадра и только при статусе смены `ON_SHIFT`** (`shift_id` из `Node 5`); фоновой, периодической и вне-сменной геолокации нет |
-| Метаданные захвата | `EXIF`-теги (`DateTimeOriginal`, GPS при `ON_SHIFT`), `gps_lat_e7`, `gps_lon_e7` (целые градусы x `10^7`), `gps_accuracy_dm` (дециметры), `captured_at_device`, `device_id`, `sha256_checksum` |
-| Хэш | `SHA-256` файла вычисляется сразу после записи и более не меняется |
-| Подтверждение | Снимок нельзя ретушировать, обрезать, заменить: приложение хранит оригинал, повторная съёмка создаёт новую запись |
+| Вызов камеры и автопривязка | Контекстные фото-кнопки UI вызывают **нативную камеру ОС смартфона** (`<input type="file" accept="image/*" capture="environment">`), открывая доступ к сверхширокоугольному объективу `0.5x`, HDR/ночному режиму, автофокусу и фонарику и автоматически привязывая кадр к `(project_id, floor_id, room_id, node_id, checklist_item_id, employee_id)` |
+| Клиентский ресайз и качество | Длинная сторона кадра сжимается на клиенте до **`2048–2560 px`** (`~3.5–5 MP`, `WebP / JPEG` качество `0.80–0.82`, объём `~350–750 KB`, сохранение родного соотношения сторон `4:3` / `16:9`), обеспечивая чёткую читаемость номиналов автоматов `DB`, маркировки наконечников жил, цифр на ЖК-дисплеях `Megger/Fluke` и панорамных `0.5x`-снимков комнат для удалённой приёмки `DIRECTOR / EE / SUPERVISOR` |
+| Нижний порог отклонения | Разрешение `1280x720` (`720p`) сохраняется строго как минимальный порог отбраковки `MIN_PHOTO_RESOLUTION_FLOOR` (`long_edge_px >= 1280` и `short_edge_px >= 720`); снимки ниже порога отклоняются |
+| GPS и `GDPR` (`P0`) | Координаты снимаются PWA через `navigator.geolocation` **строго в момент триггера съёмки и только при активной смене `ON_SHIFT`** (`shift_id` из `Node 5`); фоновой и внесменной геолокации нет |
+| Хэш | `SHA-256` сжатого файла (`2048–2560 px`) вычисляется на устройстве до постановки в `TUS` и проверяется сквозным образом в `R2` и на `Synology NAS` |
 
-### 17.2. Статусы `EXIF` / геозоны (метаданные момента съёмки)
+**Четыре обязательных мобильных механизма защиты (`4 Mobile Camera Edge-Case Safeguards`):**
 
-Сервер перепроверяет статус на `MEDIA_REGISTER` по координатам и `project_site_geofences` (радиус по умолчанию `geofence_radius_default_m`):
+1. **Защита от выгрузки фоновой вкладки при нехватке RAM (`pending_photo_context` в `IndexedDB`):** перед открытием системного интента нативной камеры (`48 MP + HDR` нередко вытесняет фоновую вкладку браузера на бюджетных `Android` и `iOS`), PWA синхронно записывает `pending_photo_context` в `IndexedDB` (активный маршрут, `project_id`, `floor_id`, `room_id`, `node_id`, `checklist_item_id`, черновик ответов чек-листа, штамп времени и `ON_SHIFT` GPS-фикс). Если ОС перезагрузила вкладку, при возврате из камеры PWA автоматически восстанавливает карточку и продолжает привязку снимка без потери данных.
+2. **Защита от очистки `EXIF GPS` браузером (`PWA Native Geolocation Envelope`):** поскольку `iOS Safari` и современный `Android Chrome` вырезают `EXIF GPS` из файлов `<input capture>` ради приватности ОС, координаты фиксируются самим PWA через `navigator.geolocation` в момент нажатия кнопки камеры (строго в `ON_SHIFT`) и подписываются внутри `Offline Mutation Envelope v1`, а из исходного файла до ресайза читаются `EXIF DateTimeOriginal` и ориентация. Система **никогда не выставляет ложный флаг `NO_EXIF`** только из-за вырезанного ОС `EXIF GPS`, если координаты `ON_SHIFT` в конверте PWA валидны.
+3. **Подвальный резерв свежего снимка без сигнала сети (`CAPTURE_FRESH_VERIFIED` против `LATE_GALLERY_UPLOAD`):** наряду с мгновенным вызовом камеры разрешается прикрепить свежий кадр, снятый штатной камерой телефона во время обхода подвала без связи или при перезагрузке вкладки. Валидатор проверяет доресайзный `EXIF DateTimeOriginal`: если снимок сделан внутри активной смены `ON_SHIFT` сотрудника в пределах окна `fresh_gallery_window_minutes` (параметр `Rules Engine`, например `15` мин), кадру присваивается `capture_freshness_status = 'CAPTURE_FRESH_VERIFIED'`; если кадр старше окна или не содержит `DateTimeOriginal` — присваивается `'LATE_GALLERY_UPLOAD'` и на точках невозврата (`Points of No Return`) сдача блокируется (`HARD_BLOCK`), кроме явного override `SUPERVISOR`.
+4. **Гигиена квоты `IndexedDB` на `iOS Safari` и BYOD-смартфонах (`Immediate Post-R2 Blob Eviction`):** сразу после того как `TUS`-загрузка в `Cloudflare R2` возвращает серверное подтверждение (`r2_uploaded_at`), сжатый бинарный блоб изображения немедленно удаляется из локального `IndexedDB` (`media_queue`), оставляя только компактные метаданные и статус синхронизации — личные `iPhone` и `Android` никогда не переполняют браузерное хранилище.
+
+### 17.2. Статусы метаданных и геозоны момента съёмки
+
+Сервер перепроверяет статус на `MEDIA_REGISTER` по подписанным `ON_SHIFT` координатам конверта PWA, доресайзному `EXIF DateTimeOriginal` и `project_site_geofences` (радиус по умолчанию `geofence_radius_default_m`):
 
 | `geofence_status` | Условие |
 | :--- | :--- |
-| `VERIFIED` | Есть `EXIF`-время и GPS-фикс момента съёмки в статусе `ON_SHIFT`, точка внутри геозоны проекта |
-| `NO_EXIF` | Нет GPS-фикса или нет `EXIF`-метаданных (подвал, нет сигнала, смена не `ON_SHIFT`) |
+| `VERIFIED` | Подтверждено время съёмки (`CAPTURE_FRESH_VERIFIED`) и валидный `ON_SHIFT` GPS-фикс конверта PWA внутри геозоны проекта (даже если мобильная ОС очистила `EXIF GPS` из файла) |
+| `NO_EXIF` | Нет GPS-фикса в конверте PWA (глухой бетонный подвал без спутников) или отсутствует `DateTimeOriginal` |
 | `OUT_OF_GEOFENCE` | Фикс есть, точка вне геозоны проекта |
 
-Статус не блокирует регистрацию, но показывается `SUPERVISOR` в очереди; `OUT_OF_GEOFENCE` и `NO_EXIF` не равны отказу, а служат основанием запросить `NEED_INSPECTION`.
+Статус показывается `SUPERVISOR` в очереди; при `capture_freshness_status = 'LATE_GALLERY_UPLOAD'` на точке невозврата срабатывает `HARD_BLOCK` до пересъёмки или явного override `SUPERVISOR`.
 
 ### 17.3. Транспорт
 
 ```
- Android in-app camera (720p, sha256 at capture, EXIF/GPS if ON_SHIFT)
-        |  files -> Capacitor Filesystem; metadata -> IndexedDB media_queue
+ Native OS Camera (<input capture="environment">, 0.5x/HDR) + pending_photo_context in IDB
+        |  pre-resize EXIF DateTimeOriginal check + client resize 2048-2560px (WebP/JPEG 0.80-0.82)
         v
- MEDIA_REGISTER (Envelope v1)  --> task_media_assets.state = REGISTERED
+ MEDIA_REGISTER (Envelope v1 + ON_SHIFT PWA geolocation) --> task_media_assets.state = REGISTERED
         |
         v  TUS (resumable, max_concurrent_tus = 1, HEAD offset / PATCH chunks)
  Cloudflare R2   key = org/{org_id}/Projects/{project_code}_{project_slug}/Daily_Reports/{YYYY-MM-DD}/{HH-mm}_{task_key}_{employee_slug}_{NN}_{short8}.{ext}
-        |  post-finish hook: SHA-256(R2 object) == sha256_checksum ?  -> state = R2_COMPLETE (r2_uploaded_at)
+        |  post-finish hook: SHA-256(R2 object) == sha256_checksum ? -> state = R2_COMPLETE (r2_uploaded_at)
+        |  PWA hygiene hook: IMMEDIATELY evict binary image blob from local IndexedDB
         v
  Synology Cloud Sync (one-way R2 -> NAS)
         v
@@ -1167,6 +1219,16 @@ export interface ReworkAdvisorPanel {
 | Коррекция | После `CONFIRMED` правка — новая запись с `corrects_entry_id` |
 | Заморозка | Закрытие расчётного периода (`LOCKED` / `PAID` в `03`) вызывает `rpc_v1_freeze_node2_period`; строки периода становятся неизменяемыми (`[INV-03]`, триггер `trg_daily_time_entries_frozen`), корректировки идут записями открытого периода |
 
+### 18.3. Двусторонняя передача участка простым языком между личными смартфонами (`task_handover_pacts`)
+
+Когда один электромонтажник передаёт незаконченный участок или комнату другому (между двумя личными BYOD-смартфонами через push/realtime онлайн либо офлайн через динамический QR-код / 6-символьный код передачи `handover_token`, сканируемый камерой коллеги), оформляется запись `public.task_handover_pacts` без юридического канцелярита:
+
+1. **Подтверждение сдающего (`outgoing_confirmed_at`):** уходящий монтажник нажимает кнопку с прямой формулировкой:
+   - **«Передаю участок — моя часть сделана по правилам»** (*"Handing over — my part is done to spec"*).
+2. **Выбор принимающего (`handover_mode`):** заходящий на участок монтажник выбирает одно из двух понятных действий:
+   - **`TRUST_FAST_TRACK` — «Принять сразу на доверии» (*"Accept right away"*):** *«Принимаю без осмотра. Если при сдаче этапа найдут общий недочёт — исправляем вместе пропорционально сделанному объёму»* (`incoming_confirmed_at` проставляется мгновенно; ответственность по вехе делится пропорционально долям `task_crew_splits`, а событие логируется в аналитику парного доверия `P5`).
+   - **`INCOMING_INSPECTION_WINDOW` — «Сначала проверить (20 мин)» (*"Check first — 20 min"*):** *«Сейчас осмотрю участок и отмечу фото замечаний, чтобы отвечать только за свою работу»* (открывает окно `handover_inspection_window_minutes` из `Rules Engine` с `inspection_window_expires_at` для фотофиксации чужих недочётов в `pre_existing_defects`; **режим доступен сразу без ожидания**, если предыдущий монтажник уже уехал с объекта или недоступен — `outgoing_unreachable = TRUE`).
+
 ---
 
 ## 19. Контракт интерфейса `Field Rugged`
@@ -1180,12 +1242,12 @@ export interface ReworkAdvisorPanel {
 | Z-полосы | Высоты окрашиваются токенами `--z-band-1-floor`..`--z-band-5-ceiling` (`0–450`, `500–850`, `900–1250`, `1350–1750`, `1800+ mm`) |
 | Цвета труб | Красная — пол/стяжка, синяя — потолок (токены `Node X-Ray`) |
 | `dod_checklist` | Один экран, крупные переключатели, одна кнопка «Сдать задачу» (§11.8) |
-| Навигация | `Мои задачи` -> `Комната` -> `Задача` -> `Чек-лист`; из комнаты доступны `Node X-Ray`, pull-листы, `VO`, `Блокировка`, `Дефект` |
+| Навигация | Шесть рабочих вкладок без единого символа `€`: `Задачи`, `Чертёж / Рентген узла`, `Протяжка`, `Чек-лист`, `Смена`, `Передача работы`; личные данные — в отдельной вкладке профиля `Мои начисления` (`My Pay`, только `BYOD_PERSONAL_PWA`, шторка `•••• €` по умолчанию, `DESIGN.md` §7.6) |
 | `Helper Subtitle` | Полоса выбора языка второй строки: `Off | RU | Punjabi | Urdu | EL`; выбор хранится в `meta.helper_subtitle`; основная строка — `BS 7671 English`; `dir="auto"` для письменностей справа налево |
 | Состояние сети | Постоянный индикатор: `OFFLINE`, число `QUEUED` мутаций, число медиа в очереди `TUS` |
 | Конфликт | Красная плашка `has_sync_conflict` с ссылкой на причину |
-| Режим маскирования | При `mask_norms_in_field_app = TRUE` компоненты норм и `€` не монтируются |
-| Нет денег | В полевых компонентах и `DTO` отсутствуют `*_cents` и знак валюты |
+| Режим маскирования | При `mask_norms_in_field_app = TRUE` или `norm_maturity_status = 'SHADOW_RUN'` компоненты плановых норм не монтируются |
+| Изоляция денег | На всех рабочих вкладках и в `DTO` узла `Node 2` отсутствуют `*_cents` и знак валюты; в `BORROWED_DEVICE_SESSION` и `BENCH_DRAWING_VIEWER` вкладка `Мои начисления` не существует |
 
 ---
 
@@ -1310,16 +1372,40 @@ begin
 end $$;
 ```
 
-### 21.2. Параметры узла, слепки, геозоны
+### 21.2. Параметры узла, перечисления, слепки, геозоны
 
 ```sql
+-- Shared ENUM installation_stage declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM task_origin_kind declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM cancellation_status declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM conductor_disposition declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM pull_status declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM signal_severity declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM norm_maturity_status declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM employee_trust_level declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM project_stand_down_status declared in 00_MASTER_CONTEXT §4.3
+
+create type public.field_session_mode as enum ('BYOD_PERSONAL_PWA','BORROWED_DEVICE_SESSION','BENCH_DRAWING_VIEWER');
+create type public.capture_freshness_status as enum ('CAPTURE_FRESH_VERIFIED','LATE_GALLERY_UPLOAD');
+create type public.pre_cover_verification_mode as enum ('NONE','PRE_COVER_CONTINUITY_IR','PRE_COVER_CONDUIT_ROPE_AND_CAPS');
+create type public.handover_mode as enum ('TRUST_FAST_TRACK','INCOMING_INSPECTION_WINDOW');
+create type public.claim_candidate_kind as enum ('VARIATION_ORDER','EXTENSION_OF_TIME','COMBINED_VO_EOT');
+
 -- @invariant [INV-02] [INV-09]
 create table field_runtime_settings (
   id uuid primary key default public.gen_uuid_v7(),
   organization_id uuid not null unique references organizations(id),
   mask_norms_in_field_app boolean not null default true,
-  gallery_upload_allowed boolean not null default false,
-  rules_version_id uuid not null,                      -- rules_snapshot (CTR-08), без FK между узлами
+  min_photo_long_edge_px integer not null default 1280,     -- MIN_PHOTO_RESOLUTION_FLOOR (1280x720)
+  min_photo_short_edge_px integer not null default 720,
+  target_photo_long_edge_min_px integer not null default 2048,
+  target_photo_long_edge_max_px integer not null default 2560,
+  fresh_gallery_window_minutes integer not null,            -- из rules_snapshot (CTR-08), без .default()
+  handover_inspection_window_minutes integer not null,      -- из rules_snapshot (CTR-08)
+  realtime_evidence_sla_minutes integer not null,           -- из rules_snapshot (CTR-08)
+  claim_single_block_minutes_tenths integer not null,       -- из rules_snapshot (CTR-08)
+  claim_cumulative_window_minutes_tenths integer not null,  -- из rules_snapshot (CTR-08)
+  rules_version_id uuid not null,                           -- rules_snapshot (CTR-08), без FK между узлами
   verification_sla_minutes integer not null,
   geofence_radius_default_m integer not null,
   opening_tolerance_diameter_mm integer not null,
@@ -1332,8 +1418,13 @@ create table field_runtime_settings (
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   row_version bigint not null default 1,
-  constraint frs_gallery_off check (gallery_upload_allowed = false),
+  constraint frs_photo_bounds check (min_photo_long_edge_px >= 1280 and min_photo_short_edge_px >= 720
+    and target_photo_long_edge_min_px >= 2048 and target_photo_long_edge_max_px <= 2560
+    and target_photo_long_edge_min_px <= target_photo_long_edge_max_px),
   constraint frs_positive check (verification_sla_minutes > 0 and geofence_radius_default_m > 0
+    and fresh_gallery_window_minutes > 0 and handover_inspection_window_minutes > 0
+    and realtime_evidence_sla_minutes > 0 and claim_single_block_minutes_tenths > 0
+    and claim_cumulative_window_minutes_tenths > 0
     and opening_tolerance_diameter_mm >= 0 and opening_tolerance_z_center_mm >= 0
     and max_offline_hours > 0 and benchmark_agreement_ttl_hours > 0
     and xray_prefetch_days >= 0 and clock_skew_tolerance_ms > 0),
@@ -1481,9 +1572,13 @@ create table field_tasks (
   id uuid primary key default public.gen_uuid_v7(),
   organization_id uuid not null references organizations(id),
   project_id uuid not null references projects(id),
+  origin_project_id uuid references projects(id),                    -- для WARRANTY_DLP (read-only аналитика P5)
   source_snapshot_id uuid references node2_snapshots(id),           -- CTR-01 snapshot (task_origin_kind = BASE_CONTRACT)
   task_key text not null,
   task_origin_kind task_origin_kind not null default 'BASE_CONTRACT',
+  norm_maturity_status public.norm_maturity_status not null default 'SHADOW_RUN',
+  is_point_of_no_return boolean not null default false,
+  is_critical_path boolean not null default false,
   stage installation_stage not null,
   floor_id uuid, room_id uuid, floor_label text, room_label text,   -- идентификаторы Node 1 без FK
   catalog_ref jsonb not null,                                        -- {sku_code | assembly_id}
@@ -1517,6 +1612,7 @@ create table field_tasks (
   constraint ft_done_qty check (done_qty_milli >= 0 and done_qty_milli <= qty_milli),
   constraint ft_z_pair check ((z_datum is null) = (z_mm is null)),
   constraint ft_vo_link check (task_origin_kind <> 'EXTRA_WORK' or vo_id is not null),
+  constraint ft_warranty_origin check (task_origin_kind <> 'WARRANTY_DLP' or origin_project_id is not null),
   constraint ft_quote_snapshot check (task_origin_kind <> 'BASE_CONTRACT' or source_snapshot_id is not null)
 );
 create index ft_project_stage_idx on field_tasks (organization_id, project_id, stage, status);
@@ -1600,6 +1696,11 @@ create table task_checklist_runs (
   template_key text not null,
   template_version integer not null,
   gate_code text,
+  pre_cover_verification_mode public.pre_cover_verification_mode not null default 'NONE',
+  bore_passability_verified boolean not null default false,
+  draw_rope_left_in_place boolean not null default false,
+  end_caps_sealed boolean not null default false,
+  pre_cover_verified_at timestamptz,
   run_seq integer not null default 1,
   status text not null default 'OPEN' check (status in ('OPEN','SIGNED_MEDIA_PENDING','PASSED','FAILED')),
   started_by uuid references employees(id),
@@ -1614,6 +1715,12 @@ create table task_checklist_runs (
   row_version bigint not null default 1,
   constraint tcr_shape check ((run_kind = 'DOD' and task_id is not null) or (run_kind = 'MILESTONE' and task_id is null)),
   constraint tcr_passed_stamp check (milestone_passed_at is null or (run_kind = 'MILESTONE' and status = 'PASSED')),
+  constraint tcr_precover_conduit_gate check (
+    pre_cover_verification_mode <> 'PRE_COVER_CONDUIT_ROPE_AND_CAPS' or status <> 'PASSED'
+    or (bore_passability_verified and draw_rope_left_in_place and end_caps_sealed and pre_cover_verified_at is not null)),
+  constraint tcr_precover_ir_gate check (
+    pre_cover_verification_mode <> 'PRE_COVER_CONTINUITY_IR' or status <> 'PASSED'
+    or pre_cover_verified_at is not null),
   constraint tcr_sign_stamp check (run_kind = 'DOD' or status = 'OPEN' or (signed_by_employee_id is not null and signed_role is not null))
 );
 create unique index tcr_dod_seq_uidx on task_checklist_runs (task_id, run_seq) where run_kind = 'DOD';
@@ -1696,25 +1803,33 @@ create table task_media_assets (
   organization_id uuid not null references organizations(id),
   project_id uuid not null references projects(id),
   task_id uuid references field_tasks(id),
+  floor_id uuid,
   room_id uuid,
+  node_id uuid,
   subject_type text not null check (subject_type in ('TASK','CHECKLIST_ITEM','DEFECT','VO','BLOCKED_EVENT',
-                                                     'BUILDER_ITEM','PULL_ITEM','INSPECTION','REWORK')),
+                                                     'BUILDER_ITEM','PULL_ITEM','INSPECTION','REWORK','HANDOVER','FRICTION_EVENT')),
   subject_id uuid not null,
   checklist_item_id uuid references task_checklist_items(id),
   client_media_id uuid not null,
   captured_by uuid not null references employees(id),
   shift_id uuid,                                                     -- смена Node 5 в статусе ON_SHIFT
   purpose text not null check (purpose in ('DOD_EVIDENCE','MILESTONE_EVIDENCE','AS_BUILT','PULL_PROOF','DEFECT',
-    'BASELINE','VO_BEFORE','VO_VOICE','BLOCKER_EVIDENCE','HOLE_VERIFY','INSTRUMENT_VIDEO','REWORK_AFTER','INSPECTION_VISIT')),
+    'BASELINE','VO_BEFORE','VO_VOICE','BLOCKER_EVIDENCE','HOLE_VERIFY','INSTRUMENT_VIDEO','REWORK_AFTER',
+    'INSPECTION_VISIT','HANDOVER_INSPECTION','FRICTION_EVIDENCE')),
   media_type text not null check (media_type in ('PHOTO','VIDEO','AUDIO')),
-  capture_source text not null default 'IN_APP_CAMERA' check (capture_source = 'IN_APP_CAMERA'),
-  resolution_label text not null check (resolution_label in ('1280x720','720x1280','AUDIO_ONLY')),
+  capture_source text not null default 'NATIVE_OS_CAMERA'
+    check (capture_source in ('NATIVE_OS_CAMERA','FRESH_ON_SHIFT_GALLERY')),
+  capture_freshness_status public.capture_freshness_status not null default 'CAPTURE_FRESH_VERIFIED',
+  width_px integer,
+  height_px integer,
+  resolution_label text not null,
   duration_ms integer check (duration_ms is null or (duration_ms > 0 and duration_ms <= 90000)),
   size_bytes bigint not null check (size_bytes > 0),
   sha256_checksum char(64) not null check (sha256_checksum ~ '^[0-9a-f]{64}$'),
   captured_at_device timestamptz not null,
+  exif_datetime_original timestamptz,
   exif_present boolean not null default false,
-  gps_captured boolean not null default false,
+  gps_captured boolean not null default false,                       -- координаты конверта PWA (navigator.geolocation ON_SHIFT)
   gps_lat_e7 integer, gps_lon_e7 integer, gps_accuracy_dm integer,
   geofence_status text not null check (geofence_status in ('VERIFIED','NO_EXIF','OUT_OF_GEOFENCE')),
   photo_quality_score smallint check (photo_quality_score between 1 and 5),
@@ -1726,9 +1841,14 @@ create table task_media_assets (
   updated_at timestamptz not null default now(),
   row_version bigint not null default 1,
   unique (organization_id, client_media_id),
+  constraint tma_photo_min_floor check (
+    media_type <> 'PHOTO' or (width_px is not null and height_px is not null
+      and greatest(width_px, height_px) >= 1280 and least(width_px, height_px) >= 720
+      and greatest(width_px, height_px) <= 2560)),
   constraint tma_gps_shape check (gps_captured = (gps_lat_e7 is not null and gps_lon_e7 is not null)),
   constraint tma_gps_on_shift check (not gps_captured or shift_id is not null),
-  constraint tma_geofence_verified check (geofence_status <> 'VERIFIED' or (gps_captured and exif_present)),
+  constraint tma_geofence_verified check (geofence_status <> 'VERIFIED'
+    or (gps_captured and capture_freshness_status = 'CAPTURE_FRESH_VERIFIED')),
   constraint tma_r2_stamp check (state not in ('R2_COMPLETE','NAS_VERIFIED') or (r2_uploaded_at is not null and r2_object_key is not null)),
   constraint tma_nas_stamp check (state <> 'NAS_VERIFIED' or (nas_verified_at is not null and nas_sha256 = sha256_checksum)),
   constraint tma_key_prefix check (r2_object_key is null or r2_object_key like ('org/' || organization_id::text || '/%'))
@@ -2265,6 +2385,85 @@ create trigger trg_offline_mutation_log_frozen_cols before update on offline_mut
     'device_captured_at','employee_id','seq','envelope_id');
 create trigger trg_offline_mutation_log_no_delete before delete on offline_mutation_log
   for each row execute function node2.tg_immutable();
+
+-- @invariant [INV-02] [INV-04]  @contract [CTR-04]
+-- Двусторонняя передача участка простым языком между личными BYOD-смартфонами (§18.3)
+create table public.task_handover_pacts (
+  id uuid primary key default public.gen_uuid_v7(),
+  organization_id uuid not null references public.organizations(id),
+  project_id uuid not null references public.projects(id),
+  task_id uuid not null references public.field_tasks(id),
+  room_id uuid,
+  outgoing_employee_id uuid references public.employees(id),
+  outgoing_unreachable boolean not null default false,
+  outgoing_confirmed_at timestamptz,
+  incoming_employee_id uuid not null references public.employees(id),
+  handover_mode public.handover_mode not null,
+  handover_token char(6),
+  incoming_confirmed_at timestamptz,
+  inspection_window_opened_at timestamptz,
+  inspection_window_expires_at timestamptz,
+  flagged_defect_count integer not null default 0 check (flagged_defect_count >= 0),
+  state text not null default 'PENDING_INCOMING'
+    check (state in ('PENDING_INCOMING','INSPECTION_OPEN','COMPLETED','SUPERSEDED')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  row_version bigint not null default 1,
+  constraint thp_outgoing_shape check (outgoing_unreachable or outgoing_employee_id is not null),
+  constraint thp_distinct_peers check (outgoing_employee_id is null or outgoing_employee_id <> incoming_employee_id),
+  constraint thp_trust_requires_outgoing check (handover_mode <> 'TRUST_FAST_TRACK'
+    or (not outgoing_unreachable and outgoing_confirmed_at is not null)),
+  constraint thp_window_bounds check (handover_mode <> 'INCOMING_INSPECTION_WINDOW'
+    or (inspection_window_opened_at is not null and inspection_window_expires_at > inspection_window_opened_at))
+);
+create index thp_task_idx on public.task_handover_pacts (organization_id, task_id, state);
+
+-- @invariant [INV-01] [INV-02]  @contract [CTR-05]
+-- Ступень 1 фильтра помех: микро-простои и проверка Real-Time Evidence SLA (§7.5)
+create table public.project_friction_events (
+  id uuid primary key default public.gen_uuid_v7(),
+  organization_id uuid not null references public.organizations(id),
+  project_id uuid not null references public.projects(id),
+  task_id uuid references public.field_tasks(id),
+  blocked_event_id uuid references public.blocked_events(id),
+  reported_by uuid not null references public.employees(id),
+  friction_reason text not null,
+  is_critical_path boolean not null default false,
+  duration_minutes_tenths integer not null check (duration_minutes_tenths > 0),
+  event_started_at timestamptz not null,
+  evidence_captured_at timestamptz,
+  evidence_sla_met boolean not null default false,
+  severity public.signal_severity not null default 'SILENT_LEDGER_TAG',
+  claim_candidate_id uuid,                                           -- FK ниже на claim_candidates(id)
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  row_version bigint not null default 1
+);
+create index pfe_project_idx on public.project_friction_events (organization_id, project_id, event_started_at);
+
+-- Ступень 2 фильтра помех: карточка управленческого сигнала CLAIM_CANDIDATE (VO / EOT, §7.5)
+create table public.claim_candidates (
+  id uuid primary key default public.gen_uuid_v7(),
+  organization_id uuid not null references public.organizations(id),
+  project_id uuid not null references public.projects(id),
+  claim_kind public.claim_candidate_kind not null,
+  trigger_reason text not null check (trigger_reason in ('SINGLE_BLOCK_THRESHOLD','CRITICAL_PATH','CUMULATIVE_WINDOW')),
+  accumulated_minutes_tenths integer not null check (accumulated_minutes_tenths > 0),
+  all_evidence_sla_met boolean not null default false,
+  severity public.signal_severity not null default 'DECISION_SIGNAL' check (severity = 'DECISION_SIGNAL'),
+  status text not null default 'OPEN' check (status in ('OPEN','PROMOTED_TO_VO_EOT','DISMISSED')),
+  decided_by uuid references public.employees(id),
+  decided_at timestamptz,
+  decision_reason text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  row_version bigint not null default 1,
+  constraint cc_decision_reason check (status = 'OPEN'
+    or (decided_by is not null and decided_at is not null and length(btrim(decision_reason)) >= 3))
+);
+alter table public.project_friction_events add constraint fk_pfe_claim_candidate
+  foreign key (claim_candidate_id) references public.claim_candidates(id);
+create index cc_project_status_idx on public.claim_candidates (organization_id, project_id, status);
 ```
 
 ### 21.10. `ENABLE` + `FORCE ROW LEVEL SECURITY`, версии строк, права
@@ -2279,7 +2478,8 @@ begin
     'field_tasks','task_assignments','task_crew_splits','field_norm_values','task_checklist_runs','task_checklist_items',
     'milestone_run_tasks','task_media_assets','qa_verdicts','pre_existing_defects','voice_variation_orders',
     'blocked_events','spec_change_alerts','rework_orders','rework_advisor_panels','norm_benchmark_sessions',
-    'builder_work_items','conduit_pull_items','daily_time_entries','offline_mutation_log']
+    'builder_work_items','conduit_pull_items','daily_time_entries','offline_mutation_log',
+    'task_handover_pacts','project_friction_events','claim_candidates']
   loop
     execute format('alter table public.%I enable row level security', t);
     execute format('alter table public.%I force row level security', t);
@@ -2292,7 +2492,8 @@ begin
     'field_runtime_settings','project_site_geofences','checklist_templates','field_tasks','task_assignments',
     'task_crew_splits','field_norm_values','task_checklist_runs','task_checklist_items','task_media_assets',
     'pre_existing_defects','voice_variation_orders','blocked_events','spec_change_alerts','rework_orders',
-    'norm_benchmark_sessions','builder_work_items','conduit_pull_items','daily_time_entries']
+    'norm_benchmark_sessions','builder_work_items','conduit_pull_items','daily_time_entries',
+    'task_handover_pacts','project_friction_events','claim_candidates']
   loop
     execute format('create trigger trg_%s_row_version before update on public.%I
                     for each row execute function node2.tg_bump_row_version()', t, t);
@@ -2326,12 +2527,13 @@ create policy task_crew_splits_sel_eng on task_crew_splits for select to authent
 create policy task_crew_splits_sel_own on task_crew_splits for select to authenticated
   using (node2.row_ok(organization_id, 'field.read_own') and node2.is_assigned(task_id));
 
--- ===== field_norm_values: маскирование норм (WORKER_VIEW) =====
+-- ===== field_norm_values: маскирование норм (WORKER_VIEW и SHADOW_RUN) =====
 create policy field_norm_values_sel_eng on field_norm_values for select to authenticated
   using (node2.row_ok(organization_id, 'field.read'));
 create policy field_norm_values_sel_own on field_norm_values for select to authenticated
   using (node2.row_ok(organization_id, 'field.read_own') and not node2.norms_masked(organization_id)
-         and task_id is not null and node2.is_assigned(task_id));
+         and task_id is not null and node2.is_assigned(task_id)
+         and exists (select 1 from field_tasks ft where ft.id = task_id and ft.norm_maturity_status = 'LIVE_VALIDATED'));
 
 -- ===== шаблоны =====
 create policy checklist_templates_sel on checklist_templates for select to authenticated
@@ -2460,6 +2662,22 @@ create policy project_site_geofences_upd on project_site_geofences for update to
   with check (node2.row_ok(organization_id, 'qa.geofence.write'));
 create policy node2_snapshots_sel on node2_snapshots for select to authenticated
   using (node2.row_ok(organization_id, 'field.read'));
+
+-- ===== передача участков и двухступенчатый фильтр помех -> CLAIM_CANDIDATE =====
+create policy task_handover_pacts_sel_eng on task_handover_pacts for select to authenticated
+  using (node2.row_ok(organization_id, 'field.read'));
+create policy task_handover_pacts_sel_own on task_handover_pacts for select to authenticated
+  using (node2.row_ok(organization_id, 'field.read_own')
+         and (outgoing_employee_id = auth.uid() or incoming_employee_id = auth.uid() or node2.is_assigned(task_id)));
+create policy project_friction_events_sel_eng on project_friction_events for select to authenticated
+  using (node2.row_ok(organization_id, 'field.read'));
+create policy project_friction_events_sel_own on project_friction_events for select to authenticated
+  using (node2.row_ok(organization_id, 'field.read_own') and reported_by = auth.uid());
+create policy claim_candidates_sel_eng on claim_candidates for select to authenticated
+  using (node2.row_ok(organization_id, 'field.read'));
+create policy claim_candidates_upd_dir on claim_candidates for update to authenticated
+  using (node2.row_ok(organization_id, 'qa.dispatch.write'))
+  with check (node2.row_ok(organization_id, 'qa.dispatch.write'));
 ```
 
 ### 21.12. Функция статуса шлюза холда
@@ -2538,13 +2756,16 @@ left join field_norm_values nv on nv.subject_kind = 'TASK_SEEDED' and nv.subject
 
 create view qa_queue_v with (security_invoker = true) as
 select ft.id as task_id, ft.project_id, ft.task_key, ft.stage, ft.room_label, ft.status, ft.submitted_at,
-       ft.verification_sla_due_at, ft.submit_media_state,
+       ft.is_point_of_no_return, ft.verification_sla_due_at, ft.submit_media_state,
        case when ft.verification_sla_due_at is null then 'ON_TIME'
             when now() >= ft.verification_sla_due_at then 'OVERDUE_ALERT'
             when now() >= ft.verification_sla_due_at - (ft.verification_sla_due_at - ft.submitted_at) / 4 then 'DUE_SOON'
             else 'ON_TIME' end as sla_state,                          -- только сигнал, статус задачи не меняется
-       (select count(*) from task_media_assets m where m.task_id = ft.id and m.geofence_status <> 'VERIFIED') as media_flag_count
-from field_tasks ft where ft.status in ('SUBMITTED','NEED_INSPECTION');
+       (select count(*) from task_media_assets m where m.task_id = ft.id
+          and (m.geofence_status <> 'VERIFIED' or m.capture_freshness_status <> 'CAPTURE_FRESH_VERIFIED')) as media_flag_count
+from field_tasks ft
+where ft.status in ('SUBMITTED','NEED_INSPECTION')
+  and (ft.is_point_of_no_return = true or ft.status = 'NEED_INSPECTION'); -- фокус удалённой очереди строго на точках невозврата
 
 create view engineering_rework_panel_v with (security_invoker = true) as
 select r.id as rework_id, r.task_id, r.queue, r.cause_code, r.fault_employee_id, r.assignee_employee_id,
@@ -2791,6 +3012,9 @@ alter function public.rpc_v1_sync_field_mutations(jsonb) owner to app_rpc;
 | `conduit_pull_items` | `Rs` | `Rs` + `W*` | `Rs` + `W*` | `Rs` + `W*` | `R` + `W*` | — | `R` + `W*` | `R` | — |
 | `daily_time_entries` | `Rs` + `W*` | `Rs` + `W*` | `Rs` + `W*` | `Rs` + `W*` | `Rs` + `W*` | — | `R` + `W*` | `R` | — |
 | `project_site_geofences` | `Rs` | `Rs` | `Rs` | `Rs` | `R` | — | `RW` | `RW` | — |
+| `task_handover_pacts` | `Rs` + `W*` | `Rs` + `W*` | `Rs` + `W*` | `Rs` + `W*` | `R` | — | `R` + `W*` | `R` | — |
+| `project_friction_events` | `Rs` + `W*` | `Rs` + `W*` | `Rs` + `W*` | `Rs` + `W*` | `R` | — | `R` + `W*` | `R` | — |
+| `claim_candidates` | — | — | — | — | `R` | — | `RW` | `RW` | — |
 | `field_runtime_settings` | `R` | `R` | `R` | `R` | `R` | — | `R` | `RW` | — |
 | `node2_snapshots` | — | — | — | — | `R` | — | `R` | `R` | — |
 
@@ -2820,7 +3044,7 @@ alter function public.rpc_v1_sync_field_mutations(jsonb) owner to app_rpc;
 | 14 | Приём `[CTR-01]` с `ABANDONED_IN_PLACE` | Жилы задачи: `stripped_at IS NOT NULL`, `live_pull_list_v` без них, принятые строки истории сохранены |
 | 15 | `qa_verdicts` `UPDATE` / `DELETE` | `HistoricalFreezeError` |
 | 16 | `APPROVED` по фото при оценке `<= 2` или медиа вне `R2_COMPLETE` | Отказ `CHECK` / `MEDIA_MISSING` |
-| 17 | `INSERT` в `task_media_assets` с `capture_source <> IN_APP_CAMERA` или с GPS без `shift_id` | Нарушение `CHECK` |
+| 17 | `INSERT` в `task_media_assets` с разрешением ниже `1280x720` (`MIN_PHOTO_RESOLUTION_FLOOR`) или с GPS без `shift_id` | Нарушение `CHECK` |
 | 18 | Вторая активная сессия `norm_benchmark_sessions` у сотрудника | Нарушение уникального индекса |
 | 19 | `rework_orders` с `fault_employee_id` на задаче с `THIRD_PARTY_DAMAGE` | `THIRD_PARTY_NO_FAULT` |
 | 20 | `rework_orders` при `discovery_context = LATER_STAGE_WORK` после `APPROVED` | `escaped_qa_defect = TRUE`, заполнены `escaped_verdict_id` и рецензент |

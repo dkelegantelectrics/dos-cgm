@@ -239,6 +239,10 @@ $\Delta Z=\text{leg}_a+\text{leg}_b$. Для межэтажных участко
 | `CONTRACT_VOID_AFTER_FIELD_START` | `ERROR` | `VOID_SIGNED_CONTRACT` при `projects.field_work_started_at IS NOT NULL` |
 | `CONVERSION_MANUAL_DECISION_REQUIRED` | `WARNING` | Узел без однозначного соответствия в таблице конверсии |
 | `EMPTY_TRAY_SPUR` | `WARNING` | Ответвление лотка без жил после очистки (разд. 4.4) |
+| `STAND_DOWN_ACTIVE` | `HARD_BLOCK` | Превышен порог `stand_down_burn_gap_bps` (`00_MASTER_CONTEXT.md` §2.1): запрет новых `CLOCK_IN` и старта новых задач на проекте до разбора `DIRECTOR` / `VO` / `STAND_DOWN_OVERRIDDEN` с обязательным `stand_down_reason` |
+| `OFFLINE_SYNC_STALE` | `DECISION_SIGNAL` | `last_sync_at` активного BYOD-устройства бригады проекта старше `stand_down_sync_grace_minutes` (`stand_down_status = 'SYNC_STALE_WARNING'`, защита от ложной блокировки при работе в подвале) |
+
+**Предохранитель `Stand-Down` на `public.projects` (`00_MASTER_CONTEXT.md` §2.1).** Таблица `projects` хранит `stand_down_status public.project_stand_down_status NOT NULL DEFAULT 'NORMAL_OPS'` (`'NORMAL_OPS'`, `'SYNC_STALE_WARNING'`, `'STAND_DOWN_ACTIVE'`, `'STAND_DOWN_OVERRIDDEN'`), а также `stand_down_reason text`, `stand_down_override_until timestamptz` и `stand_down_overridden_by uuid REFERENCES public.employees(id)`. Переход в `'STAND_DOWN_OVERRIDDEN'` разрешён только `DIRECTOR` с непустым `stand_down_reason` и явным сроком `stand_down_override_until`.
 
 ### 1.6. `Saved Presets` и семантика `Copy-on-Insert`
 
@@ -299,9 +303,11 @@ $\Delta Z=\text{leg}_a+\text{leg}_b$. Для межэтажных участко
 
 | Сущность | Что это | Ключевые поля |
 | :--- | :--- | :--- |
-| `catalog_item` | Элементарная единица материала, работы или услуги | `sku_code` (уникален в организации), `item_kind` (`MATERIAL`, `LABOR`, `SERVICE`), `cost_class`, `unit`, `purchase_cost_cents`, `sale_price_cents`, `norm_minutes_tenths`, `stage`, `catalog_sub_group`, `cancellation_status` |
-| `point_assembly` | Типовой сборочный узел точки на плане | `assembly_code`, `assembly_components[]` (`sku_code`, `qty`, `condition`), `stage_split`, `cancellation_status` |
-| `containment_assembly` | Погонная сборка линейной трассы (`Cable Tray`, `Trunking`) | `assembly_code`, `carrier_kind`, `width_mm`, `height_mm`, автодобор крепежа, фасонины (углы, тройники, переходы), перегородок `Divider` |
+| `catalog_item` | Элементарная единица материала, работы или услуги | `sku_code` (уникален в организации), `item_kind` (`MATERIAL`, `LABOR`, `SERVICE`), `cost_class`, `unit`, `purchase_cost_cents`, `sale_price_cents`, `norm_minutes_tenths`, `norm_maturity_status`, `stage`, `catalog_sub_group`, `cancellation_status` |
+| `point_assembly` | Типовой сборочный узел точки на плане | `assembly_code`, `assembly_components[]` (`sku_code`, `qty`, `condition`), `stage_split`, `norm_maturity_status`, `cancellation_status` |
+| `containment_assembly` | Погонная сборка линейной трассы (`Cable Tray`, `Trunking`) | `assembly_code`, `carrier_kind`, `width_mm`, `height_mm`, `norm_maturity_status`, автодобор крепежа, фасонины (углы, тройники, переходы), перегородок `Divider` |
+
+**Зрелость нормы (`norm_maturity_status`).** Все три сущности каталога (`catalog_items`, `point_assemblies`, `containment_assemblies`) несут колонку `norm_maturity_status public.norm_maturity_status NOT NULL DEFAULT 'SHADOW_RUN'` (`00_MASTER_CONTEXT.md` §4.3: `'SHADOW_RUN'`, `'LIVE_VALIDATED'`). Значение переносится в каждую строку `quote_lines`, в задачи слепка `[CTR-01]` и построчно в `[CTR-02]` (`ApprovedEstimateSnapshot`). Перевод `'SHADOW_RUN' -> 'LIVE_VALIDATED'` требует явного утверждения `DIRECTOR` (с опорой на накопленные `shadow_run_observations` / `norm_benchmark_sessions`) и действует **строго перспективно** на новые черновики смет — ретроактивный пересчёт замороженных смет и закрытых периодов запрещён (`[INV-03]`).
 
 **`assembly_components`.** Состав точки задаётся детерминированно: `{sku_code, qty_formula, condition}`; `qty_formula` — целочисленное выражение над параметрами узла (число клавиш, глубина бокса, наличие `Wago`). Сборка раскрывается в строки сметы: материальные компоненты (`MATERIAL_SUPPLY`) и одну трудовую строку (`FIELD_LABOR`) на этап (`stage_split` задаёт, какая часть `norm_minutes_tenths` принадлежит какому этапу).
 
@@ -1865,12 +1871,16 @@ export type StageKey =
   | 'STAGE_1_BOXES' | 'STAGE_2_CONTAINMENT' | 'STAGE_3_CABLING'
   | 'STAGE_4_DB_ENCLOSURES' | 'STAGE_5_SECOND_FIX' | 'STAGE_6_TESTING_EAC';
 
+export type NormMaturityStatus = 'SHADOW_RUN' | 'LIVE_VALIDATED';
+export type ProjectStandDownStatus = 'NORMAL_OPS' | 'SYNC_STALE_WARNING' | 'STAND_DOWN_ACTIVE' | 'STAND_DOWN_OVERRIDDEN';
+
 export interface BomLine {
   line_id: string;                       // детерминированный ключ: sha256(source_key + sku_code + stage)
   source_kind: 'CATALOG_ITEM' | 'POINT_ASSEMBLY' | 'CONTAINMENT_ASSEMBLY' | 'MANUAL';
   sku_code: string | null;
   cost_class: CostClass;                 // ровно один класс на строку [INV-08]
   stage: StageKey;
+  norm_maturity_status: NormMaturityStatus; // переносится в [CTR-01] и [CTR-02] (ApprovedEstimateSnapshot)
   catalog_sub_group: string | null;      // необязательная подметка каталога, только фильтр UI
   qty_milli: bigint;                     // количество в тысячных долях единицы
   unit: 'PCS' | 'M' | 'REEL' | 'STICK' | 'COIL' | 'SET' | 'H';
@@ -1970,7 +1980,7 @@ $$N = \sum_{b \in \text{backboxes}} \sum_{g \in \text{gangs}(b)} \mathbb{1}[g \t
                                         Node 3: 0. Materials + 1..7 pockets
 ```
 
-Сборка слепка `budget_allocation_snapshot` (`snapshot_schema_version = 1`) выполняется строго при переходе `SENT -> APPROVED` (или прямом `DRAFT -> APPROVED`, разд. 9.4): каждая `BomLine` становится `lines[i]` с полями `cost_class`, `stage`, `qty`, `client_price_cents`, `material_purchase_cents`, `client_supplied`, `seeded_norm_minutes_tenths`, `labor_rate_ref`; скидка директора — в `adjustments[]` (`kind = DIRECTOR_DISCOUNT`, `amount_cents`, обязательный `reason`). Строки `ENGINEERING_SERVICE` передаются с `seeded_norm_minutes_tenths = 0`.
+Сборка слепка `budget_allocation_snapshot` (`ApprovedEstimateSnapshot`, `snapshot_schema_version = 1`) выполняется строго при переходе `SENT -> APPROVED` (или прямом `DRAFT -> APPROVED`, разд. 9.4): каждая `BomLine` становится `lines[i]` с полями `cost_class`, `stage`, `norm_maturity_status`, `qty`, `client_price_cents`, `material_purchase_cents`, `client_supplied`, `seeded_norm_minutes_tenths`, `labor_rate_ref`, а в шапке слепка фиксируется `graph_expected_roughin_cents` (ожидаемая по графу закупочная стоимость черновой корзины материалов объекта для контроля `Node 4` `#3.5`); скидка директора — в `adjustments[]` (`kind = DIRECTOR_DISCOUNT`, `amount_cents`, обязательный `reason`). Строки `ENGINEERING_SERVICE` передаются с `seeded_norm_minutes_tenths = 0`.
 
 Формулы распределения по карманам (`0. Materials`, `1. BWP`, `2. Motivation`, `3. Buffer / AWP`, `4. Taxes`, `5. Engineering & Supervision`, `6. Company Expenses`, `7. Margin`) и правило остатка центов — **только в `03_MOTIVATION_AND_7POCKETS_LEDGER.md`** (Single-Home Rule); этот раздел не дублирует формул.
 
@@ -3730,6 +3740,10 @@ export interface ProjectElectricalConfig {
   projectGroupId: string | null;           // Clone Project: общий идентификатор группы альтернатив
   signingStatus: SigningStatus;
   lockedFromStatus: SigningStatus | null;  // заполнен только при signingStatus = 'SIGNING_LOCKED'
+  standDownStatus: ProjectStandDownStatus; // предохранитель P0 <-> P1 ('NORMAL_OPS' по умолчанию)
+  standDownReason: string | null;
+  standDownOverrideUntil: string | null;
+  standDownOverriddenBy: string | null;
   rulesVersionId: string;
   earthingSystem: EarthingSystem;          // по умолчанию 'TT_CYPRUS_EAC'
   elvTopologyPolicy: ElvTopologyPolicy;    // гибкий каскад по этажам (дом) или звезда в серверную (офис)
@@ -4048,6 +4062,7 @@ export interface CatalogItem {
   workCategory: string;                    // категория изоляции 2. Motivation
   uom: 'PCS' | 'MM' | 'SET' | 'LOT';
   normMinutesTenths: number;               // 0 для MATERIAL_SUPPLY и ENGINEERING_SERVICE
+  normMaturityStatus: NormMaturityStatus;  // 'SHADOW_RUN' (default) -> 'LIVE_VALIDATED' (DIRECTOR, prospectively)
   clientSupplied: boolean;                 // вариант SKU «поставка заказчика»: материал 0 центов
   warrantyClauseKey: string | null;        // оговорка о разграничении гарантии в PDF
   cancellationStatus: CancellationStatus;
@@ -4074,6 +4089,7 @@ export interface PointAssembly {
   tab: ClaimTabKey;
   nodeKind: PlanNodeKind;
   components: AssemblyComponent[];
+  normMaturityStatus: NormMaturityStatus;
   cancellationStatus: CancellationStatus;
 }
 
@@ -4091,6 +4107,7 @@ export interface ContainmentAssembly {
     bendSku: string | null; teeSku: string | null; couplerSku: string | null;
     dividerSku: string | null; fastenerSku: string | null; pullBoxSku: string | null;
   };
+  normMaturityStatus: NormMaturityStatus;
   cancellationStatus: CancellationStatus;
 }
 
@@ -4195,6 +4212,7 @@ export interface QuoteLine {
   gangsCount: number;                      // вклад в Total Modular Gangs / Accessories
   isManual: boolean;                       // ручная строка FIELD_LABOR
   normMinutesTenths: number;
+  normMaturityStatus: NormMaturityStatus;  // переносится в [CTR-01] и [CTR-02]
   cancellationStatus: CancellationStatus;
   clientSupplied: boolean;                 // true: материал 0 центов, норма монтажа сохраняется
   sourceClaimIds: string[];
@@ -4298,6 +4316,8 @@ $$;
 -- Shared ENUM cost_class declared in 00_MASTER_CONTEXT §4.3
 -- Shared ENUM cancellation_status declared in 00_MASTER_CONTEXT §4.3
 -- Shared ENUM conductor_disposition declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM norm_maturity_status declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM project_stand_down_status declared in 00_MASTER_CONTEXT §4.3
 create type height_datum as enum ('TOP_OF_BOX_FFL','CENTER_AXIS_FFL');
 create type project_signing_status as enum ('OPEN','QUOTE_APPROVED','SIGNED','SIGNING_LOCKED','CONTRACT_VOID','ARCHIVED');
 create type earthing_system as enum ('TT_CYPRUS_EAC','TN_C_S','TN_S');
@@ -4364,6 +4384,10 @@ create table projects (
   client_display_name text not null,
   signing_status project_signing_status not null default 'OPEN',
   locked_from_status project_signing_status,               -- статус до SIGNING_LOCKED (разд. 1.5)
+  stand_down_status public.project_stand_down_status not null default 'NORMAL_OPS',
+  stand_down_reason text,
+  stand_down_override_until timestamptz,
+  stand_down_overridden_by uuid references public.employees(id),
   field_work_started_at timestamptz,                       -- из [CTR-05]: первая задача вошла в IN_PROGRESS
   contract_void_reason text,
   regulatory_profile_id text not null default 'CY_BS7671',
@@ -4384,7 +4408,10 @@ create table projects (
   check ((signing_status = 'SIGNING_LOCKED' and locked_from_status is not null)
       or (signing_status <> 'SIGNING_LOCKED' and locked_from_status is null)),
   check (locked_from_status is null or locked_from_status in ('OPEN','QUOTE_APPROVED')),
-  check (signing_status <> 'CONTRACT_VOID' or length(btrim(contract_void_reason)) >= 3)
+  check (signing_status <> 'CONTRACT_VOID' or length(btrim(contract_void_reason)) >= 3),
+  check (stand_down_status <> 'STAND_DOWN_OVERRIDDEN'
+      or (stand_down_overridden_by is not null and stand_down_override_until is not null
+          and length(btrim(stand_down_reason)) >= 3))
 );
 alter table project_groups add constraint fk_project_groups_signed
   foreign key (signed_project_id) references projects(id) deferrable initially deferred;
@@ -4462,6 +4489,7 @@ create table catalog_items (
   catalog_sub_group text,                                   -- только фильтр UI; изоляция 2. Motivation — по stage
   uom catalog_uom not null default 'PCS',
   norm_minutes_tenths integer not null default 0 check (norm_minutes_tenths >= 0),
+  norm_maturity_status public.norm_maturity_status not null default 'SHADOW_RUN',
   client_supplied boolean not null default false,          -- вариант SKU «поставка заказчика»
   warranty_clause_key text,
   cancellation_status cancellation_status not null default 'ACTIVE',
@@ -4512,6 +4540,7 @@ create table point_assemblies (
   name text not null,
   tab claim_tab_key not null,
   node_kind plan_node_kind not null,
+  norm_maturity_status public.norm_maturity_status not null default 'SHADOW_RUN',
   cancellation_status cancellation_status not null default 'ACTIVE',
   created_at timestamptz not null default now(),
   row_version bigint not null default 1,
@@ -4543,6 +4572,7 @@ create table containment_assemblies (
   divider_capable boolean not null default false,
   max_fill_bps integer not null default 4500 check (max_fill_bps between 1 and 10000),
   fittings jsonb not null default '{}',                    -- bendSku, teeSku, couplerSku, dividerSku, fastenerSku, pullBoxSku
+  norm_maturity_status public.norm_maturity_status not null default 'SHADOW_RUN',
   cancellation_status cancellation_status not null default 'ACTIVE',
   created_at timestamptz not null default now(),
   row_version bigint not null default 1,
@@ -5035,6 +5065,7 @@ create table quote_lines (
   gangs_count integer not null default 0 check (gangs_count >= 0),
   is_manual boolean not null default false,                 -- ручная строка FIELD_LABOR
   norm_minutes_tenths integer not null default 0 check (norm_minutes_tenths >= 0),
+  norm_maturity_status public.norm_maturity_status not null default 'SHADOW_RUN',
   cancellation_status cancellation_status not null default 'ACTIVE',
   client_supplied boolean not null default false,
   source_claim_ids text[] not null default '{}',

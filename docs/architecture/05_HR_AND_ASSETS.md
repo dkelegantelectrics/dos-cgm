@@ -107,6 +107,13 @@
 6. Бонус за качество (`itr_quality_bonus`) утверждает `DIRECTOR` (`PENDING_APPROVAL → APPROVED`); `Node 5` хранит лишь `itr_quality_bonus_cap_bps`.
 7. `EE` подписывает документы `STAGE_6_TESTING_EAC` и `STAGE_4_DB_ENCLOSURES` только при действующей лицензии `ETEK_REGISTRATION` (§6).
 
+### 2.7. Уровень доверия `trust_level` (`HIGH_TRUST_BENCHMARK`) и вход BYOD (`SSO + WebAuthn`)
+
+1. Каждый сотрудник имеет атрибут `employees.trust_level public.employee_trust_level NOT NULL DEFAULT 'STANDARD_TRUST'` (`00_MASTER_CONTEXT.md` §4.3: `'STANDARD_TRUST'`, `'VERIFIED_TRUST'`, `'HIGH_TRUST_BENCHMARK'`).
+2. Повышение или понижение `trust_level` (включая присвоение `'HIGH_TRUST_BENCHMARK'`) выполняется **строго решением `DIRECTOR`** через `hr.set_trust_level(employee_id, trust_level, reason)` с обязательной записью `reason` в append-only `hr_audit_log` и немедленным выпуском слепка `[CTR-07]` (`trigger_reason = 'TRUST_LEVEL_CHANGE'`).
+3. Только сотрудники со статусом `trust_level = 'HIGH_TRUST_BENCHMARK'` допускаются к назначению на задачи с новыми или стартовыми нормами `norm_maturity_status = 'SHADOW_RUN'` (§4.3).
+4. **Аутентификация BYOD без лишних киоск-PIN колонок:** поскольку основным полевым клиентом служит личный смартфон сотрудника (`BYOD_PERSONAL_PWA` в `Android Chrome` и `iOS Safari`, `02` разд. 2.1), дополнительные колонки киоск-PIN в `employees` не создаются — используется единый вход `Google Workspace SSO` / magic link `Supabase Auth` с опциональной привязкой нативной биометрии смартфона (`WebAuthn / Passkey`: Face ID / отпечаток пальца).
+
 ---
 
 ## 3. 0-секундный kill-switch
@@ -169,13 +176,13 @@
     |                                                  ------------->  |
     |                                   5. final slip closeout (03 §5.3):
     |                                      - почасовая база и статутные выплаты 100% неприкосновенны [P0/P2]
-    |                                      - зачёт до 10000 bps (100%) остатка AVAILABLE-бонусов в bonus_debt [P1]
+    |                                      - единый зачёт <= 5000 bps (50% floor) финальных AVAILABLE-бонусов [P3]
     |                                      - непокрытый остаток -> PENDING_APPROVAL DEBT_WRITE_OFF (unrecovered_loss)
 ```
 
 Передача `Node 5 → Node 3` идёт только через слепок: значение `employees[].access_revoked_before = infinity` вместе с `terminated_on` в `workforce_snapshot` (`[CTR-07]`) запускает в `Node 3` двухшаговое закрытие финального расчётного листа (`03` §5.3):
-1. Отработанная почасовая база и законные статутные выплаты остаются на `100 %` неприкосновенными (`[P0] / [P2]`), а оставшиеся на финальном листе доступные к выплате бонусы (`AVAILABLE`) направляются на погашение `bonus_debt` с потолком до **`10000 bps` (`100 %`)** (`[P1]`, с маршрутизацией возврата в `3. Buffer / AWP` открытого `origin_project_id` либо в `6. Company Expenses`, если `origin_project_id` уже `SETTLED`).
-2. Любой оставшийся непогашенный долг списывается записью `DEBT_WRITE_OFF` (`PENDING_APPROVAL` → `APPROVED`, утверждает `DIRECTOR` с `reason`) как итоговый `unrecovered_loss` — без повторного удара по `P&L`, поскольку дефицит уже суброгирован буфером `origin_project_id` в момент переделки. `Node 5` сам `bonus_debt` не читает и не изменяет. Последний расчётный лист (`payslip`) после `ARCHIVED` выдаётся `DIRECTOR`/`ACCOUNTANT` экспортом (`finance.payroll`), так как доступ самого работника закрыт.
+1. Отработанная почасовая база и законные статутные выплаты остаются на `100 %` неприкосновенными (`[P0] / [P2]`), а из финальных одобренных бонусов к выплате (`AVAILABLE`) удерживается **не более единого потолка `debt_recovery_cap_bps` (`5000 bps` = `50 %`, целочисленный `floor`, `[P3]`)** — уходящий сотрудник также гарантированно сохраняет минимум `50 %` заработанного финального бонуса (с маршрутизацией удержанной части в `3. Buffer / AWP` открытого `origin_project_id` либо в `6. Company Expenses`, если `origin_project_id` уже `SETTLED`).
+2. Весь оставшийся непокрытый перенос закрывается внутри компании записью `DEBT_WRITE_OFF` (`PENDING_APPROVAL` → `APPROVED`, утверждает `DIRECTOR` с `reason`) как итоговый `unrecovered_loss` — без повторного удара по `P&L`, поскольку дефицит уже списан в `3. Buffer / AWP` `origin_project_id` в момент переделки. `Node 5` сам `bonus_debt` не читает и не изменяет. Последний расчётный лист (`payslip`) после `ARCHIVED` выдаётся `DIRECTOR`/`ACCOUNTANT` экспортом (`finance.payroll`), так как доступ самого работника закрыт.
 
 **Таблица состояний `employment_status`:**
 
@@ -190,9 +197,9 @@
 
 Защита от потери управления: триггер `hr.employees_guard` запрещает отзыв, смену роли или архивацию последнего активного `DIRECTOR` организации (`LastDirectorProtected`).
 
-### 3.4. Телефоны и kill-switch
+### 3.4. BYOD-смартфоны, опциональные корпоративные устройства и kill-switch
 
-Корпоративный Android-телефон, закреплённый открытой строкой `asset_assignments`, получает `assets.remote_wipe_requested_at` при постоянном отзыве (или при временном, если указан `p_remote_wipe = true`). MDM-адаптер (`Edge Function`) выполняет сброс и проставляет `remote_wipe_confirmed_at`; пока устройство офлайн, его офлайн-очередь `IndexedDB` бесполезна: `rpc_v1_sync_field_mutations` отклоняет любую мутацию от мёртвой сессии (`02`).
+На личных BYOD-смартфонах сотрудников (`BYOD_PERSONAL_PWA` в `Android Chrome` и `iOS Safari`) MDM-агенты не устанавливаются: 0-секундный kill-switch мгновенно блокирует JWT на уровне `RLS` и возвращает `SESSION_REVOKED` на следующем же запросе `rpc_v1_sync_field_mutations`, после чего PWA выполняет `PURGED_REVOKED` и стирает все локальные хранилища `IndexedDB` (`02` разд. 2.4). Если за сотрудником дополнительно числится выданный корпоративный актив `asset_kind = 'PHONE'` (резервный аппарат или планшет верстака `BENCH_DRAWING_VIEWER`), открытая строка `asset_assignments` получает `assets.remote_wipe_requested_at` при постоянном отзыве.
 
 ### 3.5. Аудит
 
@@ -223,6 +230,8 @@
 - Матрица допуска — по ролям и этапам (§5).
 - Требование лицензии — всегда `HARD_GATE`, независимо от матрицы (§6).
 - Калибровка прибора — всегда `HARD_GATE` на выбор прибора (§12).
+- **Шлюз обкатки норм `SHADOW_RUN` (`HARD_BLOCK` `SHADOW_RUN_TRUST_REQUIRED`):** назначение и старт задачи со статусом `norm_maturity_status = 'SHADOW_RUN'` разрешены **строго** сотрудникам с `employees.trust_level = 'HIGH_TRUST_BENCHMARK'`; для `'STANDARD_TRUST'` и `'VERIFIED_TRUST'` возвращается `DENY` с кодом `HARD_BLOCK` `SHADOW_RUN_TRUST_REQUIRED` (никаких `SOFT_WARNING` для `SHADOW_RUN` нет).
+- **Предохранитель `STAND_DOWN_ACTIVE` (`P0 <-> P1`):** если проект находится в `projects.stand_down_status = 'STAND_DOWN_ACTIVE'`, открытие **новых** смен `CLOCK_IN` и назначение новых активных стартов на этот проект отклоняются кодом `STAND_DOWN_ACTIVE`, при этом сотрудники, уже находящиеся в `ON_SHIFT`, спокойно дорабатывают смену, сдают чек-листы и штатно выполняют `CLOCK_OUT` (`P0`).
 
 ### 4.4. Эскалация и допуск
 
@@ -306,10 +315,13 @@ export interface StageAdmissionEntry {
   required_license_kind: 'ETEK_REGISTRATION' | 'EAC_ELECTRICIAN_LICENCE' | null;
 }
 
+export type EmployeeTrustLevel = 'STANDARD_TRUST' | 'VERIFIED_TRUST' | 'HIGH_TRUST_BENCHMARK';
+
 export interface WorkforceEmployee {
   employee_id: string;
   role: EmployeeRole;
   grade: number | null;                 // grade_rank, null for functional roles
+  trust_level: EmployeeTrustLevel;      // 'HIGH_TRUST_BENCHMARK' required for SHADOW_RUN tasks
   paired_lead_id: string | null;
   employment_status: 'ACTIVE' | 'ON_LEAVE' | 'SUSPENDED' | 'OFFBOARDING' | 'ARCHIVED';
   terminated_on: string | null;         // ISO date
@@ -368,7 +380,7 @@ export function checkStageAdmission(
 - Правовая основа — исполнение трудового договора (`GDPR` ст. 6(1)(b)) и обоснованный интерес охраны объекта и проверки присутствия (ст. 6(1)(f)); перед запуском выполняется оценка воздействия (`DPIA`), работники получают уведомление о целях и сроках хранения (`GDPR` ст. 13).
 - **Минимизация:** хранятся только геоточка начала и геоточка конца (`start_*_e6`, `end_*_e6` — микроградусы типа `integer`, без `float`), точность `*_accuracy_m` и результат проверки геозоны; непрерывного трека, фоновой слежки и истории перемещений нет.
 - **Геозона:** центр и радиус объекта копируются из проекта в строку смены при начале (`site_geofence_*`, `geofence_radius_m`; значение радиуса по умолчанию — `Rules Engine`); сравнение выполняет `Edge Function`, результат `INSIDE` / `OUTSIDE` / `NO_FIX` фиксируется в `start_geofence` / `end_geofence`. `OUTSIDE` не блокирует смену: рабочий видит предупреждение, `SUPERVISOR` — флаг для сверки.
-- Один открытый `ON_SHIFT` на сотрудника (`attendance_shifts_one_open_uq`); идемпотентность по `client_uuid` (`UUIDv7`).
+- Один открытый `ON_SHIFT` на сотрудника (`attendance_shifts_one_open_uq`); идемпотентность по `client_uuid` (`UUIDv7`). При `SHIFT_START` (`CLOCK_IN`) проверяется `projects.stand_down_status`: если проект находится в `'STAND_DOWN_ACTIVE'`, открытие **новой** смены отклоняется (`HARD_BLOCK` `STAND_DOWN_ACTIVE`), но уже открытая смена `ON_SHIFT` никогда не прерывается принудительно (`00_MASTER_CONTEXT.md` §2.1).
 - `worked_minutes` вычисляется как разность `ended_at − started_at − break_minutes` (колонка `GENERATED`); смена, не закрытая за `max_shift_hours` (`Rules Engine`), переводится заданием в `AUTO_CLOSED` и не идёт в ведомость до подтверждения.
 - **Исправление табеля** — `correction_status`: `NONE → PENDING_APPROVAL → APPROVED | REJECTED`; закрытая смена меняется только после утверждения `DIRECTOR` (`reason` в `hr_audit_log`).
 - Те же события `SHIFT_START` / `SHIFT_END` приходят и в `Node 2` (пакет `Offline Mutation Envelope v1`): `Edge Function` `hr_attendance_ingest` записывает событие в оба узла по `client_uuid`; поле `worked_hours[]` слепка `[CTR-04]` формирует `Node 2`, межузловых чтений нет.
@@ -440,12 +452,12 @@ export function checkStageAdmission(
 
 ### 9.1. Сигналы (`escalation_signal`)
 
-Раздел — единственный дом определения `performance_escalation` (`03` ссылается сюда). Выработочные сигналы вычисляются только при `mask_norms_in_field_app = FALSE` (нормы сверены и видны работнику); любой сигнал — лишь предложение для человека: перед любым решением обязательна проверка нормы `norm_benchmark_sessions` (§9.3), а решение создаётся в `PENDING_APPROVAL` (`Human-in-the-Loop`, `[INV-06]`).
+Раздел — единственный дом определения `performance_escalation` (`03` ссылается сюда). **Все часы и задачи контура `norm_maturity_status = 'SHADOW_RUN'` полностью исключены из расчёта сигналов эффективности и `PIP`** (чтобы обкатка неоткалиброванных норм никогда не создавала кадровых рисков для эталонных мастеров `HIGH_TRUST_BENCHMARK`, `[P2]`). Выработочные сигналы вычисляются только по проверенному контуру `'LIVE_VALIDATED'` при `mask_norms_in_field_app = FALSE`; любой сигнал — лишь предложение для человека: перед любым решением обязательна проверка нормы `norm_benchmark_sessions` (§9.3), а решение создаётся в `PENDING_APPROVAL` (`Human-in-the-Loop`, `[INV-06]`).
 
 | Сигнал | Условие по умолчанию (ключи `Rules Engine`, §14) | Источник |
 | :--- | :--- | :--- |
-| `LOW_OUTPUT_SHIFTS` | не менее `escalation_low_output_shift_count` (`3`) смен за скользящее окно `escalation_window_days` (`14`), в которых принятые нормы ниже `pip_shift_output_floor_bps` (`7000`) дневной нормы | `[CTR-04]` (`accepted_norm_minutes_tenths`, `worked_minutes`) |
-| `LOW_MONTHLY_OUTPUT` | `2` подряд ежемесячных расчёта с `monthly_piece_to_base_bps` $= \lfloor P_{m,\text{piece}}\cdot 10000 / B_{m,\text{worked}}\rfloor$ ниже `pip_monthly_output_floor_bps` (`7000`); числитель $P_{m,\text{piece}}$ включает **строго** принятую сдельную выработку текущего месяца $m$ и исключает размороженные холды прошлых месяцев (`ESCROW_RELEASE`, `03` §3.2), чтобы закрытие старых вех никогда не маскировало текущее падение выработки (`[P5]`) | итоги периода `Node 3` (`payroll_entries`) |
+| `LOW_OUTPUT_SHIFTS` | не менее `escalation_low_output_shift_count` (`3`) live-смен за скользящее окно `escalation_window_days` (`14`), в которых принятые нормы `'LIVE_VALIDATED'` ниже `pip_shift_output_floor_bps` (`7000`) дневной нормы (смены и часы `'SHADOW_RUN'` исключены) | `[CTR-04]` (`accepted_norm_minutes_tenths`, `worked_minutes`) |
+| `LOW_MONTHLY_OUTPUT` | `2` подряд ежемесячных расчёта с `monthly_piece_to_base_bps` $= \lfloor P_{m,\text{live}}\cdot 10000 / B_{m,\text{live}}\rfloor$ ниже `pip_monthly_output_floor_bps` (`7000`); числитель $P_{m,\text{live}}$ и знаменатель $B_{m,\text{live}}$ включают **строго** контур `'LIVE_VALIDATED'` текущего месяца $m$ и исключают как часы `'SHADOW_RUN'`, так и размороженные холды прошлых месяцев (`ESCROW_RELEASE`, `03` §3.2) (`[P2] + [P5]`) | итоги периода `Node 3` (`payroll_entries`) |
 | `HIGH_REWORK_RATE` | доля переделок по вине сотрудника выше `escalation_rework_rate_bps` (`800`) от принятого им объёма за период | `[CTR-04]` (`rework[]`, `fault_employee_id`) |
 | `DEEP_BONUS_DEBT` | сальдо `bonus_debt` глубже `escalation_bonus_debt_floor_cents` (`15000`) `escalation_bonus_debt_periods` (`2`) периода подряд | итоги периода `Node 3` (`bonus_debt_balance_cents` по сотруднику, поставляет `Node 3` в журнале периода) |
 | `SKILL_MISMATCH` | красная метка, поставленная `DIRECTOR` вручную | решение человека |
@@ -589,12 +601,12 @@ export function checkStageAdmission(
 
 Статус актива (`asset_status`): `AVAILABLE` → `ASSIGNED` (триггер при открытии выдачи) → `AVAILABLE` (при возврате); `IN_REPAIR`, `LOST`, `RETIRED` назначает `DIRECTOR`.
 
-### 11.2. Корпоративные Android-телефоны
+### 11.2. Опциональные корпоративные телефоны и планшеты верстака (`BENCH_DRAWING_VIEWER`)
 
-- Устройство регистрируется как `PHONE` с `imei` из 15 цифр и вносится в `MDM`; профиль устройства устанавливает приложение `DOS:CGM Field` (Android `PWA` / `APK`, версия — `pwa_profile_version`), запрещает установку из неподтверждённых источников, включает шифрование диска и экранный замок.
-- Телефон выдаётся с актом приёма-передачи (`condition_out`, `handover_note`); приложение работает только под учётной записью владельца выдачи; полевая камера и GPS подчиняются `[INV-09]` и §7.
-- **Kill-switch и телефон:** при `hr.revoke_access(..., p_remote_wipe => true)` или исполнении увольнения у всех телефонов с открытой выдачей на сотрудника проставляется `remote_wipe_requested_at`; `MDM`-адаптер выполняет сброс и записывает `remote_wipe_confirmed_at`. Потеря телефона — временный отзыв (`access_revoked_before = now + 1 с`) со сбросом, затем новая выдача.
-- Фото и видео находятся на устройстве только до загрузки `TUS` → `Cloudflare R2`; галерея как источник загрузки закрыта (`gallery_upload_allowed = FALSE`, `[INV-09]`).
+- Основной полевой клиент работает на личных смартфонах сотрудников (`BYOD_PERSONAL_PWA` в `Android Chrome` и `iOS Safari`, `02` разд. 2.1), поэтому корпоративный парк телефонов не является обязательным.
+- Если компания выдаёт резервный аппарат или стационарный планшет чтения чертежей на верстаке (`BENCH_DRAWING_VIEWER`), устройство регистрируется как `PHONE` в `assets` с актом приёма-передачи (`condition_out`, `handover_note`).
+- **Kill-switch и выданный аппарат:** при `hr.revoke_access(..., p_remote_wipe => true)` или исполнении увольнения у выданных корпоративных устройств сотрудника проставляется `remote_wipe_requested_at`.
+- Сжатые фотокадры (`2048–2560 px`) находятся в `IndexedDB` смартфона только до подтверждения загрузки `TUS` → `Cloudflare R2` (`r2_uploaded_at`), после чего бинарный блоб немедленно удаляется (`02` разд. 17.1).
 
 ### 11.3. Автомобили
 
@@ -686,7 +698,7 @@ export interface WorkforceSnapshotPayloadV1 {
 
 | Поле строки | Значение |
 | :--- | :--- |
-| `trigger_reason` | `SCHEDULED`, `ROLE_CHANGE`, `ACCESS_REVOKED`, `OFFBOARDING`, `LICENSE_CHANGE`, `COMP_CHANGE`, `CALIBRATION_CHANGE`, `ADMISSION_RULES_CHANGE`, `PERIOD_CLOSE` |
+| `trigger_reason` | `SCHEDULED`, `ROLE_CHANGE`, `TRUST_LEVEL_CHANGE`, `ACCESS_REVOKED`, `OFFBOARDING`, `LICENSE_CHANGE`, `COMP_CHANGE`, `CALIBRATION_CHANGE`, `ADMISSION_RULES_CHANGE`, `PERIOD_CLOSE` |
 | `supersedes_snapshot_id` | предыдущий слепок организации |
 | `payload_hash` | `SHA-256` канонического JSON `payload` (64 hex-символа) |
 | `rules_version_id` | активная версия правил на момент создания |
@@ -781,6 +793,9 @@ $$ select (now() at time zone 'Asia/Nicosia')::date $$;
 
 ```sql
 -- Shared ENUM employee_role declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM employee_trust_level declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM norm_maturity_status declared in 00_MASTER_CONTEXT §4.3
+-- Shared ENUM project_stand_down_status declared in 00_MASTER_CONTEXT §4.3
 create type employment_status  as enum ('ACTIVE','ON_LEAVE','SUSPENDED','OFFBOARDING','ARCHIVED');
 create type pay_mode           as enum ('PIECEWORK_WITH_BASE_FLOOR','HOURLY_PLUS_QUALITY_BONUS','MANAGEMENT_FIXED');
 -- Shared ENUM approval_status declared in 00_MASTER_CONTEXT §4.3
@@ -810,7 +825,7 @@ create type instrument_type    as enum ('MULTIFUNCTION_INSTALLATION_TESTER','INS
   'RCD_TESTER','CONTINUITY_TESTER','EARTH_ELECTRODE_TESTER','CLAMP_METER','LASER_LEVEL');
 create type instrument_status  as enum ('ACTIVE','QUARANTINED','RETIRED');
 create type calibration_result as enum ('PASS','ADJUSTED_PASS','FAIL');
-create type snapshot_trigger   as enum ('SCHEDULED','ROLE_CHANGE','ACCESS_REVOKED','OFFBOARDING','LICENSE_CHANGE',
+create type snapshot_trigger   as enum ('SCHEDULED','ROLE_CHANGE','TRUST_LEVEL_CHANGE','ACCESS_REVOKED','OFFBOARDING','LICENSE_CHANGE',
                                         'COMP_CHANGE','CALIBRATION_CHANGE','ADMISSION_RULES_CHANGE','PERIOD_CLOSE');
 ```
 
@@ -841,6 +856,7 @@ create table employees (
   work_email text,
   work_phone_e164 text check (work_phone_e164 is null or work_phone_e164 ~ '^\+[1-9][0-9]{6,14}$'),
   role employee_role not null,
+  trust_level public.employee_trust_level not null default 'STANDARD_TRUST',
   employment_status employment_status not null default 'ACTIVE',
   hired_on date not null,
   terminated_on date,
@@ -1325,13 +1341,21 @@ language sql stable security invoker set search_path = '' as $$
       and (not t.calibration_required or (t.calibration_due_date is not null and t.calibration_due_date >= p_on)))
 $$;
 
-create or replace function hr.check_stage_admission(p_employee uuid, p_stage public.installation_stage, p_lead uuid default null)
+create or replace function hr.check_stage_admission(
+  p_employee uuid,
+  p_stage public.installation_stage,
+  p_lead uuid default null,
+  p_norm_maturity public.norm_maturity_status default 'LIVE_VALIDATED'
+)
 returns text language plpgsql stable security definer set search_path = '' as $$
 declare e public.employees%rowtype; r public.stage_admission_rules%rowtype; v_lead_ok boolean := false;
         v_adm public.admission_level; v_pip uuid;
 begin
   select * into e from public.employees x where x.id = p_employee;
   if not found or e.employment_status <> 'ACTIVE' then return 'DENY'; end if;
+  if p_norm_maturity = 'SHADOW_RUN' and e.trust_level <> 'HIGH_TRUST_BENCHMARK' then
+    return 'DENY_SHADOW_RUN_TRUST_REQUIRED';
+  end if;
   select * into r from public.stage_admission_rules a
    where a.organization_id = e.organization_id and a.role = e.role and a.stage = p_stage and a.effective_from <= hr.today()
    order by a.effective_from desc limit 1;
@@ -1924,7 +1948,7 @@ grant insert, update on organizations, employees, employee_comp_profiles, employ
   performance_escalations, pip_plans, employee_offboardings, assets, asset_assignments, vehicles, test_instruments to authenticated;
 grant insert on stage_admission_rules, employer_burden_components, instrument_calibrations to authenticated;
 grant execute on function hr.revoke_access(uuid, text, boolean, boolean), hr.change_role(uuid, public.employee_role, public.grade_change_kind, text, uuid),
-  hr.check_stage_admission(uuid, public.installation_stage, uuid), hr.instrument_is_selectable(uuid, date), hr.employer_burden_bps(uuid) to authenticated;
+  hr.check_stage_admission(uuid, public.installation_stage, uuid, public.norm_maturity_status), hr.instrument_is_selectable(uuid, date), hr.employer_burden_bps(uuid) to authenticated;
 -- DELETE и TRUNCATE не выдаются никому; seed_org_defaults и insert_workforce_snapshot исполняет service_role.
 grant execute on function hr.seed_org_defaults(uuid, uuid), hr.insert_workforce_snapshot(uuid, uuid, public.snapshot_trigger, jsonb, text) to service_role;
 ```
