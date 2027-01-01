@@ -14,7 +14,7 @@
     "test:snapshots": "vitest run packages/snapshots",
     "test:sql": "vitest run packages/db-tests",
     "verify:static": "bash scripts/verify-zero-legacy.sh && python3 scripts/verify-doc-schema-consistency.py && node scripts/verify-sql-static.mjs && bash scripts/arch-lint.sh",
-    "verify": "tsc -b tsconfig.json && node scripts/verify-deterministic.mjs && vitest run packages/engine packages/snapshots && bash scripts/verify-zero-legacy.sh && python3 scripts/verify-doc-schema-consistency.py && node scripts/verify-sql-static.mjs && bash scripts/arch-lint.sh && vitest run packages/db-tests"
+    "verify": "tsc -b tsconfig.json && node scripts/verify-deterministic.mjs && bash scripts/verify-zero-legacy.sh && python3 scripts/verify-doc-schema-consistency.py && node scripts/verify-sql-static.mjs && bash scripts/arch-lint.sh && vitest run"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.2.17",

@@ -12,3 +12,5 @@ export * from './payroll.js';
 export * from './cy_bs7671.js';
 export * from './claims.js';
 export * from './seed-catalog.js';
+export * from './solver.js';
+export * from './compile-bom.js';

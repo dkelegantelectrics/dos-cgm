@@ -12,19 +12,41 @@ export default defineConfig({
     },
   },
   test: {
-    include: [
-      'packages/snapshots/test/**/*.spec.ts',
-      'packages/engine/test/**/*.spec.ts',
-      'packages/db-tests/src/**/*.spec.ts',
-    ],
-    pool: 'forks',
-    poolOptions: {
-      forks: {
-        maxForks: 2,
-        minForks: 1,
-      },
-    },
     testTimeout: 15000,
     hookTimeout: 15000,
+    maxWorkers: 3,
+    projects: [
+      {
+        extends: true,
+        test: {
+          name: 'in-memory',
+          include: [
+            'packages/snapshots/test/**/*.spec.ts',
+            'packages/engine/test/**/*.spec.ts',
+          ],
+          pool: 'forks',
+          poolOptions: {
+            forks: {
+              singleFork: true,
+              isolate: false,
+            },
+          },
+        },
+      },
+      {
+        extends: true,
+        test: {
+          name: 'db-pglite',
+          include: ['packages/db-tests/src/**/*.spec.ts'],
+          pool: 'forks',
+          poolOptions: {
+            forks: {
+              maxForks: 2,
+              minForks: 1,
+            },
+          },
+        },
+      },
+    ],
   },
 });
