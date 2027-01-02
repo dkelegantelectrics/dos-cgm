@@ -41,7 +41,7 @@ jobs:
       - name: Gate 4 — Snapshot Contracts (@dos-cgm/snapshots)
         run: npm run test:snapshots
 
-      - name: Gate 5 — Static Gates (Zero-Legacy, Doc-Schema, SQL-Static, Arch-Lint)
+      - name: Gate 5 — Static Gates (Zero-Legacy, Doc-Schema, Docs-Links, SQL-Static, Arch-Lint)
         run: npm run verify:static
 
       - name: Gate 6 — PGlite SQL / RLS / Freeze Suite (< 15s Budget)

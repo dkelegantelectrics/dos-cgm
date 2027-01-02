@@ -233,16 +233,19 @@ create type public.project_stand_down_status as enum ('NORMAL_OPS','SYNC_STALE_W
              z_m_mm, dod_template_key, milestone_template_key, conduit_pull_refs[], source_ref } ],
   builder_work_items: [ { opening_id, diameter_mm, z_center_m, status } ] }
 ```
-`seeded_norm_minutes_tenths` в этом слепке виден только `ENGINEERING_VIEW`; для `WORKER_VIEW` поле не передаётся клиенту при `mask_norms_in_field_app = TRUE` или `norm_maturity_status = 'SHADOW_RUN'`.
+Задачи проецируются с поэтажной и покомнатной гранулярностью `(stage, floor_id, room_id, sku_code)` и целочисленной отметкой высоты `z_m_mm` (`z_top_mm` / `z_center_mm`). `seeded_norm_minutes_tenths` в этом слепке виден только `ENGINEERING_VIEW`; для `WORKER_VIEW` поле не передаётся клиенту при `mask_norms_in_field_app = TRUE` или `norm_maturity_status = 'SHADOW_RUN'`.
 
 **`[CTR-02]` `budget_allocation_snapshot` (`ApprovedEstimateSnapshot`):**
 ```
 { project_id, quote_version_id, vat_regime, graph_expected_roughin_cents,
   lines: [ { line_id, cost_class, stage, norm_maturity_status, qty,
              client_price_cents, material_purchase_cents, client_supplied,
-             seeded_norm_minutes_tenths, labor_rate_ref } ],
+             seeded_norm_minutes_tenths, labor_rate_ref, cancellation_status?,
+             negative_contribution_override? { approved_by_employee_id, actor_role: DIRECTOR,
+                                               status: APPROVED, reason } } ],
   adjustments: [ { kind {DIRECTOR_DISCOUNT}, amount_cents, reason } ] }
 ```
+Поле `negative_contribution_override` передаёт подтверждённое `DIRECTOR` (`reason >= 3`) разрешение на строку с `NEGATIVE_LINE_CONTRIBUTION` из `Node 1` в `Node 3` (`[INV-06]`, `[INV-08]`).
 
 **`[CTR-03]` `billing_snapshot`:**
 ```
@@ -296,12 +299,14 @@ create type public.project_stand_down_status as enum ('NORMAL_OPS','SYNC_STALE_W
 ```
 { employees: [ { employee_id, role, grade, trust_level, employment_status, terminated_on, paired_lead_id,
                  stage_admission[], licenses[], access_revoked_before,
-                 comp_profile_ref { pay_mode, base_daily_rate_cents | hourly_rate_cents | monthly_fixed_cents } } ],
+                 comp_profile_ref { pay_mode {PIECEWORK_WITH_BASE_FLOOR|HOURLY_PLUS_QUALITY_BONUS|MANAGEMENT_FIXED},
+                                    base_daily_rate_cents | hourly_rate_cents | monthly_fixed_cents (> 0),
+                                    itr_quality_bonus_cap_bps? } } ],
   instruments: [ { instrument_id, instrument_status, calibration_required, calibration_due_date } ] }
 ```
-Передача `comp_profile_ref` с суммами доступна только `Node 3`. Увольнение (`access_revoked_before = 'infinity'` + `terminated_on`) запускает в `Node 3` закрытие переходящего остатка `bonus_debt` как `unrecovered_loss` (`PENDING_APPROVAL`) после единого удержания не более `debt_recovery_cap_bps` (`5000 bps`) из финальных одобренных `AVAILABLE`-бонусов.
+Передача `comp_profile_ref` с суммами (`> 0` центов) доступна только `Node 3`; проекция `stripWorkforceCompForEngineering` для `Nodes 1, 2, 4` оставляет только `pay_mode` без `*_cents` (`[INV-04]`). Увольнение (`access_revoked_before = 'infinity'` + `terminated_on`) запускает в `Node 3` закрытие переходящего остатка `bonus_debt` как `unrecovered_loss` (`PENDING_APPROVAL`) после единого удержания не более `debt_recovery_cap_bps` (`5000 bps`) из финальных одобренных `AVAILABLE`-бонусов.
 
-**`[CTR-08]` `rules_snapshot`:** проекция колонки `rules_versions.parameters jsonb NOT NULL` (единое имя колонки во всех узлах; обязательные ключи `Node 3` — `03` §2.3) активной версии: `{ rules_version_id, standard_hour_rate_cents, bwp_share_of_norm_bps (7500), motivation_share_of_norm_bps (2600), escrow_hold_bps {installation_stage -> bps; task_origin_kind EXTRA_WORK / CLIENT_RECOVERY / REWORK / WARRANTY_DLP -> 0}, debt_recovery_cap_bps (5000), stand_down_burn_gap_bps, stand_down_sync_grace_minutes, employer_burden_bps, vat_regimes{ART_11B_REVERSE_CHARGE:0, STANDARD_CY_19:1900, REDUCED_CY_5:500}, price_drift_threshold_bps, roughin_basket_drift_threshold_bps, fresh_gallery_window_minutes, handover_inspection_window_minutes, realtime_evidence_sla_minutes, claim_single_block_minutes_tenths, claim_cumulative_window_minutes_tenths, tail_lengths_m, waste_factors_bps, headroom_bps (2500), stair_collector_fill_headroom_bps (2500), pip_shift_output_floor_bps (7000), pip_monthly_output_floor_bps (7000), norms_masking_default }`. Состав `rules_snapshot` включает также все ключи правил из `01` (хвосты длин `tail_lengths_mm`, `waste_factors_bps`, пороги решателя, лимиты заполнения), `04` (`vat_regimes`, `qbo_tax_code_map`, `accounting_account_map`, `journal_account_map`) и `05` (`escalation_*`, сроки оповещений лицензий и поверки, `employer_burden_components`, `stage_admission_matrix`, эталонные ставки); значения хранятся целыми (`mm`, `bps`, центы, минуты / десятые доли минуты).
+**`[CTR-08]` `rules_snapshot`:** проекция колонки `rules_versions.parameters jsonb NOT NULL` (единое имя колонки во всех узлах; **`50` обязательных ключей `RulesParametersSchema` без `.default()`** — отсутствие любого ключа выбрасывает `RULES_PARAMETER_MISSING`) активной версии: `{ rules_version_id, standard_hour_rate_cents, bwp_share_of_norm_bps (7500), motivation_share_of_norm_bps (2600), buffer_bps, supervision_bps, employer_burden_bps, overhead_to_p6_bps, material_markup_bps, markup_to_p6_bps, eng_service_p5_bps, escrow_hold_bps {by_stage: installation_stage -> bps; by_origin_override: EXTRA_WORK / CLIENT_RECOVERY / REWORK / WARRANTY_DLP -> 0}, debt_recovery_cap_bps (5000), stand_down_burn_gap_bps, stand_down_sync_grace_minutes, zero_defect_nodes, zero_defect_bps, eop_crew_share_bps, itr_bonus_target_bps, verification_cutoff_business_days, 'feature_flag.mentorship_bonus', quote_validity_days, headroom_bps (2500), stair_collector_fill_headroom_bps (2500), tail_lengths_mm {db_mm, led_cabinet_mm, box_mm, fixture_mm}, waste_factors_bps {engineering_length_factor_bps, bom_cable_waste_factor_bps, bom_conduit_waste_factor_bps (>= 10000), coil_length_mm}, solver_thresholds {phase_imbalance_limit_bps, tray_underutilized_bps, tray_fill_limit_bps, long_run_mm, enclosure_spare_bps, enclosure_dissipation_limit_mw}, norms_masking_default, fresh_gallery_window_minutes, handover_inspection_window_minutes, realtime_evidence_sla_minutes, claim_single_block_minutes_tenths, claim_cumulative_window_minutes_tenths, verification_sla_minutes, geofence_radius_default_m, opening_tolerance_diameter_mm, opening_tolerance_z_center_mm, min_client_version, max_offline_hours, benchmark_agreement_ttl_hours, xray_prefetch_days, clock_skew_tolerance_ms, vat_regimes {ART_11B_REVERSE_CHARGE:0, STANDARD_CY_19:1900, REDUCED_CY_5:500}, billing_milestones_bps ([4000, 4000, 2000], сумма = 10000), price_drift_threshold_bps, roughin_basket_drift_threshold_bps, pip_shift_output_floor_bps (7000), pip_monthly_output_floor_bps (7000), apprentice_supervision_max_per_lead, license_expiry_alert_days, calibration_due_alert_days }`. Все значения хранятся целыми (`mm`, `bps`, центы `BigInt`, минуты / десятые доли минуты).
 
 ---
 

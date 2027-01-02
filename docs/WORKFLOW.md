@@ -127,7 +127,7 @@
 | Разрешение назад | Каждый `[INV-01]`..`[INV-09]` имеет минимум один SQL- или TS-тег и минимум один тестовый файл с тем же тегом, начиная со Stage, указанного в `scripts/arch-lint.config.json` (`enforcedFromStage`) | Непокрытый инвариант: код выхода `1` |
 | Разрешение пар | Каждый `[CTR-nn]` имеет теги у производителя и потребителя слепка, начиная со Stage реализации пары | Непарный контракт: код выхода `1` |
 | Границы вкладок | Вкладки доменов не импортируют друг друга (`[INV-07]`); общий путь — `ResourceClaim` и `Unified Graph Solver` | Запрещённый импорт: код выхода `1` |
-| Границы узлов | Узел импортирует чужое только из пакета слепков (`@dos/snapshots`) | Запрещённый импорт: код выхода `1` |
+| Границы узлов | Узел импортирует чужое только из пакета слепков (`@dos-cgm/snapshots`) | Запрещённый импорт: код выхода `1` |
 
 ---
 
@@ -177,7 +177,7 @@ bash scripts/verify-zero-legacy.sh
 cat << 'EOF' > .local/repro-001.sh
 #!/usr/bin/env bash
 set -euo pipefail
-npx vitest run packages/engine/test/remainder.spec.ts
+npx vitest run packages/engine/test/pockets-and-vectors.spec.ts
 EOF
 bash .local/repro-001.sh
 ```
@@ -242,7 +242,7 @@ export function useDb() {
 ```
 
 ```ts
-// packages/db-tests/src/rls.quote_versions.spec.ts
+// packages/db-tests/src/02-rls-killswitch-and-isolation.spec.ts
 // @invariant [INV-02]
 import { describe, expect, it } from 'vitest';
 import { useDb } from './harness';
@@ -293,16 +293,16 @@ describe('quote_versions: RLS и Freeze', () => {
 | Gate | Что принуждает | Инструмент |
 | :--- | :--- | :--- |
 | `typecheck` | Строгий `tsc --noEmit`; запрет `any` в расчётных пакетах | `TypeScript` |
-| `lint-deterministic` | Запрет `parseFloat`, `toFixed`, `Math.round` над деньгами, `number` в `*_cents`, `*_bps`, `norm_minutes_tenths` (`[INV-01]`) | `ESLint` (правила проекта) |
+| `lint-deterministic` | Запрет `parseFloat`, `toFixed`, `Math.round` над деньгами, `number` в `*_cents`, `*_bps`, `norm_minutes_tenths` и `.default()` на ставках (`[INV-01]`) | `node scripts/verify-deterministic.mjs` (`TypeScript AST`) |
 | `unit` | Чистое ядро: граф, правило остатка, `0 + 7` карманов, леджер `Node 3`, изолированный контур `SHADOW_RUN`, единый потолок `5000 bps` `AVAILABLE`-cap (активный и увольнение), векторы `TV-01..TV-07` (`03` §10) и законы сохранения центов на `fast-check` (включая Anti-Anchoring `RULES_PARAMETER_MISSING` без `.default()`) | `Vitest` + `fast-check` |
 | `sql` | `0001_initial_schema.sql` на `pglite`: `RLS` под `authenticated`, kill-switch, `Freeze`, `< 15s` | `Vitest` + `pglite` |
-| `sql-static` | `*_cents` только `bigint`; у каждой таблицы `organization_id`, `gen_uuid_v7()`, `ENABLE` + `FORCE ROW LEVEL SECURITY` | скрипт проверки миграции |
-| `arch-lint` | Границы вкладок и узлов; обратные теги (§4) | `scripts/arch-lint` |
+| `sql-static` | `*_cents` только `bigint`; у каждой таблицы `organization_id`, `gen_uuid_v7()`, `ENABLE` + `FORCE ROW LEVEL SECURITY`; сверка 1:1 `00..05` DDL с `0001_initial_schema.sql` | `node scripts/verify-sql-static.mjs` + `python3 scripts/verify-doc-schema-consistency.py` |
+| `arch-lint` | Границы вкладок и узлов; обратные теги (§4) | `scripts/arch-lint.sh` |
 | `lint-ui` | Запрет сырых цветов в `.tsx`, запрет webfont, запрет `:hover` в полевом слое (`DESIGN.md`) | `scripts/check-*` |
-| `snapshot-contracts` | Каждый слепок `[CTR-nn]` проходит схему `Zod`, содержит `snapshot_schema_version`; слепки без денежных полей (`CTR-01`, `CTR-04`, `CTR-05`) не содержат `*_cents` | `Vitest` |
+| `snapshot-contracts` | Каждый слепок `[CTR-nn]` проходит схему `Zod`, содержит `snapshot_schema_version` и сверку `payload_hash`; слепки без денежных полей (`CTR-01`, `CTR-04`, `CTR-05`) не содержат `*_cents` | `Vitest` |
 | `zero-legacy` | `scripts/verify-zero-legacy.sh` выводит `Zero-Legacy Grep = 0 matches` | `bash` |
 | `build` | Сборка веб-приложения (`Cloudflare Pages`) и `PWA` | `Vite` |
-| `docs-links` | Ссылки на `[INV-nn]`, `[CTR-nn]`, `code_key` и файлы разрешаются; `SESSION_HANDOFF.md` обновлён при смене Stage | скрипт проверки |
+| `docs-links` | Ссылки на `[INV-nn]`, `[CTR-nn]`, пути файлов и пакеты `@dos-cgm/*` разрешаются; `docs/SESSION_HANDOFF.md <= 120` строк и обновлён при смене Stage | `python3 scripts/verify-docs-links.py` |
 
 Порядок: `typecheck` -> `lint-deterministic` -> `unit` -> `sql-static` -> `sql` -> `arch-lint` -> `lint-ui` -> `snapshot-contracts` -> `zero-legacy` -> `docs-links` -> `build`. Gates до `sql` дешёвые и падают первыми.
 

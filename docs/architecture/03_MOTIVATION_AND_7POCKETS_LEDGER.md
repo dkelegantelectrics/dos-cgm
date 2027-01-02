@@ -211,8 +211,8 @@ $$ZDB_{submission}=\left\lfloor \frac{task\_submission\_piece\_cents\cdot zero\_
 **Правило пограничных задач `NEED_INSPECTION` и зачёта `prior_base_topup_offset_cents` (`Rule F`, `[P0] + [P1] + [P2]`):**
 
 1. Если сданная в конце Месяца 1 задача остаётся в статусе `NEED_INSPECTION` после `verification_cutoff_at`, её отработанные по табелю часы смены **оплачиваются в Месяце 1** внутри гарантированной почасовой базы $B_1$ (`[P0]`), а сдельные минуты задачи ($P_{\text{def}}$) переносятся на Месяц 2.
-2. Если в Месяце 1 из-за переноса образовалась доплата до базы $\text{TopUp}_1 = \max(0,\; B_1 - P_1) > 0$, часть этой доплаты, относящаяся к отложенным часам ($\text{Offset} = \min(\text{TopUp}_1,\; P_{\text{def}})$, при нескольких отложенных задачах делится методом `Largest Remainder`), фиксируется в поле **`prior_base_topup_offset_cents bigint NOT NULL DEFAULT 0`**.
-3. Когда в Месяце 2 задача проходит инспекцию (`APPROVED`), к выплате Месяца 2 начисляется чистый отложенный сдельный кредит $\text{NetDeferredCredit}_2 = \max(0,\; P_{\text{def}} - \text{prior\_base\_topup\_offset\_cents})$ (с учётом холда этапа задачи). В результате сумма выплат за Месяц 1 + Месяц 2 с точностью до цента равна истинно заработанной сумме без ущемления работника в Месяце 1 и без двойной оплаты одной и той же смены в Месяце 2.
+2. Если в Месяце 1 из-за переноса образовалась доплата до базы $\text{TopUp}_1 = \max(0,\; B_1 - P_{1,\text{settled}}) > 0$, пакетный зачёт вычисляется относительно гипотетической полной сделки месяца $\text{Offset}_{\text{batch}} = \min(\text{TopUp}_1,\; \sum P_{\text{def}})$ (то есть ровно части доплаты до базы, вызванной переносом задач за `verification_cutoff_at`), распределяется между всеми отложенными задачами пакета методом `Largest Remainder` и фиксируется в поле **`prior_base_topup_offset_cents bigint NOT NULL DEFAULT 0`**.
+3. Когда в Месяце 2 задача проходит инспекцию (`APPROVED`), к выплате Месяца 2 начисляется чистый отложенный сдельный кредит $\text{NetDeferredCredit}_2 = \max(0,\; P_{\text{def}} - \text{prior\_base\_topup\_offset\_cents})$, причём процент эскроу-холда этапа применяется строго к чистому остатку $\text{NetDeferredCredit}_2$ (исключая избыточное удержание в `HELD`). В результате сумма выплат за Месяц 1 + Месяц 2 для любого смешанного пакета проверенных и отложенных задач с точностью до цента равна истинно заработанной сумме без ущемления работника в Месяце 1 и без двойной оплаты одной и той же смены в Месяце 2.
 
 ### 3.6. `Slip-First` налоги работодателя и сигнал `PROJECT_BASE_SUBSIDY_ALERT` (`Rule D`, `[P1] + [P5]`)
 
@@ -521,7 +521,7 @@ export function parseRulesParameters(raw: unknown) {
 | `1` | `EMP_EM_1` (`EM`) | `SELF_REWORK` | `GRADE_FIT`, `BUSY_OTHER_SITE` | `105000` | `FALSE` | `0` (сделки `0`, удержание `-1440`) |
 | `2` | `EMP_E_1` (`E`) | `REWORK_ASSIGNEE` | `SAME_SITE`, `GRADE_FIT` | `25000` | `TRUE` | `0` (выплата `+1440` полностью покрыта `REWORK_DEDUCT = 1440`) |
 | `3` | `EMP_EM_2` (`EM`) | `REWORK_ASSIGNEE` | `GRADE_FIT`, `OFF_SITE_TRAVEL` (`18` км), `ZERO_DEFECT_ACTIVE` | `400` | `TRUE` | `-72` (`zero_defect` надбавка) + переезд |
-| `4` | `EMP_AE_1` (`AE`) | `REWORK_ASSIGNEE` | `SAME_SITE`, `GRADE_MISMATCH`, `CRITICAL_PATH_RISK` | `-4000` | `TRUE` | риск срыва критического пути |
+| `4` | `EMP_AE_1` (`AE`) | `REWORK_ASSIGNEE` | `SAME_SITE`, `GRADE_MISMATCH`, `CRITICAL_PATH_RISK` | `-8000` | `TRUE` | риск срыва критического пути |
 
 #### D. Ожидаемые расчётные листы `Slip-First` (`2026-10` и `2026-11`, все суммы в `cents`)
 
@@ -785,12 +785,15 @@ create table budget_transfers (                         -- CALIBRATION_GRANT и 
   decided_at       timestamptz,
   created_at       timestamptz not null default now(),
   check (from_pocket <> to_pocket),
-  check (to_pocket <> 'P2_MOTIVATION' or stage is not null)
+  check (to_pocket <> 'P2_MOTIVATION' or stage is not null),
+  check (length(btrim(reason)) >= 3),
+  check (status = 'PENDING_APPROVAL' or (decided_by is not null and length(btrim(coalesce(reason, ''))) >= 3))
 );
 
-create function fn_budget_balanced(p_budget uuid) returns boolean language sql stable as $$
-  select coalesce(sum(actual_cents),0) = (select revenue_cents from project_budgets where id = p_budget)
-  from budget_pockets where budget_id = p_budget;
+create function public.fn_budget_balanced(p_budget uuid) returns boolean
+language sql stable set search_path = '' as $$
+  select coalesce(sum(actual_cents),0) = (select revenue_cents from public.project_budgets where id = p_budget)
+  from public.budget_pockets where budget_id = p_budget;
 $$;
 ```
 
@@ -897,18 +900,31 @@ create trigger trg_ledger_no_update before update or delete on ledger_transactio
   for each row execute function trg_ledger_append_only();
 
 create or replace function fn_ledger_balance(p_org uuid, p_emp uuid, p_bucket ledger_bucket)
-returns bigint language sql stable security definer set search_path = pg_catalog, public, auth_guard as $$
+returns bigint language sql stable security definer set search_path = '' as $$
   select coalesce(sum(amount_cents)::bigint, 0)
     from public.ledger_transactions
-   where auth_guard.session_is_live()
-     and organization_id = p_org
-     and p_org = auth_guard.org_id()
+   where organization_id = p_org
      and employee_id = p_emp
      and bucket = p_bucket
      and status = 'APPROVED'
      and (
-       auth_guard.has_perm('finance.payroll.read')
-       or (p_emp = auth.uid() and auth_guard.has_perm('finance.payroll.read_own'))
+       (
+         auth.role() = 'service_role'
+         and pg_catalog.current_setting('role', true) is distinct from 'authenticated'
+         and session_user <> 'authenticated'
+       )
+       or (
+         auth_guard.session_is_live()
+         and p_org = auth_guard.org_id()
+         and (
+           auth_guard.has_perm('finance.payroll.read')
+           or (
+             p_emp = auth.uid()
+             and auth_guard.has_perm('finance.payroll.read_own')
+             and auth_guard.field_session_mode() = 'BYOD_PERSONAL_PWA'
+           )
+         )
+       )
      );
 $$;
 
@@ -984,7 +1000,8 @@ create table rework_cost_entries (
   reason           text,
   created_at       timestamptz not null default now(),
   check (deducted_cents + debt_opened_cents = c_rework_cents or cause <> 'SELF_DEFECT'),
-  check (queue is null or cause = 'SELF_DEFECT')
+  check (queue is null or cause = 'SELF_DEFECT'),
+  check (status = 'PENDING_APPROVAL' or length(btrim(coalesce(reason, ''))) >= 3)
 );
 
 create table rework_advisor_scores (
@@ -1040,7 +1057,8 @@ create table itr_quality_bonuses (
   decided_by       uuid references employees(id),
   decided_at       timestamptz,
   reason           text,
-  unique (employee_id, period_key)
+  unique (employee_id, period_key),
+  check (status = 'PENDING_APPROVAL' or (decided_by is not null and length(btrim(coalesce(reason, ''))) >= 3))
 );
 
 create table eop_bonus_runs (
@@ -1062,7 +1080,8 @@ create table eop_bonus_runs (
   decided_at       timestamptz,
   reason           text,
   check (not condition_met or buffer_remaining_cents > 0),
-  check (wages_cents + burden_cents <= pool_cents)
+  check (wages_cents + burden_cents <= pool_cents),
+  check (status = 'PENDING_APPROVAL' or (decided_by is not null and length(btrim(coalesce(reason, ''))) >= 3))
 );
 
 -- @invariant [INV-06]
@@ -1073,7 +1092,7 @@ create table payroll_audit_log (
   entity_id        uuid not null,
   decision         approval_status not null,
   actor_id         uuid not null references employees(id),
-  reason           text not null,
+  reason           text not null check (length(btrim(reason)) >= 3),
   decided_at       timestamptz not null default now()
 );
 create trigger trg_payroll_audit_no_update before update or delete on payroll_audit_log
@@ -1091,24 +1110,69 @@ create table node3_snapshots (                           -- потребител
   supersedes_snapshot_id uuid references node3_snapshots(id),
   created_at       timestamptz not null default now()
 );
+create trigger trg_node3_snapshots_immutable before update or delete on public.node3_snapshots
+  for each row execute function public.fn_forbid_mutation();
 ```
 
 ### 11.6. Блокировки и RLS
 
 ```sql
--- @invariant [INV-03]
-create function trg_payroll_locked_immutable() returns trigger language plpgsql as $$
-declare st payroll_status;
+-- @invariant [INV-03]: полная заморозка закрытых payroll_runs и дочерних строк ведомости
+create or replace function public.fn_payroll_runs_immutable() returns trigger
+language plpgsql set search_path = '' as $$
 begin
-  select status into st from payroll_runs
-   where id = coalesce(new.payroll_run_id, old.payroll_run_id);
-  if st in ('LOCKED','PAID') then
-    raise exception 'HistoricalFreezeError: payroll run is %', st;
+  if tg_op = 'DELETE' then
+    if old.status in ('APPROVED', 'LOCKED', 'PAID') or (old.mode = 'LIVE' and old.status <> 'OPEN') then
+      raise exception 'HistoricalFreezeError: payroll_runs % (% / %) cannot be deleted', old.id, old.mode, old.status
+        using errcode = 'P0001';
+    end if;
+    return old;
   end if;
-  return coalesce(new, old);
+  if old.status = 'PAID' then
+    raise exception 'HistoricalFreezeError: PAID payroll_runs % is immutable', old.id using errcode = 'P0001';
+  end if;
+  if old.status = 'LOCKED' then
+    if new.status <> 'PAID'
+       or new.payout_date is null
+       or (pg_catalog.to_jsonb(new) - 'status' - 'payout_date' - 'row_version' - 'updated_at')
+          is distinct from
+          (pg_catalog.to_jsonb(old) - 'status' - 'payout_date' - 'row_version' - 'updated_at') then
+      raise exception 'HistoricalFreezeError: LOCKED payroll_runs % allows only LOCKED -> PAID payout_date transition', old.id
+        using errcode = 'P0001';
+    end if;
+  end if;
+  return new;
 end $$;
-create trigger trg_payroll_entries_immutable before update or delete on payroll_entries
-  for each row execute function trg_payroll_locked_immutable();
+create trigger trg_payroll_runs_immutable before update or delete on public.payroll_runs
+  for each row execute function public.fn_payroll_runs_immutable();
+
+create or replace function public.trg_payroll_locked_immutable() returns trigger
+language plpgsql set search_path = '' as $$
+declare v_st public.payroll_status;
+begin
+  if tg_table_name = 'payroll_entries' then
+    if tg_op = 'UPDATE' and new.payroll_run_id is distinct from old.payroll_run_id then
+      raise exception 'HistoricalFreezeError: payroll_entries.payroll_run_id parent key is immutable' using errcode = 'P0001';
+    end if;
+    select status into v_st from public.payroll_runs where id = coalesce(new.payroll_run_id, old.payroll_run_id);
+  else
+    if tg_op = 'UPDATE' and new.payroll_entry_id is distinct from old.payroll_entry_id then
+      raise exception 'HistoricalFreezeError: payroll_entry_tasks.payroll_entry_id parent key is immutable' using errcode = 'P0001';
+    end if;
+    select r.status into v_st
+      from public.payroll_entries pe join public.payroll_runs r on r.id = pe.payroll_run_id
+     where pe.id = coalesce(new.payroll_entry_id, old.payroll_entry_id);
+  end if;
+  if v_st in ('LOCKED','PAID') then
+    raise exception 'HistoricalFreezeError: payroll run is %', v_st using errcode = 'P0001';
+  end if;
+  if tg_op = 'DELETE' then return old; end if;
+  return new;
+end $$;
+create trigger trg_payroll_entries_immutable before insert or update or delete on payroll_entries
+  for each row execute function public.trg_payroll_locked_immutable();
+create trigger trg_payroll_entry_tasks_immutable before insert or update or delete on payroll_entry_tasks
+  for each row execute function public.trg_payroll_locked_immutable();
 
 -- @invariant [INV-02]
 do $$
@@ -1235,29 +1299,47 @@ create policy node3_snapshots_accountant_read on node3_snapshots for select to a
 create view payslip_self with (security_invoker = false, security_barrier = true) as
   select e.payroll_run_id, r.period_key, e.employee_id, e.worked_minutes,
          e.base_worked_cents as guaranteed_hourly_pay_cents,                  -- Оплата за отработанные часы (гарантированная база)
-         e.held_excess_cents as stage_bonus_waiting_signoff_cents,            -- Бонус за объём — ждёт приёмки этапа (HELD)
-         (e.gross_before_debt_cents - e.base_worked_cents) as approved_bonus_to_pay_cents, -- Одобренный бонус к выплате (AVAILABLE)
+         greatest(
+           e.held_excess_cents,
+           coalesce((
+             select sum(lt.amount_cents)::bigint
+               from public.ledger_transactions lt
+              where lt.organization_id = e.organization_id
+                and lt.employee_id = e.employee_id
+                and lt.period_key = r.period_key
+                and lt.bucket = 'HELD'
+                and lt.status = 'APPROVED'
+           ), 0::bigint)
+         ) as stage_bonus_waiting_signoff_cents,                              -- Бонус за объём — ждёт приёмки этапа (HELD)
+         (e.gross_before_debt_cents + e.rework_deduct_cents - e.base_worked_cents) as approved_bonus_to_pay_cents, -- Одобренный бонус к выплате (валовый до вычета переделки)
          (e.rework_deduct_cents + e.debt_recovery_cents) as rework_cost_deducted_from_bonus_cents, -- Стоимость переделки по акту (из бонуса)
-         abs(fn_ledger_balance(e.organization_id, e.employee_id, 'DEBT')) as rework_balance_carried_max_50pct_cents,
+         coalesce((
+           select abs(sum(lt.amount_cents))::bigint
+             from public.ledger_transactions lt
+            where lt.organization_id = e.organization_id
+              and lt.employee_id = e.employee_id
+              and lt.bucket = 'DEBT'
+              and lt.status = 'APPROVED'
+         ), 0::bigint) as rework_balance_carried_max_50pct_cents,
          e.payable_cents
-    from payroll_entries e join payroll_runs r on r.id = e.payroll_run_id
+    from public.payroll_entries e join public.payroll_runs r on r.id = e.payroll_run_id
    where auth_guard.session_is_live()
      and e.organization_id = auth_guard.org_id()
      and e.employee_id = auth.uid()
      and auth_guard.has_perm('finance.payroll.read_own')
      and r.status in ('LOCKED','PAID')
-     and coalesce(auth.jwt() ->> 'field_session_mode', 'BYOD_PERSONAL_PWA') = 'BYOD_PERSONAL_PWA';
+     and auth_guard.field_session_mode() = 'BYOD_PERSONAL_PWA';
 
 create view rework_advisor_ranks with (security_invoker = false, security_barrier = true) as   -- SUPERVISOR / EE: без денег
   select rework_id, candidate_employee_id, queue, rank, w_rework_minutes_tenths, flags, selectable
-    from rework_advisor_scores
+    from public.rework_advisor_scores
    where auth_guard.session_is_live()
      and organization_id = auth_guard.org_id()
      and (auth_guard.has_perm('qa.read') or auth_guard.has_perm('qa.milestone.write'));
 
 create or replace function public.fn_rework_economics(p_rework_id uuid)
 returns setof public.rework_advisor_scores
-language sql stable security definer set search_path = pg_catalog, public, auth_guard as $$
+language sql stable security definer set search_path = '' as $$
   select s.*
     from public.rework_advisor_scores s
    where auth_guard.session_is_live()

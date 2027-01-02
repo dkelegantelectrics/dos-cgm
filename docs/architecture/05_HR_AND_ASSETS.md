@@ -756,23 +756,16 @@ export interface WorkforceSnapshotPayloadV1 {
 create schema if not exists auth_guard;
 create schema if not exists hr;
 
+-- На управляемом Supabase роль миграции не имеет SUPERUSER (но имеет BYPASSRLS);
+-- схема auth.* предоставляется платформой нативно (для локальных тестов pglite изолирована в supabase/tests/0000_pglite_auth_shim.sql).
 do $$ begin
-  if not exists (select 1 from pg_roles where rolname = 'anon') then create role anon nologin; end if;
-  if not exists (select 1 from pg_roles where rolname = 'authenticated') then create role authenticated nologin; end if;
-  if not exists (select 1 from pg_roles where rolname = 'service_role') then create role service_role nologin bypassrls; end if;
-end $$;
-
--- Схема auth предоставляется Supabase; для pglite создаётся оболочка с теми же функциями.
-do $$ begin
-  if to_regnamespace('auth') is null then
-    create schema auth;
-    execute $f$ create function auth.jwt() returns jsonb language sql stable as
-      $b$ select coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb $b$ $f$;
-    execute $f$ create function auth.uid() returns uuid language sql stable as
-      $b$ select nullif(auth.jwt() ->> 'sub', '')::uuid $b$ $f$;
-    execute $f$ create function auth.role() returns text language sql stable as
-      $b$ select nullif(auth.jwt() ->> 'role', '') $b$ $f$;
+  if not exists (select 1 from pg_catalog.pg_roles where rolname = 'app_rpc') then
+    if (select r.rolsuper from pg_catalog.pg_roles r where r.rolname = current_user) then
+      create role app_rpc nologin nosuperuser bypassrls;
+    end if;
   end if;
+  execute 'alter default privileges in schema public, auth_guard, hr revoke all on tables from public';
+  execute 'alter default privileges in schema public, auth_guard, hr revoke all on functions from public';
 end $$;
 
 -- UUIDv7: 48 бит unix-времени в мс + случайные биты; версия 7 (время, не деньги).
@@ -1289,14 +1282,32 @@ create table instrument_calibrations (
 ```sql
 -- Функции auth_guard: SECURITY DEFINER, владелец — роль миграции с BYPASSRLS; search_path пуст.
 create or replace function auth_guard.session_is_live() returns boolean
-language sql stable security definer set search_path = '' as $$
-  select exists (
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  v_jwt jsonb := auth.jwt();
+  v_iat bigint;
+begin
+  if pg_catalog.jsonb_typeof(v_jwt -> 'iat') is distinct from 'number' then
+    return false;
+  end if;
+  v_iat := pg_catalog.floor((v_jwt ->> 'iat')::pg_catalog.numeric)::bigint;
+  return exists (
     select 1 from public.employees e
     where e.id = auth.uid()
       and e.login_enabled
-      and e.employment_status <> 'ARCHIVED'
-      and (e.access_revoked_before is null
-           or e.access_revoked_before <= to_timestamp((auth.jwt() ->> 'iat')::bigint))
+      and e.employment_status not in ('SUSPENDED', 'ARCHIVED')
+      and (
+        e.access_revoked_before is null
+        or e.access_revoked_before <= pg_catalog.to_timestamp(v_iat)
+      )
+  );
+end $$;
+
+create or replace function auth_guard.field_session_mode() returns text
+language sql stable security definer set search_path = '' as $$
+  select coalesce(
+    auth.jwt() -> 'app_metadata' ->> 'field_session_mode',
+    auth.jwt() ->> 'field_session_mode'
   )
 $$;
 
@@ -1318,8 +1329,49 @@ language sql stable security definer set search_path = '' as $$
       and s.status = 'ON_SHIFT'
       and s.started_at <= p_at
       and (s.ended_at is null or s.ended_at >= p_at)
+      and (
+        (
+          auth.role() = 'service_role'
+          and pg_catalog.current_setting('role', true) is distinct from 'authenticated'
+          and session_user <> 'authenticated'
+        )
+        or (
+          auth_guard.session_is_live()
+          and s.organization_id = auth_guard.current_org_id()
+        )
+      )
   )
 $$;
+
+create or replace function auth_guard.project_blocks_new_work(
+  p_project_id uuid,
+  p_org_id uuid,
+  p_at timestamptz default now()
+) returns boolean
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  v_status text;
+  v_until timestamptz;
+begin
+  if p_project_id is null or p_org_id is null then
+    return true;
+  end if;
+  select p.stand_down_status::text, p.stand_down_override_until
+    into v_status, v_until
+    from public.projects p
+   where p.id = p_project_id
+     and p.organization_id = p_org_id;
+  if not found then
+    return true;
+  end if;
+  if v_status = 'STAND_DOWN_ACTIVE' then
+    return true;
+  end if;
+  if v_status = 'STAND_DOWN_OVERRIDDEN' and (v_until is null or v_until <= coalesce(p_at, now())) then
+    return true;
+  end if;
+  return false;
+end $$;
 
 create or replace function auth_guard.my_role() returns public.employee_role
 language sql stable security definer set search_path = '' as $$
@@ -1775,6 +1827,13 @@ do $$ declare t text; begin
       'instrument_calibrations','node5_snapshots','hr_audit_log'] loop
     execute format('create trigger trg_%s_immutable before update or delete on public.%I for each row execute function public.reject_mutation()', t, t);
   end loop;
+  -- @invariant [INV-03] [INV-05]: запрет физического DELETE на операционных таблицах Node 5 (защита истории и 35(I)/2007)
+  foreach t in array array['organizations','employees','employee_comp_profiles','attendance_shifts',
+      'performance_escalations','pip_plans','employee_offboardings','employee_licenses',
+      'assets','asset_assignments','vehicles','test_instruments'] loop
+    execute format('create trigger trg_%s_no_delete before delete on public.%I for each row execute function public.reject_mutation()', t, t);
+    execute format('create trigger trg_%s_no_delete_stmt before delete on public.%I for each statement execute function public.fn_forbid_mutation()', t, t);
+  end loop;
 end $$;
 ```
 
@@ -1958,13 +2017,17 @@ create view v_employee_comp_current with (security_invoker = true) as
   from employee_comp_profiles p join employees e on e.id = p.employee_id
   where p.approval_status = 'APPROVED' and p.effective_to is null;
 
--- ENGINEERING_VIEW слепка: единственное представление с правами владельца; предикат содержит session_is_live() через has_perm()
-create view v_workforce_snapshot_engineering with (security_invoker = false) as
+-- ENGINEERING_VIEW слепка: представление с правами владельца и security_barrier; предикат исключает ACCOUNTANT [INV-04]
+create view v_workforce_snapshot_engineering with (security_invoker = false, security_barrier = true) as
   select s.id, s.organization_id, s.snapshot_schema_version, s.rules_version_id, s.trigger_reason, s.payload_hash,
          hr.strip_comp(s.payload) as payload, s.created_at
-  from node5_snapshots s
+  from public.node5_snapshots s
   where s.organization_id = auth_guard.current_org_id()
-    and (auth_guard.has_perm('hr.roster.read') or auth_guard.has_perm('quote.read') or auth_guard.has_perm('field.read'));
+    and (
+      auth_guard.has_perm('hr.roster.read')
+      or auth_guard.has_perm('field.read')
+      or (auth_guard.has_perm('quote.read') and auth_guard.my_role() in ('EE','ESTIMATOR','SUPERVISOR','DIRECTOR'))
+    );
 ```
 
 ### 15.7. Сидирование организации
@@ -2024,24 +2087,51 @@ end $$;
 alter table attendance_shifts add constraint attendance_shifts_project_fk foreign key (project_id) references projects(id);
 ```
 
-### 15.9. Права
+### 15.9. Владелец `SECURITY DEFINER` и права (`VIEW` read-only + белый список `EXECUTE`)
 
 ```sql
-revoke all on all tables in schema public from anon;
-grant usage on schema auth, auth_guard, hr to authenticated;
+-- Адаптивный выбор владельца SECURITY DEFINER и представлений с security_invoker = false для управляемого Supabase:
+-- использует 'app_rpc' (если rolsuper или членство SET), иначе current_user с rolbypassrls.
+do $$
+declare v_definer_owner text;
+begin
+  if exists (select 1 from pg_catalog.pg_roles where rolname = 'app_rpc' and rolbypassrls)
+     and ((select r.rolsuper from pg_catalog.pg_roles r where r.rolname = current_user)
+          or pg_catalog.pg_has_role(current_user, 'app_rpc', 'SET')) then
+    v_definer_owner := 'app_rpc';
+  elsif exists (select 1 from pg_catalog.pg_roles where rolname = current_user and rolbypassrls) then
+    v_definer_owner := current_user;
+  else
+    raise exception 'DefinerOwnerMissingBypassRls' using errcode = '42501';
+  end if;
+  execute pg_catalog.format('alter view public.v_workforce_snapshot_engineering owner to %I', v_definer_owner);
+end $$;
+
+revoke all on all tables in schema public from public, anon;
+revoke all on all functions in schema public, auth_guard, hr from public, anon, authenticated;
+grant usage on schema auth_guard, hr to authenticated;
 grant select on organizations, employees, role_permissions, hr_audit_log, employee_grade_history, employee_comp_profiles,
   stage_admission_rules, employee_licenses, attendance_shifts, performance_escalations, pip_plans, node5_snapshots,
   employee_offboardings, employer_burden_components, assets, asset_assignments, vehicles, test_instruments,
-  instrument_calibrations, v_employee_roster, v_itr_roster, v_employee_admission, v_license_expiry,
+  instrument_calibrations to authenticated;
+-- Все представления строго read-only (REVOKE INSERT, UPDATE, DELETE, TRUNCATE от PUBLIC, anon, authenticated)
+revoke insert, update, delete, truncate on v_employee_roster, v_itr_roster, v_employee_admission, v_license_expiry,
+  v_instrument_calibration_status, v_employer_burden_totals, v_employee_comp_current, v_workforce_snapshot_engineering
+  from public, anon, authenticated;
+grant select on v_employee_roster, v_itr_roster, v_employee_admission, v_license_expiry,
   v_instrument_calibration_status, v_employer_burden_totals, v_employee_comp_current, v_workforce_snapshot_engineering
   to authenticated;
 grant insert, update on organizations, employees, employee_comp_profiles, employee_licenses, attendance_shifts,
   performance_escalations, pip_plans, employee_offboardings, assets, asset_assignments, vehicles, test_instruments to authenticated;
 grant insert on stage_admission_rules, employer_burden_components, instrument_calibrations to authenticated;
-grant execute on function hr.revoke_access(uuid, text, boolean, boolean), hr.change_role(uuid, public.employee_role, public.grade_change_kind, text, uuid),
-  hr.check_stage_admission(uuid, public.installation_stage, uuid, public.norm_maturity_status), hr.record_stage_admission_override(uuid, public.installation_stage, uuid, text),
+grant execute on function auth_guard.session_is_live(), auth_guard.field_session_mode(), auth_guard.current_org_id(),
+  auth_guard.org_id(), auth_guard.is_on_shift(uuid, timestamptz), auth_guard.my_role(), auth_guard.has_perm(text),
+  hr.today(), hr.strip_comp(jsonb), hr.revoke_access(uuid, text, boolean, boolean), hr.reinstate_employee(uuid, text),
+  hr.change_role(uuid, public.employee_role, public.grade_change_kind, text, uuid),
+  hr.check_stage_admission(uuid, public.installation_stage, uuid, public.norm_maturity_status),
+  hr.record_stage_admission_override(uuid, public.installation_stage, uuid, text),
   hr.instrument_is_selectable(uuid, date), hr.employer_burden_bps(uuid) to authenticated;
--- DELETE и TRUNCATE не выдаются никому; seed_org_defaults и insert_workforce_snapshot исполняет service_role.
+-- DELETE и TRUNCATE не поддерживаются триггерами; внутренние функции seed_org_defaults и insert_workforce_snapshot закрыты от PUBLIC/authenticated и исполняются только service_role.
 grant execute on function hr.seed_org_defaults(uuid, uuid), hr.insert_workforce_snapshot(uuid, uuid, public.snapshot_trigger, jsonb, text) to service_role;
 ```
 

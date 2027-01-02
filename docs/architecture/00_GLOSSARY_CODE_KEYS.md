@@ -167,7 +167,10 @@
 | Отверстие настенного рекуператора | Wall HRV | `WALL_HRV` | значение `opening_kind` | Связь `1:1` с узлом `WALL_RECUPERATOR`; отметка `CENTER_AXIS_FFL` (`z_center_mm`, `CL`); RF-синхронизация пары без межблочной трубы |
 | Вентилятор санузла | WC Extractor Fan | `WC_EXTRACTOR_FAN` | `PlanNode.kind` | Клавиша перманентного питания `L_perm` в жилых домах; DIN-таймер в офисах |
 | Клавиша перманентного питания | Permanent Live Key | `L_perm`, `LP-FAN` | код жилы | `LP-FAN` — метка жилы клавиши вентилятора санузла |
-| Локальный изолятор | Local Isolator | `FCU_3A_SW`, `FCU_13A_SW`, `DP_20A`, `DP_32A`, `DP_45A` | enum | Обязателен на каждый стационарный прибор независимо от донора питания по `BS 7671` |
+| Локальный изолятор | Local Isolator | `FCU_3A_SW`, `FCU_13A_SW`, `DP_20A`, `DP_32A`, `DP_45A` | enum | Обязателен на каждый стационарный прибор независимо от донора питания по `BS 7671`; выбирается по `max(ib_ma, ceil(watts * 1000 / 230))` |
+| Блокировка изолятора свыше 45 A | Dedicated Isolator Engineer Required | `DEDICATED_ISOLATOR_ENGINEER_REQUIRED` | alert (`ERROR`, blocking) | Выпускается на шаге `Pass 2 / S13.1`, когда эффективный ток цепи превышает `45000 mA` (`> 45 A`); требует ручного инженерного решения вместо автоподстановки `DP_45A` |
+| Неразрешённый донор питания цепи | DB Donor Way Unresolved | `DB_DONOR_WAY_UNRESOLVED` | alert (`ERROR`, blocking) | Выпускается при циклической или висячей цепочке `NODE_DONOR` без разрешимого автомата `db_way_id` |
+| Пороги решателя графа | Graph Solver Thresholds | `solver_thresholds` | объект `[CTR-08]` (`Rules Engine`) | Обязательная группа `RulesParametersSchema` без `.default()`: `phase_imbalance_limit_bps`, `tray_underutilized_bps`, `tray_fill_limit_bps`, `long_run_mm`, `enclosure_spare_bps`, `enclosure_dissipation_limit_mw` |
 | Драйвер LED | LED Driver | `led_drivers` | таблица | Единая таблица; `kind = STRIP_ZONE` или `STAIRCASE_UNIT`; драйвер всегда на одном этаже с лентой |
 | Зона ленты | Strip Zone | `STRIP_ZONE` | значение `kind` | Обычная LED-лента |
 | Узел лестницы | Staircase Unit | `STAIRCASE_UNIT` | значение `kind` | Привязан к нижнему стартовому этажу; поштучных пинов ступеней нет |
@@ -200,7 +203,9 @@
 | Нулевой kill-switch | Zero-Second Kill-Switch | `access_revoked_before` | `timestamptz` | Сравнивается с `iat` JWT на каждом запросе; блокирует доступ немедленно |
 | Проверка права | Permission Check | `auth_guard.has_perm()` | функция | Проверка права по namespace; `[INV-02]` |
 | Организация текущей сессии | Session Organization ID | `auth_guard.org_id()` | функция | Единая обёртка над `auth_guard.current_org_id()` во всех узлах `Nodes 1..5` |
-| Живая сессия | Session Is Live | `auth_guard.session_is_live()` | функция | Проверяет kill-switch |
+| Живая сессия | Session Is Live | `auth_guard.session_is_live()` | функция | Проверяет kill-switch (`access_revoked_before <= to_timestamp(iat)`), обязательный числовой `iat` и исключает `SUSPENDED` / `ARCHIVED` |
+| Режим полевой сессии JWT | Session Field Mode Guard | `auth_guard.field_session_mode()` | функция | Fail-closed чтение `field_session_mode` из `app_metadata` / корня JWT без подстановки `BYOD_PERSONAL_PWA` по умолчанию |
+| Шлюз блокировки новых работ проекта | Project Blocks New Work Guard | `auth_guard.project_blocks_new_work()` | функция | Блокирует открытие новых смен `ON_SHIFT` и старт новых задач при `STAND_DOWN_ACTIVE` или истёкшем `STAND_DOWN_OVERRIDDEN` |
 | Допуск к этапу | Stage Admission | `stage_admission_rules` | таблица | Матрица грейд × этап |
 | Мягкое предупреждение | Soft Warning | `SOFT_WARNING` | `gating_mode` | Предупреждает о недопуске, не блокирует |
 | Жёсткий шлюз | Hard Gate | `HARD_GATE` | `gating_mode` | Блокирует назначение без допуска |
@@ -298,6 +303,10 @@
 | Распознавание накладных | SparkReceipt | `SparkReceipt` | интеграция | OCR/CSV; результат — `PENDING_APPROVAL` |
 | Пакет экспорта | Accounting Export Batch | `export_batch_id` | `uuid` | Идемпотентный экспорт в `QuickBooks` / `CyBooks` |
 | Хэш экспорта | External Accounting Hash | `external_accounting_hash` | `text` (`SHA-256`) | Защита от повторной выгрузки |
+| Фиксированный оклад руководства | Management Fixed Pay Mode | `MANAGEMENT_FIXED` | значение `pay_mode` (`[CTR-07]`) | Режим оплаты руководства в `employee_comp_profiles` и `[CTR-07]` (`monthly_fixed_cents > 0`) |
+| Подтверждённый override отрицательного вклада | Negative Contribution Override | `negative_contribution_override` | объект строки `[CTR-02]` | Передаёт решение `DIRECTOR` (`status = 'APPROVED'`, `reason >= 3`) из `Node 1` в `Node 3` для строк с `NEGATIVE_LINE_CONTRIBUTION` |
+| Скидка превышает маржу проекта | Discount Exceeds Project Margin | `DISCOUNT_EXCEEDS_PROJECT_MARGIN` | `HARD_BLOCK` (`signal_severity`) | Блокирует заморозку и утверждение КП (`canFreezeAndApprove = false`), когда `DIRECTOR_DISCOUNT` превышает расчётный карман `P7_MARGIN`; скрывается в `ENGINEERING_VIEW` |
+| Пропорции вех выставления счетов | Billing Milestones Shares | `billing_milestones_bps` | кортеж `[int, int, int]` (`[CTR-08]`) | Обязательный ключ `RulesParametersSchema` без `.default()` (например `[4000, 4000, 2000]`, сумма строго `= 10000 bps`) |
 
 ---
 

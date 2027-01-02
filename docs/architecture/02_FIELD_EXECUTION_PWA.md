@@ -1372,17 +1372,49 @@ begin
 end $$;
 
 create or replace function node2.semver_lt(p_a text, p_b text) returns boolean
-language sql immutable parallel safe as $$
-  select string_to_array(p_a, '.')::int[] < string_to_array(p_b, '.')::int[]
+language sql immutable parallel safe set search_path = '' as $$
+  select pg_catalog.string_to_array(p_a, '.')::int[] < pg_catalog.string_to_array(p_b, '.')::int[]
 $$;
 
 create or replace function node2.canonical_json(p_val jsonb) returns text
-language sql immutable parallel safe as $$
-  select coalesce(p_val, '{}'::jsonb)::text
-$$;
+language plpgsql immutable parallel safe set search_path = '' as $$
+declare
+  v_type text;
+  v_out text;
+begin
+  if p_val is null then
+    return '{}';
+  end if;
+  v_type := pg_catalog.jsonb_typeof(p_val);
+  if v_type = 'object' then
+    select '{' || coalesce(
+      pg_catalog.string_agg(
+        pg_catalog.to_json(e.k)::text || ':' || node2.canonical_json(e.v),
+        ',' order by e.k collate "C" asc
+      ),
+      ''
+    ) || '}'
+      into v_out
+      from pg_catalog.jsonb_each(p_val) as e(k, v);
+    return v_out;
+  elsif v_type = 'array' then
+    select '[' || coalesce(
+      pg_catalog.string_agg(
+        node2.canonical_json(a.v),
+        ',' order by a.ord asc
+      ),
+      ''
+    ) || ']'
+      into v_out
+      from pg_catalog.jsonb_array_elements(p_val) with ordinality as a(v, ord);
+    return v_out;
+  else
+    return p_val::text;
+  end if;
+end $$;
 
 create or replace function node2.map_reject_code(p_sqlstate text, p_sqlerrm text) returns text
-language sql immutable parallel safe as $$
+language sql immutable parallel safe set search_path = '' as $$
   select case
     when p_sqlstate = '42501' then 'PERMISSION_DENIED'
     when p_sqlerrm ~ '^[A-Z0-9_]+(:|$)' then substring(p_sqlerrm from '^([A-Z0-9_]+)')
@@ -2496,6 +2528,7 @@ create table daily_time_entries (
   confirmed_at timestamptz,
   corrects_entry_id uuid references daily_time_entries(id),
   period_key text not null check (period_key ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'),
+  period_frozen boolean not null default false,
   frozen_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
@@ -2507,16 +2540,19 @@ create unique index dte_entry_uidx on daily_time_entries
   (employee_id, work_date, project_id, coalesce(task_id, '00000000-0000-0000-0000-000000000000'::uuid))
   where corrects_entry_id is null;
 
-create or replace function node2.tg_daily_time_entries_rules() returns trigger language plpgsql as $$
+create or replace function node2.tg_daily_time_entries_rules() returns trigger
+language plpgsql set search_path = '' as $$
 declare s integer;
 begin
-  if tg_op = 'UPDATE' and old.frozen_at is not null and coalesce(current_setting('node2.freeze', true), '') <> 'on' then
-    raise exception using errcode = 'P0001', message = 'PERIOD_FROZEN';
+  if new.frozen_at is not null and not new.period_frozen then
+    new.period_frozen := true;
+  elsif new.period_frozen and new.frozen_at is null then
+    new.frozen_at := now();
   end if;
-  select coalesce(sum(e.worked_minutes), 0) into s from daily_time_entries e
+  select coalesce(sum(e.worked_minutes), 0) into s from public.daily_time_entries e
     where e.employee_id = new.employee_id and e.work_date = new.work_date and e.id <> new.id
       and e.id is distinct from new.corrects_entry_id
-      and not exists (select 1 from daily_time_entries c where c.corrects_entry_id = e.id);
+      and not exists (select 1 from public.daily_time_entries c where c.corrects_entry_id = e.id);
   if s + new.worked_minutes > 1440 then
     raise exception using errcode = 'P0001', message = 'TIME_ENTRY_DAY_CAP: more than 1440 minutes per day';
   end if;
@@ -2524,6 +2560,38 @@ begin
 end $$;
 create trigger trg_daily_time_entries_frozen before insert or update on daily_time_entries
   for each row execute function node2.tg_daily_time_entries_rules();
+
+create or replace function node2.tg_daily_time_entries_freeze() returns trigger
+language plpgsql set search_path = '' as $$
+begin
+  if tg_op = 'DELETE' then
+    raise exception using errcode = 'P0001',
+      message = 'HistoricalFreezeError: daily_time_entries is immutable (DELETE)';
+  end if;
+  if old.period_frozen or old.frozen_at is not null then
+    raise exception using errcode = 'P0001',
+      message = 'HistoricalFreezeError: period is frozen';
+  end if;
+  if new.period_frozen and new.frozen_at is null then
+    new.frozen_at := now();
+  elsif new.frozen_at is not null and not new.period_frozen then
+    new.period_frozen := true;
+  end if;
+  if old.state = 'CONFIRMED' then
+    if not new.period_frozen
+       or (pg_catalog.to_jsonb(new) - 'period_frozen' - 'frozen_at' - 'updated_at' - 'row_version')
+          is distinct from
+          (pg_catalog.to_jsonb(old) - 'period_frozen' - 'frozen_at' - 'updated_at' - 'row_version') then
+      raise exception using errcode = 'P0001',
+        message = 'HistoricalFreezeError: confirmed time entry is immutable; insert a correcting row';
+    end if;
+  end if;
+  return new;
+end $$;
+create trigger trg_00_daily_time_entries_freeze before update or delete on public.daily_time_entries
+  for each row execute function node2.tg_daily_time_entries_freeze();
+create trigger trg_00_daily_time_entries_no_delete_stmt before delete on public.daily_time_entries
+  for each statement execute function public.fn_forbid_mutation();
 
 -- @invariant [INV-02]  журнал идемпотентности Envelope v1
 create table offline_mutation_log (
@@ -3004,7 +3072,7 @@ create or replace function public.rpc_v1_sync_field_mutations(p_envelope jsonb)
 returns jsonb
 language plpgsql
 security definer
-set search_path = pg_catalog, public, node2, auth_guard, extensions
+set search_path = ''
 as $$
 declare
   v_org     uuid := auth_guard.org_id();
@@ -3046,7 +3114,7 @@ begin
              order by (e.value ->> 'seq')::bigint
   loop
     v_cmid := (v_m ->> 'client_mutation_id')::uuid;
-    v_hash := encode(digest(convert_to(node2.canonical_json(v_m -> 'payload'), 'UTF8'), 'sha256'), 'hex');
+    v_hash := pg_catalog.encode(extensions.digest(pg_catalog.convert_to(node2.canonical_json(v_m -> 'payload'), 'UTF8'), 'sha256'), 'hex');
     v_eff  := (v_m ->> 'created_at_device')::timestamptz + v_off_ms * interval '1 millisecond';
 
     -- 1) идемпотентность

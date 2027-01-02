@@ -2208,17 +2208,17 @@ $$\text{Amount}_{MS1} = \left\lfloor \frac{T \cdot 4000}{10000} \right\rfloor, \
 1. read graph_solves.result  (immutable)         -> routes, claims_resolved, wires
 2. expand sources: catalog_item / point_assembly / containment_assembly -> lines[]
 3. assign cost_class by 9.1.2; drop CANCELLED_PRE_START; mark ABANDONED_IN_PLACE
-4. aggregate by key (sku_code, section, colour); apply L_bom; CEIL to packs (9.1.3)
-5. add auto lines: EXT_RING_10MM, DIN_RAIL_BRACKET_SHELLY_PLUS, sleeves, fasteners, Divider
-6. apply CLIENT_SUPPLIED zeroing; overlay compile-safe Project Overrides (quote_version_overrides + quote_version_cost_overrides) and preserve manual draft lines (is_manual = true across all 3 cost_class values); compute client_price_cents per rule from rules_snapshot
+4. aggregate by key (sku_code, section, colour/polarity — single-core DC `+V`/`-V` tracked in separate coil buckets); apply L_bom; CEIL to packs (9.1.3)
+5. add auto lines: EXT_RING_10MM, DIN_RAIL_BRACKET_SHELLY_PLUS, sleeves, fasteners (ceil(len / spacing) + 1 per run), Divider
+6. apply CLIENT_SUPPLIED zeroing; overlay compile-safe Project Overrides (quote_version_overrides + quote_version_cost_overrides) and preserve manual draft lines (is_manual = true across all 3 cost_class values with reason >= 3); compute client_price_cents per rule from rules_snapshot
 7. count Total Modular Gangs / Accessories (9.1.4)
-8. build [CTR-02] payload; order lines by (stage, sku_code, line_id)
-9. emit { lines[], totals, alerts[] }  -- same input => byte-identical output
+8. build [CTR-01] (per-floor / per-room `(stage, floor_id, room_id, sku_code)` tasks with integer `z_m_mm`), [CTR-02] (carrying confirmed `DIRECTOR` `negative_contribution_override` per line), and [CTR-03] (using `billing_milestones_bps` from `[CTR-08]`); order lines by (stage, sku_code, line_id)
+9. emit { lines[], totals, alerts[] }  -- same input => byte-identical output; strip commercial alerts in ENGINEERING_VIEW
 ```
 
-**Compile-Safe `Project Override` и размещение `Cyprus Seed Catalog` (`Stage 1C`).** Поскольку шаг `compileBom` пересобирает автогенерируемые строки `quote_lines` после каждого прохода `Unified Graph Solver`, локальные переопределения черновика `DRAFT` хранятся отдельно по ключу `(quote_version_id, override_target_key)` в двух роле-изолированных таблицах (`[INV-03]`, `[INV-04]`): `quote_version_overrides` (клиентская цена и норма времени — чтение `quote.price.client.read`, запись на `DRAFT` у `ESTIMATOR` и `DIRECTOR`) и `quote_version_cost_overrides` (закупочная цена материала — чтение `quote.price.purchase.read`, запись строго `DIRECTOR`, `ESTIMATOR` получает `0 rows`). Обновление мастер-каталога из карточки строки (`p_also_update_master = true` в `rpc_n1_apply_line_override_and_optional_master`) доступно строго `DIRECTOR` с `reason >= 3`, пишет неизменяемую запись `MASTER_UPDATE_FROM_QUOTE` в `catalog_price_audit_log` и никогда не изменяет замороженные `quote_versions`. Детерминированный JSON/CSV-загрузчик и `Zod`-валидатор стартового каталога Кипра (`ESTIMATION_FEE_SKU`, `EXT_RING_10MM`, `DIN_RAIL_BRACKET_SHELLY_PLUS` и базовые SKU Кипра) реализуются в **Stage 1C** вместе с `compileBom`.
+**Compile-Safe `Project Override` и размещение `Cyprus Seed Catalog` (`Stage 1C`).** Поскольку шаг `compileBom` пересобирает автогенерируемые строки `quote_lines` после каждого прохода `Unified Graph Solver`, локальные переопределения черновика `DRAFT` хранятся отдельно по ключу `(quote_version_id, override_target_key)` в двух роле-изолированных таблицах (`[INV-03]`, `[INV-04]`): `quote_version_overrides` (клиентская цена и норма времени — чтение `quote.price.client.read`, запись на `DRAFT` у `ESTIMATOR` и `DIRECTOR`) и `quote_version_cost_overrides` (закупочная цена материала — чтение `quote.price.purchase.read`, запись строго `DIRECTOR`, `ESTIMATOR` получает `0 rows`). Обновление мастер-каталога из карточки строки (`p_also_update_master = true` в `rpc_n1_apply_line_override_and_optional_master`) доступно строго `DIRECTOR` с `reason >= 3`, пишет неизменяемую запись `MASTER_UPDATE_FROM_QUOTE` в `catalog_price_audit_log` и никогда не изменяет замороженные `quote_versions`. Детерминированный JSON/CSV-загрузчик и `Zod`-валидатор стартового каталога Кипра (`ESTIMATION_FEE_SKU`, `EXT_RING_10MM`, `DIN_RAIL_BRACKET_SHELLY_PLUS` и базовые SKU Кипра, включая `CONDUIT_RIGID_PVC_D*` и силовые жилы `16..35 mm²`) реализуются в **Stage 1C** вместе с `compileBom`.
 
-Алерты домена 6: `BOM_UNPRICED_SKU` (`BLOCKER`, нет цены в каталоге), `BOM_COST_CLASS_MISSING` (`BLOCKER`), `BOM_COST_CLASS_AMBIGUOUS` (`BLOCKER`, строка совмещает классы), `BOM_NORM_MISSING` (`ERROR`, `FIELD_LABOR` без нормы), `BOM_ENGINEERING_SERVICE_HAS_NORM` (`ERROR`), `BOM_PACK_LENGTH_UNKNOWN` (`ERROR`), `NEGATIVE_LINE_CONTRIBUTION` (`HARD_BLOCK` / `BLOCKER`, обязательные карманы `1..5` превышают клиентскую цену строки — блокирует `DRAFT -> SENT` и `DRAFT -> APPROVED` без переоценки или явного override `DIRECTOR` с `reason`), `RULES_PARAMETER_MISSING` (`HARD_BLOCK` / `BLOCKER`, отсутствует обязательный ключ в `rules_versions.parameters`), `QUOTE_FREEZE_BLOCKED` (`BLOCKER`, есть `BLOCKER` в доменах), `QUOTE_GROUP_LOCKED` (`ERROR`), `QUOTE_EXPIRED` (`INFO`), `DISCOUNT_REASON_MISSING` (`BLOCKER`), `OUTPUT_PROJECTION_LEAK` (`BLOCKER`, поле `*_cents` в `ENGINEERING_VIEW`/`WORKER_VIEW`-выходе).
+Алерты домена 6: `BOM_UNPRICED_SKU` (`BLOCKER`, нет цены в каталоге), `BOM_COST_CLASS_MISSING` (`BLOCKER`), `BOM_COST_CLASS_AMBIGUOUS` (`BLOCKER`, строка совмещает классы), `BOM_NORM_MISSING` (`ERROR`, `FIELD_LABOR` без нормы), `BOM_ENGINEERING_SERVICE_HAS_NORM` (`ERROR`), `BOM_PACK_LENGTH_UNKNOWN` (`ERROR`), `NEGATIVE_LINE_CONTRIBUTION` (`HARD_BLOCK` / `BLOCKER`, обязательные карманы `1..5` превышают клиентскую цену строки — блокирует `DRAFT -> SENT` и `DRAFT -> APPROVED` без переоценки или явного override `DIRECTOR` с `reason >= 3`, передаваемого в `[CTR-02]`), `DISCOUNT_EXCEEDS_PROJECT_MARGIN` (`HARD_BLOCK` / `BLOCKER`, `DIRECTOR_DISCOUNT` превышает доступный карман `P7_MARGIN`), `RULES_PARAMETER_MISSING` (`HARD_BLOCK` / `BLOCKER`, отсутствует обязательный ключ из `50` параметров `rules_versions.parameters`), `QUOTE_FREEZE_BLOCKED` (`BLOCKER`, есть `BLOCKER` в доменах), `QUOTE_GROUP_LOCKED` (`ERROR`), `QUOTE_EXPIRED` (`INFO`), `DISCOUNT_REASON_MISSING` (`BLOCKER`), `OUTPUT_PROJECTION_LEAK` (`BLOCKER`, поле `*_cents` в `ENGINEERING_VIEW`/`WORKER_VIEW`-выходе; коммерческие алерты `NEGATIVE_LINE_CONTRIBUTION`, `DISCOUNT_EXCEEDS_PROJECT_MARGIN` и `COMMERCIAL_ADJUSTMENT_*` фильтруются в `stripCompiledQuoteForEngineering`).
 
 ## 10. Интерактивный «Рентген узла» (`Node X-Ray`): клик по узлу, SVG-клеммники и диаграммы `Wago 221`
 
@@ -2589,7 +2589,7 @@ export interface BilingualHint {
 
 ### 11.1. Правило изоляции вкладок (Tab Isolation Rule)
 
-1. Вкладка домена — это пакет `packages/tabs/<tab_key>`. Нулевой импорт соседних вкладок: пакет вкладки вправе импортировать только `@dos/claims` (схемы `ResourceClaim`), `@dos/geometry` (целочисленная геометрия в `mm`), `@dos/cy-bs7671` (нормативный модуль, раздел 12) и `@dos/domain-types` (интерфейсы раздела 13).
+1. Каждая вкладка домена изолирована в собственном подмодуле вкладок `Node 1`. Нулевой импорт соседних вкладок: модуль вкладки вправе импортировать только изолированную точку входа `@dos-cgm/engine/claims` (`packages/engine/src/claims.ts` — схемы и идентификаторы `ResourceClaim`), нормативные константы `cy_bs7671.ts` из `@dos-cgm/engine` (раздел 12) и контракты слепков из `@dos-cgm/snapshots`.
 2. Каждая вкладка экспортирует ровно одну точку входа — чистую функцию:
 
 ```ts
@@ -2603,7 +2603,7 @@ export interface ClaimContext {
 }
 ```
 3. Вкладка не знает, сколько других вкладок существует, не читает чужие `plan_nodes` и не видит результатов `Pass 2`. Реакция на результат решателя (алерты, `fill_bps`, `EXT_RING_10MM`) отображается слоем `Canvas Overlay`, который читает `graph_solves`, а не вкладкой.
-4. Архитектурный линтер (`scripts/arch-lint.sh`, часть CI) строит граф зависимостей пакетов и падает при любом ребре `packages/tabs/A -> packages/tabs/B` и при любом импорте `packages/solver` из `packages/tabs/*`. Решатель не импортирует вкладки: он знает только схемы заявок.
+4. Архитектурный линтер (`scripts/arch-lint.sh`, часть CI) проверяет импорты модулей вкладок и падает при любом прямом или относительном (`../<other_tab>/`) ребре между соседними вкладками и при любом импорте `Unified Graph Solver` (`packages/engine/src/solver.ts`) из модулей вкладок (разрешена строго точка входа `@dos-cgm/engine/claims`). Решатель не импортирует вкладки: он знает только схемы заявок.
 5. Domain 6 (`Estimate & Output`) не эмитит заявок: вкладки `Compiled BOM & 7 Pockets` и `Client & Field Sheets` читают выход решателя и слепки `[CTR-01]`..`[CTR-03]`.
 
 ### 11.2. Домены и вкладки-эмитенты
@@ -2947,7 +2947,9 @@ SOLVE(input):
      10.4 INFO CSA_UPSIZED фиксирует каждое изменение для Explain Calculation (раздел 12.8)
 
  S11 КОЛЬЦА EXT_RING_10MM В КОРОБКАХ
-     11.1 для каждой BoxVolumeClaim b:  base_depth = 38 + 10 = 48 mm
+     11.1 все активные BoxVolumeClaim с общим box_id из разных вкладок аддитивно сливаются по box_id
+          (сумма mechanisms, devices, conductors и transit_wago_count, gangs = max(gangs), учёт финальных effective_csa_x10 после S10 CSA_UPSIZE):
+            base_depth = 38 + 10 = 48 mm
             required_mm3 := Σ mechanisms + Σ devices + Σ conductors(count * conductor_volume_mm3(csa_x10)) + transit_wago * wago_volume_mm3
             capacity(rings) := gangs * 4900 * (48 + 10 * rings)           -- внутренняя площадь 70 x 70 mm на пост
             rings := min r in {0,1,2} : capacity(r) >= required_mm3
@@ -2965,13 +2967,17 @@ SOLVE(input):
 
  S13 ЛОКАЛЬНЫЕ ИЗОЛЯТОРЫ
      13.1 для каждой DbCircuitClaim c с local_isolator i, где i.existing_isolator_node_id = null и i.exemption = NONE:
-            c.watts <= 690  -> FCU_3A_SW ;  c.watts <= 2990 -> FCU_13A_SW ; иначе DP по i.ib_ma:
-            ib <= 20000 -> DP_20A ;  ib <= 32000 -> DP_32A ;  иначе DP_45A
+            ib_eff_ma := max(i.ib_ma, ceil(c.watts * 1000 / 230))        -- защита P0 от занижения номинала по мощности
+            c.watts <= 690 и ib_eff_ma <= 3000   -> FCU_3A_SW ;
+            c.watts <= 2990 и ib_eff_ma <= 13000 -> FCU_13A_SW ;
+            ib_eff_ma <= 20000 -> DP_20A ;  ib_eff_ma <= 32000 -> DP_32A ;  ib_eff_ma <= 45000 -> DP_45A ;
+            ib_eff_ma > 45000  -> DEDICATED_ISOLATOR_ENGINEER_REQUIRED (blocking; > 45 A запрещено сажать на DP_45A)
             BOM += isolator; INFO LOCAL_ISOLATOR_AUTO_ADDED
      13.2 exemption = WC_FAN_PERM_LIVE_GANG: изолятор не добавляется, проверить наличие клавиши L_perm (иначе LOCAL_ISOLATOR_MISSING)
 
  S14 ЩИТЫ: НАГРУЗКА И БАЛАНС ФАЗ
-     14.1 load(way) := Σ watts * diversity_bps / 10000 по DB_CIRCUIT_CLAIM; Ib := load * 1000 / 230 [mA]
+     14.1 цепочки NODE_DONOR рекурсивно разрешаются до корневого db_way_id (цикл или висячий донор -> DB_DONOR_WAY_UNRESOLVED, blocking);
+          load(way) := Σ watts * diversity_bps / 10000 по DB_CIRCUIT_CLAIM; Ib := load * 1000 / 230 [mA]
      14.2 Ib > rating * 1000 -> DB_WAY_OVERLOAD (blocking)
      14.3 3P_TPN: BALANCE_PHASES(ways, manualPhaseOverrides) (см. ниже) -> phase per way, imbalance_bps
      14.4 imbalance_bps > thresholds.phase_imbalance_limit_bps -> PHASE_IMBALANCE (warning)
@@ -3118,6 +3124,8 @@ SOLVE(input):
 | `RCBO_NEUTRAL_CONFLICT` | `ERROR` | Pass 2 / S12 | да | Общий нуль у фаз разных `RCBO` |
 | `LOCAL_ISOLATOR_AUTO_ADDED` | `INFO` | Pass 2 / S13 | нет | Изолятор добавлен по `BS 7671` |
 | `LOCAL_ISOLATOR_MISSING` | `ERROR` | Pass 2 / S13.2 | да | Нет изолятора и нет клавиши `L_perm` |
+| `DEDICATED_ISOLATOR_ENGINEER_REQUIRED` | `ERROR` | Pass 2 / S13.1 | да | Эффективный ток стационарного прибора `> 45 A` (`> 45000 mA`): запрет автоподстановки `DP_45A`, требуется инженерное решение |
+| `DB_DONOR_WAY_UNRESOLVED` | `ERROR` | Pass 2 / S14.1 | да | Циклическая или неразрешимая цепочка `NODE_DONOR` без корневого `db_way_id` |
 | `DB_WAY_OVERLOAD` | `ERROR` | Pass 2 / S14.2 | да | Ток цепи выше номинала автомата |
 | `PHASE_IMBALANCE` | `WARN` | Pass 2 / S14.4 | нет | Небаланс фаз выше порога |
 | `DB_NICHE_SIZE_MANUAL_CHECK` | `WARN` | Pass 2 / S14.6 | нет | Габарит ниши щита требует ручного подтверждения |
@@ -3158,7 +3166,7 @@ SOLVE(input):
 
 ## 12. Нормативный модуль `cy_bs7671.ts` + `Explain Calculation`
 
-`cy_bs7671.ts` (пакет `@dos/cy-bs7671`) — типизированный модуль физических таблиц и формул профиля `CY_BS7671`. Книги стандарта (PDF) в Git не хранятся: репозиторий содержит только данные `table_row`, принадлежащие модулю, и их происхождение (`source_note`). Модуль — единственное исключение из правила «числа только из `Rules Engine`» (`00_MASTER_CONTEXT.md`, раздел 4.1, п. 3): физика кабеля не является коммерческим тарифом. Значения строк проверяет инженер `EE` при каждом выпуске модуля; выпуск фиксируется `module_version` и `module_hash` (`SHA-256` канонического JSON всех таблиц), которые входят в `solver_version` (раздел 11) и в каждую карточку `Explain Calculation`.
+`cy_bs7671.ts` (пакет `@dos-cgm/engine`, файл `packages/engine/src/cy_bs7671.ts`) — типизированный модуль физических таблиц и формул профиля `CY_BS7671`. Книги стандарта (PDF) в Git не хранятся: репозиторий содержит только данные `table_row`, принадлежащие модулю, и их происхождение (`source_note`). Модуль — единственное исключение из правила «числа только из `Rules Engine`» (`00_MASTER_CONTEXT.md`, раздел 4.1, п. 3): физика кабеля не является коммерческим тарифом. Значения строк проверяет инженер `EE` при каждом выпуске модуля; выпуск фиксируется `module_version` и `module_hash` (`SHA-256` канонического JSON всех таблиц), которые входят в `solver_version` (раздел 11) и в каждую карточку `Explain Calculation`.
 
 ### 12.1. Масштабы, целочисленная арифметика и цвета жил
 
@@ -3626,7 +3634,7 @@ export interface ReferenceTableViewer {
 
 ## 13. Полный набор очищенных TypeScript-интерфейсов
 
-Раздел — единственный дом доменных типов `Node 1` (`@dos/domain-types`). Правила типов:
+Раздел — единственный дом доменных типов `Node 1` (`@dos-cgm/engine` и `@dos-cgm/snapshots`). Правила типов:
 
 1. **Деньги и доли.** Все поля `*Cents` и `*Bps` — `bigint` (Zod `z.bigint()`); при передаче через `JSON` кодируются десятичной строкой. Тип `number` допустим только для инженерной геометрии (`mm`, `m`, пиксели плана), мощности в `W`, токов в `mA`, нормативных целых величин и счётчиков. Физические коэффициенты решателя — целые `number` в масштабе `bps` (тип `Bps10k`, раздел 12).
 2. **Единицы геометрии.** Интерфейсы хранят метры в полях с суффиксом `M` и миллиметры в полях `Mm`; на границе решателя метры переводятся в целые `mm`: `mm = Math.round(m * 1000)`. В БД все длины и высоты хранятся целыми `mm` (`z_top_m` -> колонка `z_top_mm`, `z_center_m` -> `z_center_mm`, `external_tail_m` -> `external_tail_mm`, `vertical_length_m` -> `vertical_length_mm`).
@@ -4238,7 +4246,7 @@ export interface QuoteAdjustment {
 export type ResourceClaimKind =
   | 'BOX_VOLUME_CLAIM' | 'DB_CIRCUIT_CLAIM' | 'CABLE_RUN_CLAIM' | 'OPENING_CLAIM'
   | 'BUS_DEVICE_CLAIM' | 'ENCLOSURE_DIN_CLAIM';
-export type { ResourceClaim } from '@dos/claims';
+export type { ResourceClaim } from '@dos-cgm/engine/claims';
 
 export interface GraphSolveSummary {
   id: string;
@@ -5029,7 +5037,9 @@ create table quote_versions (
   row_version bigint not null default 1,
   unique (quote_id, version_no),
   check ((status = 'DRAFT' and frozen_at is null) or (status <> 'DRAFT' and frozen_at is not null)),
-  check (status = 'DRAFT' or (graph_solve_id is not null and snapshot_hash is not null and frozen_by is not null))
+  check (status = 'DRAFT' or (graph_solve_id is not null and snapshot_hash is not null and frozen_by is not null)),
+  check (negative_contribution_override_reason is null or length(btrim(negative_contribution_override_reason)) >= 3),
+  check (negative_contribution_override_by is null or length(btrim(coalesce(negative_contribution_override_reason, ''))) >= 3)
 );
 -- одновременно существует не более одного черновика на смету; предыдущая SENT-версия получает SUPERSEDED
 -- в trg_quote_versions_sign_on_approval при отправке v(N+1)
@@ -5218,18 +5228,19 @@ create unique index uq_node1_snapshots_current on node1_snapshots (quote_version
 
 ```sql
 -- @invariant [INV-03]
-create or replace function public.fn_quote_versions_approve_gate() returns trigger language plpgsql as $$
-declare s solve_status;
+create or replace function public.fn_quote_versions_approve_gate() returns trigger
+language plpgsql set search_path = '' as $$
+declare s public.solve_status;
 begin
   -- Historical Freeze: выход из DRAFT (DRAFT -> SENT или DRAFT -> APPROVED)
   if old.status = 'DRAFT' and new.status in ('SENT','APPROVED') then
-    select status into s from graph_solves where id = new.graph_solve_id;
+    select status into s from public.graph_solves where id = new.graph_solve_id;
     if s is null or s = 'BLOCKED' then
       raise exception 'QuoteFreezeBlocked: graph_solves.status must be OK or WARN' using errcode = 'P0001';
     end if;
     if new.has_negative_line_contribution
        and (new.negative_contribution_override_by is null
-            or coalesce(length(btrim(new.negative_contribution_override_reason)), 0) = 0
+            or coalesce(length(btrim(new.negative_contribution_override_reason)), 0) < 3
             or not auth_guard.has_perm('quote.approve')) then
       raise exception 'NEGATIVE_LINE_CONTRIBUTION: mandatory pockets 1..5 exceed client line price (HARD_BLOCK requires repricing or explicit DIRECTOR override with reason)' using errcode = 'P0001';
     end if;
@@ -5240,7 +5251,8 @@ end $$;
 create trigger trg_quote_versions_approve_gate before update on quote_versions
   for each row execute function public.fn_quote_versions_approve_gate();
 
-create or replace function public.fn_quote_versions_immutable() returns trigger language plpgsql as $$
+create or replace function public.fn_quote_versions_immutable() returns trigger
+language plpgsql set search_path = '' as $$
 begin
   if old.status = 'DRAFT' then
     if tg_op = 'DELETE' then return old; end if;
@@ -5253,7 +5265,7 @@ begin
   if tg_op = 'DELETE'
      or old.status <> 'SENT'
      or new.status not in ('APPROVED','REJECTED','EXPIRED','SUPERSEDED')
-     or (to_jsonb(new) - 'status' - 'row_version') is distinct from (to_jsonb(old) - 'status' - 'row_version') then
+     or (pg_catalog.to_jsonb(new) - 'status' - 'row_version') is distinct from (pg_catalog.to_jsonb(old) - 'status' - 'row_version') then
     raise exception 'HistoricalFreezeError: quote_versions % is frozen (%)', old.id, old.status using errcode = 'P0001';
   end if;
   return new;
@@ -5261,22 +5273,67 @@ end $$;
 create trigger trg_quote_versions_immutable before update or delete on quote_versions
   for each row execute function public.fn_quote_versions_immutable();
 
--- Дочерние таблицы утверждённой версии не изменяются
-create or replace function public.fn_guard_version_child() returns trigger language plpgsql as $$
-declare v_id uuid := (case when tg_op = 'DELETE' then to_jsonb(old) else to_jsonb(new) end ->> 'quote_version_id')::uuid;
+-- Дочерние таблицы утверждённой версии не изменяются (OLD + NEW + запрет смены родителя)
+create or replace function public.fn_guard_version_child() returns trigger
+language plpgsql set search_path = '' as $$
+declare
+  v_old_id uuid;
+  v_new_id uuid;
 begin
-  if exists (select 1 from quote_versions where id = v_id and status <> 'DRAFT') then
-    raise exception 'HistoricalFreezeError: % belongs to a frozen quote version', tg_table_name using errcode = 'P0001';
+  if tg_op in ('UPDATE', 'DELETE') then
+    v_old_id := (pg_catalog.to_jsonb(old) ->> 'quote_version_id')::uuid;
+  end if;
+  if tg_op in ('INSERT', 'UPDATE') then
+    v_new_id := (pg_catalog.to_jsonb(new) ->> 'quote_version_id')::uuid;
+  end if;
+  if tg_op = 'UPDATE' and v_new_id is distinct from v_old_id then
+    raise exception 'HistoricalFreezeError: %.quote_version_id parent key is immutable', tg_table_name
+      using errcode = 'P0001';
+  end if;
+  if tg_op in ('UPDATE', 'DELETE')
+     and not exists (select 1 from public.quote_versions where id = v_old_id and status = 'DRAFT') then
+    raise exception 'HistoricalFreezeError: % belongs to a frozen quote version', tg_table_name
+      using errcode = 'P0001';
+  end if;
+  if tg_op in ('INSERT', 'UPDATE')
+     and not exists (select 1 from public.quote_versions where id = v_new_id and status = 'DRAFT') then
+    raise exception 'HistoricalFreezeError: % belongs to a frozen quote version', tg_table_name
+      using errcode = 'P0001';
   end if;
   if tg_op = 'DELETE' then return old; end if;
   return new;
 end $$;
-create or replace function public.fn_guard_line_child() returns trigger language plpgsql as $$
-declare l_id uuid := (case when tg_op = 'DELETE' then to_jsonb(old) else to_jsonb(new) end ->> 'quote_line_id')::uuid;
+create or replace function public.fn_guard_line_child() returns trigger
+language plpgsql set search_path = '' as $$
+declare
+  v_old_id uuid;
+  v_new_id uuid;
 begin
-  if exists (select 1 from quote_lines l join quote_versions v on v.id = l.quote_version_id
-             where l.id = l_id and v.status <> 'DRAFT') then
-    raise exception 'HistoricalFreezeError: % belongs to a frozen quote version', tg_table_name using errcode = 'P0001';
+  if tg_op in ('UPDATE', 'DELETE') then
+    v_old_id := (pg_catalog.to_jsonb(old) ->> 'quote_line_id')::uuid;
+  end if;
+  if tg_op in ('INSERT', 'UPDATE') then
+    v_new_id := (pg_catalog.to_jsonb(new) ->> 'quote_line_id')::uuid;
+  end if;
+  if tg_op = 'UPDATE' and v_new_id is distinct from v_old_id then
+    raise exception 'HistoricalFreezeError: %.quote_line_id parent key is immutable', tg_table_name
+      using errcode = 'P0001';
+  end if;
+  if tg_op in ('UPDATE', 'DELETE')
+     and not exists (
+       select 1 from public.quote_lines l join public.quote_versions v on v.id = l.quote_version_id
+        where l.id = v_old_id and v.status = 'DRAFT'
+     ) then
+    raise exception 'HistoricalFreezeError: % belongs to a frozen quote version', tg_table_name
+      using errcode = 'P0001';
+  end if;
+  if tg_op in ('INSERT', 'UPDATE')
+     and not exists (
+       select 1 from public.quote_lines l join public.quote_versions v on v.id = l.quote_version_id
+        where l.id = v_new_id and v.status = 'DRAFT'
+     ) then
+    raise exception 'HistoricalFreezeError: % belongs to a frozen quote version', tg_table_name
+      using errcode = 'P0001';
   end if;
   if tg_op = 'DELETE' then return old; end if;
   return new;
@@ -5285,7 +5342,7 @@ create trigger trg_quote_lines_frozen_parent before insert or update or delete o
   for each row execute function public.fn_guard_version_child();
 create trigger trg_quote_adjustments_frozen_parent before insert or update or delete on quote_adjustments
   for each row execute function public.fn_guard_version_child();
-create trigger trg_quote_version_totals_frozen_parent before update or delete on quote_version_totals
+create trigger trg_quote_version_totals_frozen_parent before insert or update or delete on quote_version_totals
   for each row execute function public.fn_guard_version_child();
 create trigger trg_quote_line_prices_frozen_parent before insert or update or delete on quote_line_prices
   for each row execute function public.fn_guard_line_child();
@@ -5421,7 +5478,8 @@ create trigger trg_quote_versions_sign_on_approval after update of status on quo
   for each row execute function public.fn_quote_versions_sign_on_approval();
 
 -- Отмена узла: двухветочное правило conductor_disposition (разд. 2.4); REINSTATE только из CANCELLED_PRE_START в DRAFT
-create or replace function public.fn_plan_nodes_cancellation() returns trigger language plpgsql as $$
+create or replace function public.fn_plan_nodes_cancellation() returns trigger
+language plpgsql set search_path = '' as $$
 begin
   if new.cancellation_status is not distinct from old.cancellation_status then return new; end if;
   if old.cancellation_status = 'ABANDONED_IN_PLACE' then
@@ -5432,28 +5490,117 @@ begin
       raise exception 'CancellationTransitionError: CANCELLED_PRE_START -> %', new.cancellation_status using errcode = 'P0001';
     end if;
     if not auth_guard.has_perm('quote.approve')
-       or exists (select 1 from projects p where p.id = new.project_id
+       or exists (select 1 from public.projects p where p.id = new.project_id
                    and (p.signing_status <> 'OPEN' or p.field_work_started_at is not null))
-       or not exists (select 1 from quotes q join quote_versions v on v.quote_id = q.id
+       or not exists (select 1 from public.quotes q join public.quote_versions v on v.quote_id = q.id
                        where q.project_id = new.project_id and v.status = 'DRAFT') then
       raise exception 'ReinstateForbidden: node % requires DIRECTOR, DRAFT quote and zero started field tasks', old.id using errcode = 'P0001';
     end if;
-    update conduit_wires set cancellation_status = 'ACTIVE', conductor_disposition = 'ACTIVE_CONDUCTOR'
+    perform pg_catalog.set_config('dos.plan_node_cancel_cascade', 'on', true);
+    update public.conduit_wires set cancellation_status = 'ACTIVE', conductor_disposition = 'ACTIVE_CONDUCTOR'
      where owner_node_id = new.id;
+    perform pg_catalog.set_config('dos.plan_node_cancel_cascade', 'off', true);
     return new;
   end if;
   -- ACTIVE -> CANCELLED_PRE_START | ABANDONED_IN_PLACE
-  update conduit_wires w
+  perform pg_catalog.set_config('dos.plan_node_cancel_cascade', 'on', true);
+  update public.conduit_wires w
      set cancellation_status = new.cancellation_status,
          conductor_disposition = case
            when new.cancellation_status = 'CANCELLED_PRE_START' or e.pull_status = 'PLANNED' then 'PURGED_UNPULLED'
            else 'RETAINED_DEAD_ISOLATED' end::public.conductor_disposition
-    from conduit_edges e
+    from public.conduit_edges e
    where e.id = w.conduit_edge_id and w.owner_node_id = new.id;
+  perform pg_catalog.set_config('dos.plan_node_cancel_cascade', 'off', true);
   return new;
 end $$;
 create trigger trg_plan_nodes_cancellation before update of cancellation_status on plan_nodes
   for each row execute function public.fn_plan_nodes_cancellation();
+
+-- @invariant [INV-03]: заморозка 15 таблиц графа трасс после выхода проекта из OPEN
+create or replace function public.fn_guard_project_open_graph() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_old_json jsonb;
+  v_new_json jsonb;
+  v_proj_id uuid;
+  v_signing text;
+  v_allow_as_built boolean;
+begin
+  if tg_op in ('UPDATE', 'DELETE') then
+    v_old_json := pg_catalog.to_jsonb(old);
+  end if;
+  if tg_op in ('INSERT', 'UPDATE') then
+    v_new_json := pg_catalog.to_jsonb(new);
+  end if;
+  if tg_op = 'UPDATE' and (v_new_json ->> 'project_id')::uuid is distinct from (v_old_json ->> 'project_id')::uuid then
+    raise exception 'HistoricalFreezeError: %.project_id parent key is immutable', tg_table_name
+      using errcode = 'P0001';
+  end if;
+
+  v_proj_id := (case when tg_op = 'DELETE' then v_old_json else v_new_json end ->> 'project_id')::uuid;
+  select p.signing_status::text into v_signing from public.projects p where p.id = v_proj_id;
+
+  if v_signing is distinct from 'OPEN' then
+    v_allow_as_built := (
+      coalesce(pg_catalog.current_setting('dos.allow_signed_as_built', true), '') = 'on'
+      and (
+        (
+          coalesce(pg_catalog.current_setting('role', true), '') <> 'authenticated'
+          and auth.role() <> 'authenticated'
+        )
+        or auth_guard.has_perm('quote.approve')
+      )
+    );
+    if not v_allow_as_built then
+      if tg_op = 'UPDATE' and v_signing = 'SIGNED' then
+        if tg_table_name = 'plan_nodes'
+           and (v_new_json - 'cancellation_status' - 'z_band' - 'row_version' - 'updated_at')
+             = (v_old_json - 'cancellation_status' - 'z_band' - 'row_version' - 'updated_at') then
+          return new;
+        elsif tg_table_name = 'conduit_wires'
+           and coalesce(pg_catalog.current_setting('dos.plan_node_cancel_cascade', true), '') = 'on'
+           and (v_new_json - 'cancellation_status' - 'conductor_disposition' - 'row_version' - 'updated_at')
+             = (v_old_json - 'cancellation_status' - 'conductor_disposition' - 'row_version' - 'updated_at') then
+          return new;
+        elsif tg_table_name = 'openings'
+           and (v_new_json - 'status' - 'z_band' - 'row_version' - 'updated_at')
+             = (v_old_json - 'status' - 'z_band' - 'row_version' - 'updated_at') then
+          return new;
+        elsif tg_table_name = 'conduit_edges'
+           and (v_new_json - 'pull_status' - 'row_version' - 'updated_at')
+             = (v_old_json - 'pull_status' - 'row_version' - 'updated_at') then
+          return new;
+        elsif tg_table_name = 'staircase_units'
+           and (v_new_json - 'steps_flex_pulled' - 'steps_strip_installed' - 'row_version' - 'updated_at')
+             = (v_old_json - 'steps_flex_pulled' - 'steps_strip_installed' - 'row_version' - 'updated_at') then
+          return new;
+        end if;
+      end if;
+      raise exception 'HistoricalFreezeError: project route graph % is frozen (signing_status=%)',
+        tg_table_name, coalesce(v_signing, 'UNKNOWN')
+        using errcode = 'P0001';
+    end if;
+  end if;
+
+  if tg_op = 'DELETE' then return old; end if;
+  return new;
+end $$;
+
+do $$
+declare t text;
+begin
+  foreach t in array array[
+    'floors','rooms','plan_nodes','conduit_edges','conduit_wires','risers','openings',
+    'trays','tray_drop_nodes','distribution_boards','db_ways','led_drivers',
+    'led_strip_zones','staircase_units','bus_segments'
+  ] loop
+    execute format(
+      'create trigger trg_00_%s_open_graph_guard before insert or update or delete on public.%I for each row execute function public.fn_guard_project_open_graph()',
+      t, t
+    );
+  end loop;
+end $$;
 
 -- row_version на всех изменяемых таблицах
 do $$
@@ -5484,7 +5631,7 @@ create or replace function public.rpc_n1_apply_line_override_and_optional_master
 ) returns jsonb
 language plpgsql
 security definer
-set search_path = pg_catalog, public, auth_guard
+set search_path = ''
 as $$
 declare
   v_org uuid := auth_guard.current_org_id();
@@ -5711,7 +5858,7 @@ create or replace function public.rpc_n1_promote_manual_line_to_catalog(
 ) returns uuid
 language plpgsql
 security definer
-set search_path = pg_catalog, public, auth_guard
+set search_path = ''
 as $$
 declare
   v_org uuid := auth_guard.current_org_id();

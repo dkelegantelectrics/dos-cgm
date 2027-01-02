@@ -1449,15 +1449,90 @@ begin
   return new;
 end $$;
 
--- Строки-потомки редактируются только пока родитель в разрешённом статусе (argv: родитель, колонка FK, статусы)
+-- Строки-потомки редактируются только пока родитель в разрешённом статусе (argv: родитель, колонка FK, статусы; OLD + NEW + запрет смены родителя)
 create or replace function public.n4_lines_parent_guard() returns trigger language plpgsql
-set search_path = public, pg_temp as $$
-declare v_row jsonb; v_status text;
+set search_path = '' as $$
+declare
+  v_old jsonb;
+  v_new jsonb;
+  v_allowed text[] := pg_catalog.string_to_array(tg_argv[2], ',');
+  v_status text;
 begin
-  if tg_op = 'DELETE' then v_row := to_jsonb(old); else v_row := to_jsonb(new); end if;
-  execute format('select status::text from public.%I where id = $1', tg_argv[0]) into v_status using (v_row ->> tg_argv[1])::uuid;
-  if v_status is null or v_status <> all (string_to_array(tg_argv[2], ',')) then
-    raise exception 'HistoricalFreezeError: parent % is % (editable only in %)', tg_argv[0], v_status, tg_argv[2] using errcode = 'P0001';
+  if tg_op in ('UPDATE', 'DELETE') then
+    v_old := pg_catalog.to_jsonb(old);
+  end if;
+  if tg_op in ('INSERT', 'UPDATE') then
+    v_new := pg_catalog.to_jsonb(new);
+  end if;
+  if tg_op = 'UPDATE' then
+    if (v_new ->> tg_argv[1])::uuid is distinct from (v_old ->> tg_argv[1])::uuid then
+      raise exception 'HistoricalFreezeError: %.% parent key is immutable', tg_table_name, tg_argv[1]
+        using errcode = 'P0001';
+    end if;
+    if tg_table_name = 'purchase_allocations'
+       and (v_new ->> 'purchase_invoice_line_id')::uuid is distinct from (v_old ->> 'purchase_invoice_line_id')::uuid then
+      raise exception 'HistoricalFreezeError: purchase_allocations.purchase_invoice_line_id parent key is immutable'
+        using errcode = 'P0001';
+    end if;
+  end if;
+  if tg_table_name = 'purchase_allocations' and tg_op in ('INSERT', 'UPDATE') then
+    if not exists (
+      select 1 from public.purchase_invoice_lines l
+       where l.id = (v_new ->> 'purchase_invoice_line_id')::uuid
+         and l.purchase_invoice_id = (v_new ->> 'purchase_invoice_id')::uuid
+         and l.organization_id = (v_new ->> 'organization_id')::uuid
+    ) then
+      raise exception 'HistoricalFreezeError: purchase_allocations line does not belong to purchase_invoice_id'
+        using errcode = 'P0001';
+    end if;
+  end if;
+  if tg_op in ('UPDATE', 'DELETE') then
+    execute pg_catalog.format('select status::text from public.%I where id = $1', tg_argv[0])
+      into v_status using (v_old ->> tg_argv[1])::uuid;
+    if v_status is null or v_status <> all (v_allowed) then
+      raise exception 'HistoricalFreezeError: parent % is % (editable only in %)', tg_argv[0], v_status, tg_argv[2]
+        using errcode = 'P0001';
+    end if;
+  end if;
+  if tg_op in ('INSERT', 'UPDATE') then
+    execute pg_catalog.format('select status::text from public.%I where id = $1', tg_argv[0])
+      into v_status using (v_new ->> tg_argv[1])::uuid;
+    if v_status is null or v_status <> all (v_allowed) then
+      raise exception 'HistoricalFreezeError: parent % is % (editable only in %)', tg_argv[0], v_status, tg_argv[2]
+        using errcode = 'P0001';
+    end if;
+  end if;
+  if tg_op = 'DELETE' then return old; end if;
+  return new;
+end $$;
+
+create or replace function public.fn_guard_billing_milestone() returns trigger
+language plpgsql set search_path = '' as $$
+declare
+  v_plan_status text;
+begin
+  if tg_op = 'UPDATE' then
+    if new.plan_id is distinct from old.plan_id or new.project_id is distinct from old.project_id then
+      raise exception 'HistoricalFreezeError: billing_milestones parent key is immutable' using errcode = 'P0001';
+    end if;
+  end if;
+  if tg_op in ('UPDATE', 'DELETE') then
+    select status::text into v_plan_status from public.billing_plans where id = old.plan_id;
+    if v_plan_status is distinct from 'ACTIVE' then
+      raise exception 'HistoricalFreezeError: parent billing_plans is %', coalesce(v_plan_status, 'MISSING') using errcode = 'P0001';
+    end if;
+    if exists (select 1 from public.sales_invoices si where si.milestone_id = old.id and si.status not in ('DRAFT', 'DISCARDED')) then
+      if tg_op = 'DELETE' or old.status <> 'ELIGIBLE' or new.status <> 'INVOICED'
+         or (pg_catalog.to_jsonb(new) - 'status' - 'row_version') is distinct from (pg_catalog.to_jsonb(old) - 'status' - 'row_version') then
+        raise exception 'HistoricalFreezeError: billing_milestones % is linked to an ISSUED sales invoice', old.id using errcode = 'P0001';
+      end if;
+    end if;
+  end if;
+  if tg_op in ('INSERT', 'UPDATE') then
+    select status::text into v_plan_status from public.billing_plans where id = new.plan_id;
+    if v_plan_status is distinct from 'ACTIVE' then
+      raise exception 'HistoricalFreezeError: parent billing_plans is %', coalesce(v_plan_status, 'MISSING') using errcode = 'P0001';
+    end if;
   end if;
   if tg_op = 'DELETE' then return old; end if;
   return new;
@@ -1656,6 +1731,8 @@ create trigger trg_price_drift_alerts_immutable before update or delete on publi
   for each row execute function public.n4_freeze_columns('status,resolved_by,resolved_at,resolution_reason,director_notified_at,row_version');
 create trigger trg_billing_plans_immutable before update or delete on public.billing_plans
   for each row execute function public.n4_freeze_columns('status,row_version');
+create trigger trg_billing_milestones_parent_guard before insert or update or delete on public.billing_milestones
+  for each row execute function public.fn_guard_billing_milestone();
 create trigger trg_billing_milestones_immutable before update or delete on public.billing_milestones
   for each row when (old.status in ('INVOICED','WAIVED','SUPERSEDED')) execute function public.n4_freeze_columns('');
 create trigger trg_sales_invoices_immutable before update or delete on public.sales_invoices
