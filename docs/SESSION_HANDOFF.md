@@ -5,22 +5,20 @@
 ## Current Stage
 
 - **`Stage 0` (`Clean Docs & Repo Bootstrap`, `0.1..0.4`) = COMPLETE.**
-- **`Stage 1A` (`Toolchain + Schema 0001 + PGlite Verification Suite`) = COMPLETE** — миграция `supabase/migrations/0001_initial_schema.sql` (`122` таблицы, `104` `ENUM`, `100 %` `ENABLE` + `FORCE RLS`), прослойка `supabase/tests/0000_pglite_auth_shim.sql` и пакет `packages/db-tests` (`18/18` проверок под `SET LOCAL ROLE authenticated`).
-- **`Stage 1B` (`Snapshot Contracts [CTR-01..08], Unified Rules Engine, 0+7 Pockets Core, Cyprus Monthly Payroll 35(I)/2007, 3-Bucket Sub-Ledger, Rework Subrogation & Full TV-01..TV-07 Suite`, `1B-P1 + 1B-P2`) = COMPLETE** — заблокированы `[CTR-01]..[CTR-08]`, `ARCH-001` (`RulesParametersSchema` на `48` ключей без `.default()`), `0 + 7 Pockets`, `STAND_DOWN`, примитивы `Node 4`, суб-леджер `AVAILABLE / HELD / DEBT`, суброгация переделок с потолком `5000 bps` от `AVAILABLE`, ФОТ Кипра (`SHADOW_RUN`, `Rule F`, `Slip-First`, ИТР, `eop_bonus`, `closing sweep`, `My Pay`, `CyBooks`), `TV-01..TV-07` и `fast-check`.
-- **`Stage 1C-P1` (`Normative Physical Core cy_bs7671.ts + Explain Calculation, Pass 1 ResourceClaim Bus & Deterministic Cyprus Seed Catalog Loader`) = COMPLETE** — физическое ядро `cy_bs7671.ts` (`MODULE_VERSION = '1.0.0'`, `0` `float`, `ExplainCard` с `0 *_cents`), шина `Pass 1` `claims.ts` (`6` `Zod`-схем `ResourceClaim`, `CLM-<26>`, `validateAndSortClaimsPass1`) и загрузчик `seed-catalog.ts` (`cyprus-seed-catalog.v1.json`).
-- **`Stage 1C-P2` (`Pass 2 Unified Graph Solver S0..S17, compileBom with Block A Overrides, [CTR-01..03] Emitters & <15s Verify Optimization`) = COMPLETE** — в `@dos-cgm/engine` реализованы: (1) детерминированный графовый решатель `solver.ts` (`solveProjectGraph` `S0..S17`, `Dijkstra` с лексикографической кучей `(cost, vertexId, edgeId)` и `via_node_ids`, двухветочный `ABANDONED_IN_PLACE` `PURGED_UNPULLED` vs `RETAINED_DEAD_ISOLATED`, сегрегация `Band I/II` с `rip-up & reroute` и `Divider`, упаковка жил в трубы/лотки, монотонный цикл `CSA_UPSIZE`, `EXT_RING_10MM`, `RCBO` нули, локальные изоляторы, `balancePhases` `3P_TPN`, `ENCLOSURE_DIN`, `DALI`/`KNX`, `outputHash`); (2) компилятор `compile-bom.ts` (`compileQuoteBomAndSnapshots`, compile-safe `Project Override` Блока А и ручные строки всех `3` `cost_class`, `CLIENT_SUPPLIED`, `stripCompiledQuoteForEngineering` с `0 *_cents`, эмиссия и `Zod`-валидация `[CTR-01..03]` со стыковкой в `buildProjectBudgetFromSnapshot`); (3) оптимизация `vitest.config.ts` (`projects`: `in-memory` single-fork + `db-pglite` isolated, `11.00s < 15s`).
+- **`Stage 1A..1C` (`Schema 0001 + PGlite`, `[CTR-01..08] + 0+7 Pockets + Payroll 35(I)/2007`, `cy_bs7671 + Pass 1/2 Solver + compileBom`) = COMPLETE**; проведён независимый read-only аудит `.local/redteam-2027-01-02.md` (`RT-S1-001..035`: `19 S1`, `14 S2`, `2 S3`).
+- **`Stage 1D-P1` (`SQL Security, SECURITY DEFINER search_path Lockdown, Views/ACL Hardening, Privacy Curtain, Hosted Supabase Role Parity & Non-Vacuous Financial RLS Suite`) = COMPLETE** — по протоколу `Failing Test First` создан блокирующий сьют `05-redteam-security-and-acl.spec.ts` (`10/10` эксплойтов воспроизведены до правки схемы) и закрыты `10` находок (`6 S1` + `4 S2`: `RT-S1-001..004`, `RT-S1-009`, `RT-S1-011`, `RT-S1-020`, `RT-S1-023` [`session_is_live`], `RT-S1-024`, `RT-S1-033` [Part A]).
 
 ## Last Verified
 
 | Проверка | Результат |
 | :--- | :--- |
-| `time npm run verify` (`2027-01-01`, `Stage 1C-P2`) | **`0 errors`, `75/75` passed (`8` snapshots + `49` engine + `18` SQL), `11.00s < 15s`** |
-| `npm run typecheck` (`tsc -b tsconfig.json`) | `0 errors` (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, включая `test/`) |
-| `node scripts/verify-deterministic.mjs` | `Lint-Deterministic = 0 errors` (`19` prod TS-файлов: ноль `float`/`parseFloat`/`toFixed`/`.default()` на ставках) |
+| `time npm run verify` (`2027-01-02`, `Stage 1D-P1`) | **`0 errors`, `85/85` passed (`8` snapshots + `49` engine + `28` SQL), `12.91s < 15s`** |
+| `npm run typecheck` (`tsc -b tsconfig.json`) | `0 errors` (`strict`, `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`) |
+| `node scripts/verify-deterministic.mjs` | `Lint-Deterministic = 0 errors` (`19` prod TS-файлов: ноль `float`/`parseFloat`/`toFixed`/`.default()`) |
 | `scripts/verify-zero-legacy.sh` | `Zero-Legacy Grep = 0 matches` |
 | `scripts/verify-doc-schema-consistency.py` | `Doc-Schema-Consistency = 0 errors` (`122` `CREATE TABLE`, `104` `CREATE TYPE`, `447` `REFERENCES`) |
-| `scripts/verify-sql-static.mjs` | `SQL-Static = 0 errors` (`122` таблиц, `104` `ENUM`, `108` `bigint *_cents`, `RLS ENABLE+FORCE 100%`) |
-| `scripts/arch-lint.sh` (`currentStage = 1C`) | `Arch-Lint = 0 errors` (`38` файлов, `[INV-01..09]` и `[CTR-01..08]` + изоляция шины и ядра) |
+| `scripts/verify-sql-static.mjs` | `SQL-Static = 0 errors` (`122` таблиц, `104` `ENUM`, `RLS ENABLE+FORCE 100%`) |
+| `scripts/arch-lint.sh` (`currentStage = 1C`) | `Arch-Lint = 0 errors` (`39` файлов, `[INV-01..09]` и `[CTR-01..08]`) |
 
 ## Canonical File Index (11 документов)
 
@@ -40,30 +38,39 @@
 
 ## Next Outcome
 
-**Stage 1 Exit Gate: Independent Read-Only Red-Team Audit (`agy --mode plan` after `/clear`) -> Stage 2 Node 1 Web (`Office Dense`)** — независимая read-only красная команда всего фундамента `Stage 1` (`0001_initial_schema.sql`, `pglite` RLS/Freeze, `@dos-cgm/snapshots` `[CTR-01..08]`, `@dos-cgm/engine` `Node 1/3/4` + `Pass 1/2` + `compileBom`), закрытие находок и переход к `Stage 2` (`Node 1` `Office Dense` Web UI).
+**Stage 1D-P2: SQL Historical Freeze, Parent-Repointing Guards, 35(I)/2007 Delete/Consent Guards & Field Operational Gates**
 
-## Open Punchlist
+## Open Punchlist (`.local/redteam-2027-01-02.md`)
 
-| Коридор | ID | Пункт | Статус |
+| Коридор | ID | Срез / Severity / Содержание | Статус |
 | :--- | :--- | :--- | :--- |
-| `[ARCH]` | `PL-001` | `S3`: синхронизировать иллюстративную ячейку балла `EMP_AE_1` (`-4000 -> -8000`) в ненормативной таблице `03_MOTIVATION_AND_7POCKETS_LEDGER.md` §10.1 `D16` с нормативной формулой `03` §5.5 (`20000 - 8000 - 20000 = -8000`) | `OPEN` |
-| `[DATA]` | `DATA-001` | Бухгалтер подтверждает боевые значения `employer_burden_components` для `rules_versions` | `OPEN` |
-| `[DATA]` | `DATA-002` | Директор вносит боевые `seeded_norm_minutes` в `DATA_002_CY_SEED_CATALOG_V1.json` (загрузчик `seed-catalog.ts` готов в `Stage 1C-P1`) | `OPEN` |
-| `[UI]` | `UI-001` | Прототип `Office Dense` (сетка `38px`, ящик `Shift+P`) на `localhost:5173` в `Stage 2` | `OPEN` |
-| `[BUG]` | — | Пусто | — |
+| `[BUG]` | `RT-S1-005..008`, `RT-S1-010` | **`1D-P2` (`5 S1`)**: `TIME_ENTRY_SET` cross-tenant/post-`CONFIRMED` (`005`); freeze на `payroll_runs`/`payroll_entries`/`payroll_entry_tasks`/`CLOSED` `project_budgets` (`006`); `OLD`+`NEW` FK repointing в 5 child-триггерах (`007`); запрет `DELETE` `employees`/`employee_comp_profiles` + согласие на снижение ставок (`008`); `STAND_DOWN_ACTIVE` на `attendance_shifts`, живой `shift_id` GPS и `HARD_BLOCK` `LATE_GALLERY_UPLOAD` (`010`) | `OPEN` |
+| `[BUG]` | `RT-S1-021..022` | **`1D-P2` (`2 S2`)**: SQL HITL/`reason >= 3` + `payroll_audit_log` на override-таблицах (`021`); аудит `employees.trust_level`/`login_enabled` и статус в `hr.audit_row` (`022`) | `OPEN` |
+| `[ARCH]` | `RT-S1-023b` | **`1D-P2` (`S2`)**: заморозка таблиц трассировочного графа после `projects.signing_status = 'SIGNED'` | `OPEN` |
+| `[DATA]` | `RT-S1-033b` | **`1D-P2` (`S2`)**: перевод тестов `04` с `h.asAdmin` на `h.asUser` и цикл `Freeze` по всем `22` append-only таблицам | `OPEN` |
+| `[BUG]` | `RT-S1-012..015` | **`1D-P3` (`4 S1`)**: `SafeInt`, проверка `payload_hash` в конвертах, `[CTR-07]` `'MANAGEMENT_FIXED'` и границы `[CTR-08]` (`012`); однократный `REWORK_DEDUCT` и пропуск долга месяца открытия (`013`); HITL-гейты в `@dos-cgm/engine` (`014`); `WARRANTY_DLP` -> корп. `P7_MARGIN` и `ORIGIN_PROJECT_STATUS_REQUIRED` (`015`) | `OPEN` |
+| `[BUG]` | `RT-S1-025..029` | **`1D-P3` (`5 S2`)**: сверка `Rule F` по пакету отложенного периода (`025`); сброс `ZERO_DEFECT_BONUS` при дефекте (`026`); обязательный `viewerEmployeeId` и gross-бонус `My Pay` (`027`); `STAND_DOWN` при `0n` конверте и `DIRECTOR_DISCOUNT <= P7_MARGIN` (`028`); эксклюзивность сплитов и инварианты `[CTR-03/04/06]` (`029`) | `OPEN` |
+| `[ARCH]` | `RT-S1-016`, `RT-S1-019` | **`1D-P4` (`2 S1`)**: перенос `negative_contribution_override` в `[CTR-02]` и поэтажная/покомнатная гранулярность `[CTR-01]` с `z_m_mm` (`016`); `arch-lint.sh` на относительные `../tab/` импорты и `@dos-cgm/engine/claims` (`019`) | `OPEN` |
+| `[BUG]` | `RT-S1-017..018` | **`1D-P4` (`2 S1`)**: `ABANDONED_IN_PLACE` на лотках/замороженных рёбрах, `ExplainCard` после `CSA_UPSIZE` и слияние `BOX_VOLUME_CLAIM` (`017`); `P0` `S13` изоляторы `>45A`, `NODE_DONOR`, `RIGID_PVC` и сид-SKU `16..35mm²` (`018`) | `OPEN` |
+| `[BUG]` | `RT-S1-030`, `RT-S1-032` | **`1D-P4` (`2 S2`)**: `S3` тупиковые отводы `via_node_ids`, `S15` `DALI`/`KNX` и фильтр алертов `ENGINEERING_VIEW` (`030`); AST/SQL/Doc усиление статических скриптов (`032`) | `OPEN` |
+| `[ARCH]` | `RT-S1-031`, `RT-S1-034..035`, `PL-001` | **`1D-P4` (`1 S2 + 3 S3`)**: вынос порогов решателя и вех `40/40/20` в `[CTR-08]` без fallback (`031`); паритет `WORKFLOW.md`/CI (`034`); `canonical_json`/`findZeroCentsViolations`/`"-0"` и синхронизация L1 DDL + `03 §10.1 D16` (`035`, `PL-001`) | `OPEN` |
+| `[DATA]` | `DATA-001..002` | Боевые ставки `employer_burden_components` от бухгалтера (`DATA-001`) и `seeded_norm_minutes` от директора (`DATA-002`) | `OPEN` |
+| `[UI]` | `UI-001` | Прототип `Office Dense` (`38px`, `Shift+P`) на `localhost:5173` в `Stage 2` (после закрытия всех `S1` `Stage 1D`) | `OPEN` |
 
-### Closed in Stage 1A..1B (`2027-01-01`)
+### Closed in Stage 1A..1D-P1 (`2027-01-01..02`)
 
 | Коридор | ID | Закрытие | Статус |
 | :--- | :--- | :--- | :--- |
-| `[ARCH]` | `ARCH-001` | `RulesParametersSchema` (`48` ключей без `.default()`, `RULES_PARAMETER_MISSING`) в `@dos-cgm/snapshots` | `CLOSED` |
-| `[ARCH]` | `ARCH-002` | Топологический порядок `0001_initial_schema.sql` проверен в `pglite` (`01-schema-introspection.spec.ts`) | `CLOSED` |
-| `[ARCH]` | `ARCH-003` | Триггеры заморозки и каталога проверены в `pglite` (`03-freeze-gates-and-catalog-ops.spec.ts`) | `CLOSED` |
+| `[ARCH]` | `ARCH-001..003` | `RulesParametersSchema` без `.default()`; топология и базовые триггеры `0001` в `pglite` (`01`, `03`) | `CLOSED` |
+| `[BUG]` | `RT-S1-001..004`, `RT-S1-009` | `SET search_path = ''` на всех `SECURITY DEFINER` (`001`); read-only `VIEW` ACL (`002`); белый список `EXECUTE` без `PUBLIC` + закрытие кросс-тенантных оракулов (`003`); кросс-тенантная изоляция FK в Block A/HR + `enforce_same_tenant_fk` (`004`); fail-closed `field_session_mode()` в `payslip_self` и закрытие `fn_ledger_balance` (`009`) | `CLOSED` |
+| `[DATA]` | `RT-S1-011`, `RT-S1-033a` | Совместимость `0001` с `NOSUPERUSER CREATEROLE BYPASSRLS` (`v_definer_owner`, `011`); дефолтные привилегии `0000`, стек `asUser` + auto-flush `IMMEDIATE`, невакуумный сид всех `35/35` `*_cents` таблиц с `DIRECTOR >= 1` (`033a`) | `CLOSED` |
+| `[BUG]` | `RT-S1-020`, `RT-S1-024` | `security_barrier = true` и исключение `ACCOUNTANT` из `v_workforce_snapshot_engineering` (`020`); проброс `40001/40P01/55P03/42*` и `HISTORICAL_FREEZE` в sync RPC, защита Node 4 RPC и `RULES_PARAMETER_MISSING` в `employer_burden_bps` (`024`) | `CLOSED` |
+| `[ARCH]` | `RT-S1-023a` | `auth_guard.session_is_live()` блокирует `'SUSPENDED'`/`'ARCHIVED'` и токены без числового `iat`, поддерживает дробный `iat` (`05`) | `CLOSED` |
 
 ## Context Hints
 
-- Для `Stage 1 Red-Team`: запускать чистой сессией `agy --mode plan` после `/clear` и коммита `Stage 1C-P2` (`docs/WORKFLOW.md` §13).
-- Все деньги — `BigInt` `*_cents`; ноль `float`/`numeric`/`parseFloat` и ноль `.default()` на ставках; проверка — `time npm run verify` (`< 15s`).
+- Для `Stage 1D-P2`: читать `.local/redteam-2027-01-02.md` (`RT-S1-005..008`, `010`, `021..023`, `033`), строго соблюдать `Failing Test First` и `time npm run verify < 15s`.
+- Все деньги — `BigInt` `*_cents`; ноль `float`/`numeric`/`parseFloat` и ноль `.default()` на ставках.
 
 ## Locked Tests
 
@@ -81,6 +88,7 @@
 | `packages/engine/test/unified-graph-solver.spec.ts` | `[INV-01]`, `[INV-03]`, `[INV-04]`, `[INV-06]`, `[INV-07]`: `Pass 2` `solveProjectGraph` (`S0..S17`), `Tray+Riser+Conduit` + `PASS_THROUGH`, `rip-up & reroute` + `Divider`, 2-веточный `ABANDONED_IN_PLACE`, `CSA_UPSIZE`, `RCBO`, `balancePhases`, `fast-check` (`100` перестановок) |
 | `packages/engine/test/compile-bom-and-snapshots.spec.ts` | `[INV-01]`, `[INV-03]`, `[INV-04]`, `[INV-06]`, `[INV-08]`, `[CTR-01..03]`: сквозная 2-этажная вилла Кипра (`GF+1F`, `sum(P0..P7)===totalCents`, `0 *_cents` в `CTR-01`/`ENGINEERING_VIEW`, `BUILDER_BWIC`), выживаемость `Block A` overrides при пересчёте графа, `CLIENT_SUPPLIED`, `NEGATIVE_LINE_CONTRIBUTION` |
 | `packages/db-tests/src/01-schema-introspection.spec.ts` | `[INV-01]`, `[INV-02]`, `[INV-07]`: `122` таблицы `public` с `ENABLE`+`FORCE RLS`, `104` `ENUM`, `gen_uuid_v7()`, `100 %` `*_cents` = `bigint` |
-| `packages/db-tests/src/02-rls-killswitch-and-isolation.spec.ts` | `[INV-02]`, `[INV-04]`, `[INV-09]`: изоляция тенантов, 0-сек kill-switch, `0 rows` по `*_cents` для `Apr..SUPERVISOR`, `payslip_self` в `BYOD_PERSONAL_PWA` |
+| `packages/db-tests/src/02-rls-killswitch-and-isolation.spec.ts` | `[INV-02]`, `[INV-04]`, `[INV-09]`, `RT-S1-033a`: изоляция тенантов, 0-сек kill-switch, невакуумный `DIRECTOR >= 1` + `0 rows` по всем `35` `*_cents` таблицам для `Apr..SUPERVISOR`, `payslip_self` в `BYOD_PERSONAL_PWA` |
 | `packages/db-tests/src/03-freeze-gates-and-catalog-ops.spec.ts` | `[INV-03]`, `[INV-05]`, `[INV-08]`, `ARCH-003`, `Block A`: заморозка версий/периодов/счетов, `NEGATIVE_LINE_CONTRIBUTION`, `SIGNING_LOCKED`, `Block A` RPC, `SplitAllocationError` |
 | `packages/db-tests/src/04-operational-gates.spec.ts` | `[INV-06]`, `[INV-09]`: `hr.check_stage_admission` (`SHADOW_RUN`, `ETEK_REGISTRATION`), `10000 bps`, `draw_rope_left_in_place`, медиа `1280x720..2560` + `ON_SHIFT` GPS |
+| `packages/db-tests/src/05-redteam-security-and-acl.spec.ts` | `[INV-01..04]`, `[INV-06]`, `[INV-09]`, `RT-S1-001..004/009/011/020/023a/024/033a`: hosted-Supabase `NOSUPERUSER` накат `0001`, `100%` `SECURITY DEFINER` `search_path=''` + защита от `pg_temp.digest`, read-only `VIEW` ACL, белый список `EXECUTE`, кросс-тенантные FK-триггеры, fail-closed `field_session_mode()`, `v_workforce_snapshot_engineering` без `ACCOUNTANT`, `session_is_live()` `SUSPENDED`/`iat`, ошибки sync/Node 4/`employer_burden_bps` и стек `asUser` |

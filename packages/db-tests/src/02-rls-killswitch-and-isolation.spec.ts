@@ -109,6 +109,29 @@ describe('02 — Multi-Tenant RLS, 0-Second Kill-Switch & Financial Isolation', 
     const centsTables = centsTablesRes.rows.map((r) => r.table_name);
     expect(centsTables.length).toBeGreaterThanOrEqual(35);
 
+    // Non-vacuousness gate (RT-S1-033): DIRECTOR must see >= 1 row in every *_cents table before 0-row assertions
+    await h.asUser(USERS.director, async (db) => {
+      for (const tbl of centsTables) {
+        if (tbl === 'rework_advisor_scores') {
+          const econ = await db.query<{ cnt: number }>(
+            "SELECT count(*)::int AS cnt FROM public.fn_rework_economics('01941f00-0000-7000-8000-000000000899')",
+          );
+          expect(
+            econ.rows[0]?.cnt ?? 0,
+            `Vacuous seed on rework_advisor_scores via fn_rework_economics`,
+          ).toBeGreaterThanOrEqual(1);
+        } else {
+          const res = await db.query<{ cnt: number }>(
+            `SELECT count(*)::int AS cnt FROM public.${tbl}`,
+          );
+          expect(
+            res.rows[0]?.cnt ?? 0,
+            `Vacuous seed: DIRECTOR saw 0 rows on *_cents table ${tbl}`,
+          ).toBeGreaterThanOrEqual(1);
+        }
+      }
+    });
+
     const nonFinancialUsers = [
       USERS.apr,
       USERS.em,

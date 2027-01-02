@@ -16,8 +16,21 @@ create schema if not exists node2;
 create schema if not exists extensions;
 
 do $$ begin
-  if not exists (select 1 from pg_roles where rolname = 'app_rpc') then
-    create role app_rpc nologin nosuperuser bypassrls;
+  if not exists (select 1 from pg_catalog.pg_roles where rolname = 'app_rpc') then
+    if (select r.rolsuper from pg_catalog.pg_roles r where r.rolname = current_user) then
+      create role app_rpc nologin nosuperuser bypassrls;
+    end if;
+  end if;
+
+  execute 'alter default privileges in schema public, auth_guard, hr, engineering_view, client_view, node2, extensions revoke all on tables from public';
+  execute 'alter default privileges in schema public, auth_guard, hr, engineering_view, client_view, node2, extensions revoke all on functions from public';
+  if exists (select 1 from pg_catalog.pg_roles where rolname = 'anon') then
+    execute 'alter default privileges in schema public, auth_guard, hr, engineering_view, client_view, node2, extensions revoke all on tables from anon';
+    execute 'alter default privileges in schema public, auth_guard, hr, engineering_view, client_view, node2, extensions revoke all on functions from anon';
+  end if;
+  if exists (select 1 from pg_catalog.pg_roles where rolname = 'authenticated') then
+    execute 'alter default privileges in schema public, auth_guard, hr, engineering_view, client_view, node2, extensions revoke all on tables from authenticated';
+    execute 'alter default privileges in schema public, auth_guard, hr, engineering_view, client_view, node2, extensions revoke all on functions from authenticated';
   end if;
 end $$;
 
@@ -25,8 +38,8 @@ do $$ begin
   if to_regprocedure('extensions.digest(bytea,text)') is null then
     execute $fn$
       create function extensions.digest(data bytea, algo text) returns bytea
-      language sql immutable parallel safe as $body$
-        select case lower(algo)
+      language sql immutable parallel safe set search_path = '' as $body$
+        select case pg_catalog.lower(algo)
           when 'sha256' then pg_catalog.sha256(data)
           when 'sha224' then pg_catalog.sha224(data)
           when 'sha384' then pg_catalog.sha384(data)
@@ -600,14 +613,32 @@ create table instrument_calibrations (
 
 -- Функции auth_guard: SECURITY DEFINER, владелец — роль миграции с BYPASSRLS; search_path пуст.
 create or replace function auth_guard.session_is_live() returns boolean
-language sql stable security definer set search_path = '' as $$
-  select exists (
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  v_jwt jsonb := auth.jwt();
+  v_iat bigint;
+begin
+  if pg_catalog.jsonb_typeof(v_jwt -> 'iat') is distinct from 'number' then
+    return false;
+  end if;
+  v_iat := pg_catalog.floor((v_jwt ->> 'iat')::pg_catalog.numeric)::bigint;
+  return exists (
     select 1 from public.employees e
     where e.id = auth.uid()
       and e.login_enabled
-      and e.employment_status <> 'ARCHIVED'
-      and (e.access_revoked_before is null
-           or e.access_revoked_before <= to_timestamp((auth.jwt() ->> 'iat')::bigint))
+      and e.employment_status not in ('SUSPENDED', 'ARCHIVED')
+      and (
+        e.access_revoked_before is null
+        or e.access_revoked_before <= pg_catalog.to_timestamp(v_iat)
+      )
+  );
+end $$;
+
+create or replace function auth_guard.field_session_mode() returns text
+language sql stable security definer set search_path = '' as $$
+  select coalesce(
+    auth.jwt() -> 'app_metadata' ->> 'field_session_mode',
+    auth.jwt() ->> 'field_session_mode'
   )
 $$;
 
@@ -629,8 +660,49 @@ language sql stable security definer set search_path = '' as $$
       and s.status = 'ON_SHIFT'
       and s.started_at <= p_at
       and (s.ended_at is null or s.ended_at >= p_at)
+      and (
+        (
+          auth.role() = 'service_role'
+          and pg_catalog.current_setting('role', true) is distinct from 'authenticated'
+          and session_user <> 'authenticated'
+        )
+        or (
+          auth_guard.session_is_live()
+          and s.organization_id = auth_guard.current_org_id()
+        )
+      )
   )
 $$;
+
+create or replace function auth_guard.enforce_same_tenant_fk() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_idx integer := 0;
+  v_row jsonb := pg_catalog.to_jsonb(new);
+  v_col text;
+  v_parent_tbl text;
+  v_fk_id uuid;
+  v_ok boolean;
+begin
+  while v_idx < tg_nargs loop
+    v_col := tg_argv[v_idx];
+    v_parent_tbl := tg_argv[v_idx + 1];
+    v_fk_id := nullif(v_row ->> v_col, '')::uuid;
+    if v_fk_id is not null then
+      execute pg_catalog.format(
+        'select exists (select 1 from public.%I p where p.id = $1 and p.organization_id = $2)',
+        v_parent_tbl
+      ) into v_ok using v_fk_id, new.organization_id;
+      if not coalesce(v_ok, false) then
+        raise exception 'CrossTenantReferenceForbidden: %.% (%) does not belong to organization %',
+          tg_table_name, v_col, v_parent_tbl, new.organization_id
+          using errcode = '42501';
+      end if;
+    end if;
+    v_idx := v_idx + 2;
+  end loop;
+  return new;
+end $$;
 
 create or replace function auth_guard.my_role() returns public.employee_role
 language sql stable security definer set search_path = '' as $$
@@ -683,11 +755,35 @@ language sql stable security definer set search_path = '' as $$
 $$;
 
 create or replace function hr.employer_burden_bps(p_rules_version uuid) returns integer
-language sql stable security invoker set search_path = '' as $$
-  select coalesce(sum(c.rate_bps), 0)::integer from public.employer_burden_components c where c.rules_version_id = p_rules_version
-$$;
+language plpgsql stable security invoker set search_path = '' as $$
+declare
+  v_org uuid := auth_guard.current_org_id();
+  v_cnt integer;
+  v_sum integer;
+begin
+  if not auth_guard.session_is_live() or v_org is null then
+    raise exception 'SessionRevoked' using errcode = '42501';
+  end if;
+  if not exists (
+    select 1 from public.rules_versions rv
+     where rv.id = p_rules_version and rv.organization_id = v_org
+  ) then
+    raise exception 'RulesVersionAccessDenied: rules_version % not found in organization', p_rules_version
+      using errcode = '42501';
+  end if;
+  select count(*)::integer, sum(c.rate_bps)::integer
+    into v_cnt, v_sum
+    from public.employer_burden_components c
+   where c.rules_version_id = p_rules_version
+     and c.organization_id = v_org;
+  if coalesce(v_cnt, 0) = 0 then
+    raise exception 'RULES_PARAMETER_MISSING: employer_burden_components for rules_version %', p_rules_version
+      using errcode = 'P0001';
+  end if;
+  return v_sum;
+end $$;
 
-create or replace function hr.strip_comp(p jsonb) returns jsonb language sql immutable as $$
+create or replace function hr.strip_comp(p jsonb) returns jsonb language sql immutable set search_path = '' as $$
   select jsonb_set(p, '{employees}', coalesce((
     select jsonb_agg(e #- '{comp_profile_ref,base_daily_rate_cents}' #- '{comp_profile_ref,hourly_rate_cents}'
                        #- '{comp_profile_ref,monthly_fixed_cents}')
@@ -696,9 +792,23 @@ $$;
 
 create or replace function hr.instrument_is_selectable(p_instrument uuid, p_on date default hr.today()) returns boolean
 language sql stable security invoker set search_path = '' as $$
-  select exists (select 1 from public.test_instruments t
-    where t.id = p_instrument and t.instrument_status = 'ACTIVE'
-      and (not t.calibration_required or (t.calibration_due_date is not null and t.calibration_due_date >= p_on)))
+  select exists (
+    select 1 from public.test_instruments t
+    where t.id = p_instrument
+      and t.instrument_status = 'ACTIVE'
+      and (not t.calibration_required or (t.calibration_due_date is not null and t.calibration_due_date >= p_on))
+      and (
+        (
+          auth.role() = 'service_role'
+          and pg_catalog.current_setting('role', true) is distinct from 'authenticated'
+          and session_user <> 'authenticated'
+        )
+        or (
+          auth_guard.session_is_live()
+          and t.organization_id = auth_guard.current_org_id()
+        )
+      )
+  )
 $$;
 
 create or replace function hr.check_stage_admission(
@@ -710,9 +820,18 @@ create or replace function hr.check_stage_admission(
 returns text language plpgsql stable security definer set search_path = '' as $$
 declare e public.employees%rowtype; r public.stage_admission_rules%rowtype; v_lead_ok boolean := false;
         v_adm public.admission_level; v_pip uuid;
+        v_is_service boolean := (
+          auth.role() = 'service_role'
+          and pg_catalog.current_setting('role', true) is distinct from 'authenticated'
+          and session_user <> 'authenticated'
+        );
 begin
+  if not v_is_service and not auth_guard.session_is_live() then return 'DENY'; end if;
   select * into e from public.employees x where x.id = p_employee;
   if not found or e.employment_status <> 'ACTIVE' then return 'DENY'; end if;
+  if not v_is_service and e.organization_id is distinct from auth_guard.current_org_id() then
+    return 'DENY';
+  end if;
   if p_norm_maturity = 'SHADOW_RUN' and e.trust_level <> 'HIGH_TRUST_BENCHMARK' then
     return 'DENY_SHADOW_RUN_TRUST_REQUIRED';
   end if;
@@ -828,8 +947,18 @@ create or replace function hr.insert_workforce_snapshot(p_org uuid, p_rules_vers
 language plpgsql security definer set search_path = '' as $$
 declare v_prev uuid; v_id uuid;
 begin
-  if auth.role() is distinct from 'service_role' and not auth_guard.has_perm('hr.roster.write') then
-    raise exception 'forbidden' using errcode = '42501';
+  if not (
+    auth.role() = 'service_role'
+    and pg_catalog.current_setting('role', true) is distinct from 'authenticated'
+    and session_user <> 'authenticated'
+  ) then
+    if not (
+      auth_guard.session_is_live()
+      and auth_guard.has_perm('hr.roster.write')
+      and p_org = auth_guard.current_org_id()
+    ) then
+      raise exception 'forbidden' using errcode = '42501';
+    end if;
   end if;
   select s.id into v_prev from public.node5_snapshots s where s.organization_id = p_org order by s.created_at desc limit 1;
   insert into public.node5_snapshots (organization_id, rules_version_id, trigger_reason, supersedes_snapshot_id, payload_hash, payload)
@@ -1033,14 +1162,19 @@ end $$;
 
 create or replace function hr.asset_assignment_sync() returns trigger language plpgsql security definer set search_path = '' as $$
 begin
+  if not exists (select 1 from public.assets a where a.id = new.asset_id and a.organization_id = new.organization_id) then
+    raise exception 'CrossTenantAssetForbidden' using errcode = '42501';
+  end if;
   if tg_op = 'INSERT' then
-    if not exists (select 1 from public.employees e where e.id = new.employee_id and e.employment_status = 'ACTIVE') then
+    if not exists (select 1 from public.employees e where e.id = new.employee_id and e.organization_id = new.organization_id and e.employment_status = 'ACTIVE') then
       raise exception 'AssigneeNotActive' using errcode = 'P0001';
     end if;
-    update public.assets set asset_status = 'ASSIGNED' where id = new.asset_id and asset_status = 'AVAILABLE';
+    update public.assets set asset_status = 'ASSIGNED'
+     where id = new.asset_id and organization_id = new.organization_id and asset_status = 'AVAILABLE';
     if not found then raise exception 'AssetNotAvailable' using errcode = 'P0001'; end if;
   elsif old.returned_at is null and new.returned_at is not null then
-    update public.assets set asset_status = 'AVAILABLE' where id = new.asset_id and asset_status = 'ASSIGNED';
+    update public.assets set asset_status = 'AVAILABLE'
+     where id = new.asset_id and organization_id = new.organization_id and asset_status = 'ASSIGNED';
   end if;
   return new;
 end $$;
@@ -1048,18 +1182,27 @@ end $$;
 create or replace function hr.calibration_apply() returns trigger language plpgsql security definer set search_path = '' as $$
 declare v_prev date;
 begin
-  select max(c.calibrated_on) into v_prev from public.instrument_calibrations c where c.instrument_id = new.instrument_id;
+  if not exists (select 1 from public.test_instruments t where t.id = new.instrument_id and t.organization_id = new.organization_id) then
+    raise exception 'CrossTenantAssetForbidden' using errcode = '42501';
+  end if;
+  select max(c.calibrated_on) into v_prev
+    from public.instrument_calibrations c
+   where c.instrument_id = new.instrument_id and c.organization_id = new.organization_id;
   if new.result <> 'PASS' then new.suspect_since := v_prev; end if;
   return new;
 end $$;
 
 create or replace function hr.calibration_after() returns trigger language plpgsql security definer set search_path = '' as $$
 begin
+  if not exists (select 1 from public.test_instruments t where t.id = new.instrument_id and t.organization_id = new.organization_id) then
+    raise exception 'CrossTenantAssetForbidden' using errcode = '42501';
+  end if;
   if new.result = 'FAIL' then
-    update public.test_instruments set instrument_status = 'QUARANTINED', status_reason = 'CALIBRATION_FAIL' where id = new.instrument_id;
+    update public.test_instruments set instrument_status = 'QUARANTINED', status_reason = 'CALIBRATION_FAIL'
+     where id = new.instrument_id and organization_id = new.organization_id;
   else
     update public.test_instruments set calibration_due_date = new.next_due_date, instrument_status = 'ACTIVE', status_reason = null
-     where id = new.instrument_id and instrument_status <> 'RETIRED';
+     where id = new.instrument_id and organization_id = new.organization_id and instrument_status <> 'RETIRED';
   end if;
   return new;
 end $$;
@@ -1088,7 +1231,9 @@ create trigger trg_pip_plans_audit_upd after update on pip_plans for each row ex
 create trigger trg_employee_offboardings_audit after insert or update on employee_offboardings for each row execute function hr.audit_row('strict');
 create trigger trg_employee_licenses_audit after insert or update on employee_licenses for each row execute function hr.audit_row('plain');
 create trigger trg_attendance_shifts_guard before update on attendance_shifts for each row execute function hr.attendance_guard();
+create trigger trg_00_asset_assignments_tenant_fk before insert or update on asset_assignments for each row execute function auth_guard.enforce_same_tenant_fk('asset_id', 'assets');
 create trigger trg_asset_assignments_sync before insert or update on asset_assignments for each row execute function hr.asset_assignment_sync();
+create trigger trg_00_instrument_calibrations_tenant_fk before insert or update on instrument_calibrations for each row execute function auth_guard.enforce_same_tenant_fk('instrument_id', 'test_instruments');
 create trigger trg_instrument_calibrations_apply before insert on instrument_calibrations for each row execute function hr.calibration_apply();
 create trigger trg_instrument_calibrations_after after insert on instrument_calibrations for each row execute function hr.calibration_after();
 
@@ -1280,13 +1425,17 @@ create view v_employee_comp_current with (security_invoker = true) as
   from employee_comp_profiles p join employees e on e.id = p.employee_id
   where p.approval_status = 'APPROVED' and p.effective_to is null;
 
--- ENGINEERING_VIEW слепка: единственное представление с правами владельца; предикат содержит session_is_live() через has_perm()
-create view v_workforce_snapshot_engineering with (security_invoker = false) as
+-- ENGINEERING_VIEW слепка: представление с правами владельца и security_barrier; предикат исключает ACCOUNTANT [INV-04]
+create view v_workforce_snapshot_engineering with (security_invoker = false, security_barrier = true) as
   select s.id, s.organization_id, s.snapshot_schema_version, s.rules_version_id, s.trigger_reason, s.payload_hash,
          hr.strip_comp(s.payload) as payload, s.created_at
-  from node5_snapshots s
+  from public.node5_snapshots s
   where s.organization_id = auth_guard.current_org_id()
-    and (auth_guard.has_perm('hr.roster.read') or auth_guard.has_perm('quote.read') or auth_guard.has_perm('field.read'));
+    and (
+      auth_guard.has_perm('hr.roster.read')
+      or auth_guard.has_perm('field.read')
+      or (auth_guard.has_perm('quote.read') and auth_guard.my_role() in ('EE','ESTIMATOR','SUPERVISOR','DIRECTOR'))
+    );
 
 create or replace function hr.seed_org_defaults(p_org uuid, p_rules_version uuid) returns void
 language plpgsql security definer set search_path = '' as $$
@@ -2341,12 +2490,13 @@ create unique index uq_node1_snapshots_current on node1_snapshots (quote_version
   where supersedes_snapshot_id is null;
 
 -- @invariant [INV-03]
-create or replace function public.fn_quote_versions_approve_gate() returns trigger language plpgsql as $$
-declare s solve_status;
+create or replace function public.fn_quote_versions_approve_gate() returns trigger
+language plpgsql set search_path = '' as $$
+declare s public.solve_status;
 begin
   -- Historical Freeze: выход из DRAFT (DRAFT -> SENT или DRAFT -> APPROVED)
   if old.status = 'DRAFT' and new.status in ('SENT','APPROVED') then
-    select status into s from graph_solves where id = new.graph_solve_id;
+    select status into s from public.graph_solves where id = new.graph_solve_id;
     if s is null or s = 'BLOCKED' then
       raise exception 'QuoteFreezeBlocked: graph_solves.status must be OK or WARN' using errcode = 'P0001';
     end if;
@@ -2363,7 +2513,8 @@ end $$;
 create trigger trg_quote_versions_approve_gate before update on quote_versions
   for each row execute function public.fn_quote_versions_approve_gate();
 
-create or replace function public.fn_quote_versions_immutable() returns trigger language plpgsql as $$
+create or replace function public.fn_quote_versions_immutable() returns trigger
+language plpgsql set search_path = '' as $$
 begin
   if old.status = 'DRAFT' then
     if tg_op = 'DELETE' then return old; end if;
@@ -2385,19 +2536,21 @@ create trigger trg_quote_versions_immutable before update or delete on quote_ver
   for each row execute function public.fn_quote_versions_immutable();
 
 -- Дочерние таблицы утверждённой версии не изменяются
-create or replace function public.fn_guard_version_child() returns trigger language plpgsql as $$
+create or replace function public.fn_guard_version_child() returns trigger
+language plpgsql set search_path = '' as $$
 declare v_id uuid := (case when tg_op = 'DELETE' then to_jsonb(old) else to_jsonb(new) end ->> 'quote_version_id')::uuid;
 begin
-  if exists (select 1 from quote_versions where id = v_id and status <> 'DRAFT') then
+  if exists (select 1 from public.quote_versions where id = v_id and status <> 'DRAFT') then
     raise exception 'HistoricalFreezeError: % belongs to a frozen quote version', tg_table_name using errcode = 'P0001';
   end if;
   if tg_op = 'DELETE' then return old; end if;
   return new;
 end $$;
-create or replace function public.fn_guard_line_child() returns trigger language plpgsql as $$
+create or replace function public.fn_guard_line_child() returns trigger
+language plpgsql set search_path = '' as $$
 declare l_id uuid := (case when tg_op = 'DELETE' then to_jsonb(old) else to_jsonb(new) end ->> 'quote_line_id')::uuid;
 begin
-  if exists (select 1 from quote_lines l join quote_versions v on v.id = l.quote_version_id
+  if exists (select 1 from public.quote_lines l join public.quote_versions v on v.id = l.quote_version_id
              where l.id = l_id and v.status <> 'DRAFT') then
     raise exception 'HistoricalFreezeError: % belongs to a frozen quote version', tg_table_name using errcode = 'P0001';
   end if;
@@ -2422,9 +2575,10 @@ create trigger trg_catalog_price_audit_log_immutable before update or delete on 
   for each row execute function public.fn_forbid_mutation();
 
 -- Слепки создаются только для утверждённой версии
-create or replace function public.fn_node1_snapshots_require_approved() returns trigger language plpgsql as $$
+create or replace function public.fn_node1_snapshots_require_approved() returns trigger
+language plpgsql set search_path = '' as $$
 begin
-  if not exists (select 1 from quote_versions where id = new.quote_version_id and status = 'APPROVED') then
+  if not exists (select 1 from public.quote_versions where id = new.quote_version_id and status = 'APPROVED') then
     raise exception 'SnapshotRequiresApprovedVersion' using errcode = 'P0001';
   end if;
   return new;
@@ -2443,8 +2597,9 @@ create trigger trg_floor_calibrations_immutable before update or delete on floor
   for each row execute function public.fn_forbid_mutation();
 
 -- Взаимное исключение подписания проектов одной группы альтернатив (разд. 1.5)
-create or replace function public.fn_projects_signing_lock() returns trigger language plpgsql as $$
-declare g project_groups%rowtype;
+create or replace function public.fn_projects_signing_lock() returns trigger
+language plpgsql set search_path = '' as $$
+declare g public.project_groups%rowtype;
 begin
   if new.signing_status is not distinct from old.signing_status then return new; end if;
   if old.signing_status = 'ARCHIVED' then
@@ -2470,12 +2625,12 @@ begin
       raise exception 'SigningLockedError: SIGNED requires QUOTE_APPROVED, got %', old.signing_status using errcode = 'P0001';
     end if;
     if new.project_group_id is not null then
-      select * into g from project_groups where id = new.project_group_id for update;
+      select * into g from public.project_groups where id = new.project_group_id for update;
       if g.signed_project_id is not null and g.signed_project_id <> new.id then
         raise exception 'SigningLockedError: group % already has a signed project', g.id using errcode = 'P0001';
       end if;
-      update project_groups set signed_project_id = new.id where id = g.id;
-      update projects set locked_from_status = signing_status, signing_status = 'SIGNING_LOCKED'   -- T5
+      update public.project_groups set signed_project_id = new.id where id = g.id;
+      update public.projects set locked_from_status = signing_status, signing_status = 'SIGNING_LOCKED'   -- T5
        where project_group_id = g.id and id <> new.id and signing_status = 'OPEN';
     end if;
   elsif new.signing_status = 'SIGNING_LOCKED' then               -- T5 только из триггера соседа
@@ -2493,9 +2648,9 @@ begin
       raise exception 'CONTRACT_VOID_AFTER_FIELD_START: field work started at %', old.field_work_started_at using errcode = 'P0001';
     end if;
     if new.project_group_id is not null then
-      update project_groups set signed_project_id = null where id = new.project_group_id;
+      update public.project_groups set signed_project_id = null where id = new.project_group_id;
       perform set_config('dos.group_unlock', 'on', true);
-      update projects set signing_status = locked_from_status, locked_from_status = null
+      update public.projects set signing_status = locked_from_status, locked_from_status = null
        where project_group_id = new.project_group_id and id <> new.id and signing_status = 'SIGNING_LOCKED';
       perform set_config('dos.group_unlock', 'off', true);
     end if;
@@ -2513,9 +2668,10 @@ create trigger trg_projects_signing_lock before update of signing_status on proj
   for each row execute function public.fn_projects_signing_lock();
 
 -- QUOTE_APPROVED существует только внутри транзакции утверждения (T2 -> T3)
-create or replace function public.fn_projects_no_dangling_quote_approved() returns trigger language plpgsql as $$
+create or replace function public.fn_projects_no_dangling_quote_approved() returns trigger
+language plpgsql set search_path = '' as $$
 begin
-  if exists (select 1 from projects where id = new.id and signing_status = 'QUOTE_APPROVED') then
+  if exists (select 1 from public.projects where id = new.id and signing_status = 'QUOTE_APPROVED') then
     raise exception 'SigningTransitionError: project % committed in QUOTE_APPROVED', new.id using errcode = 'P0001';
   end if;
   return null;
@@ -2524,19 +2680,20 @@ create constraint trigger trg_projects_no_dangling_quote_approved after insert o
   deferrable initially deferred for each row execute function public.fn_projects_no_dangling_quote_approved();
 
 -- [CTR-02]: утверждение версии (SENT -> APPROVED или DRAFT -> APPROVED) подписывает проект и блокирует группу
-create or replace function public.fn_quote_versions_sign_on_approval() returns trigger language plpgsql as $$
+create or replace function public.fn_quote_versions_sign_on_approval() returns trigger
+language plpgsql set search_path = '' as $$
 declare p_id uuid;
 begin
   if new.status = 'SENT' and old.status = 'DRAFT' then
-    update quote_versions set status = 'SUPERSEDED'
+    update public.quote_versions set status = 'SUPERSEDED'
      where quote_id = new.quote_id and id <> new.id and status = 'SENT';
   elsif new.status = 'APPROVED' and old.status in ('SENT','DRAFT') then
     if not auth_guard.has_perm('quote.approve') then
       raise exception 'QuoteApprovalForbidden: DIRECTOR only' using errcode = '42501';
     end if;
-    select q.project_id into p_id from quotes q where q.id = new.quote_id;
-    update projects set signing_status = 'QUOTE_APPROVED' where id = p_id;   -- T2
-    update projects set signing_status = 'SIGNED' where id = p_id;           -- T3 (+ T5 для соседей)
+    select q.project_id into p_id from public.quotes q where q.id = new.quote_id;
+    update public.projects set signing_status = 'QUOTE_APPROVED' where id = p_id;   -- T2
+    update public.projects set signing_status = 'SIGNED' where id = p_id;           -- T3 (+ T5 для соседей)
   end if;
   return null;
 end $$;
@@ -2544,7 +2701,8 @@ create trigger trg_quote_versions_sign_on_approval after update of status on quo
   for each row execute function public.fn_quote_versions_sign_on_approval();
 
 -- Отмена узла: двухветочное правило conductor_disposition (разд. 2.4); REINSTATE только из CANCELLED_PRE_START в DRAFT
-create or replace function public.fn_plan_nodes_cancellation() returns trigger language plpgsql as $$
+create or replace function public.fn_plan_nodes_cancellation() returns trigger
+language plpgsql set search_path = '' as $$
 begin
   if new.cancellation_status is not distinct from old.cancellation_status then return new; end if;
   if old.cancellation_status = 'ABANDONED_IN_PLACE' then
@@ -2555,23 +2713,23 @@ begin
       raise exception 'CancellationTransitionError: CANCELLED_PRE_START -> %', new.cancellation_status using errcode = 'P0001';
     end if;
     if not auth_guard.has_perm('quote.approve')
-       or exists (select 1 from projects p where p.id = new.project_id
+       or exists (select 1 from public.projects p where p.id = new.project_id
                    and (p.signing_status <> 'OPEN' or p.field_work_started_at is not null))
-       or not exists (select 1 from quotes q join quote_versions v on v.quote_id = q.id
+       or not exists (select 1 from public.quotes q join public.quote_versions v on v.quote_id = q.id
                        where q.project_id = new.project_id and v.status = 'DRAFT') then
       raise exception 'ReinstateForbidden: node % requires DIRECTOR, DRAFT quote and zero started field tasks', old.id using errcode = 'P0001';
     end if;
-    update conduit_wires set cancellation_status = 'ACTIVE', conductor_disposition = 'ACTIVE_CONDUCTOR'
+    update public.conduit_wires set cancellation_status = 'ACTIVE', conductor_disposition = 'ACTIVE_CONDUCTOR'
      where owner_node_id = new.id;
     return new;
   end if;
   -- ACTIVE -> CANCELLED_PRE_START | ABANDONED_IN_PLACE
-  update conduit_wires w
+  update public.conduit_wires w
      set cancellation_status = new.cancellation_status,
          conductor_disposition = case
            when new.cancellation_status = 'CANCELLED_PRE_START' or e.pull_status = 'PLANNED' then 'PURGED_UNPULLED'
            else 'RETAINED_DEAD_ISOLATED' end::public.conductor_disposition
-    from conduit_edges e
+    from public.conduit_edges e
    where e.id = w.conduit_edge_id and w.owner_node_id = new.id;
   return new;
 end $$;
@@ -2593,6 +2751,15 @@ begin
   end loop;
 end $$;
 
+create trigger trg_00_quote_lines_tenant_fk before insert or update on public.quote_lines
+  for each row execute function auth_guard.enforce_same_tenant_fk(
+    'catalog_item_id', 'catalog_items',
+    'point_assembly_id', 'point_assemblies',
+    'quote_version_id', 'quote_versions',
+    'room_id', 'rooms',
+    'floor_id', 'floors'
+  );
+
 -- @invariant [INV-01] [INV-03] [INV-04] [INV-08]
 -- Block A RPC 1: сохранение/сброс чернового Project Override и опциональное атомарное обновление мастер-каталога (DIRECTOR)
 create or replace function public.rpc_n1_apply_line_override_and_optional_master(
@@ -2607,7 +2774,7 @@ create or replace function public.rpc_n1_apply_line_override_and_optional_master
 ) returns jsonb
 language plpgsql
 security definer
-set search_path = pg_catalog, public, auth_guard
+set search_path = ''
 as $$
 declare
   v_org uuid := auth_guard.current_org_id();
@@ -2673,16 +2840,27 @@ begin
     raise exception 'NormOverrideRequiresFieldLabor' using errcode = 'P0001';
   end if;
 
-  select coalesce(lp.unit_price_cents, 0) into v_cur_price from public.quote_line_prices lp where lp.quote_line_id = v_line.id;
-  select coalesce(lc.material_purchase_cents, 0) into v_cur_cost from public.quote_line_costs lc where lc.quote_line_id = v_line.id;
+  select coalesce(lp.unit_price_cents, 0) into v_cur_price
+    from public.quote_line_prices lp
+   where lp.quote_line_id = v_line.id and lp.organization_id = v_org;
+  select coalesce(lc.material_purchase_cents, 0) into v_cur_cost
+    from public.quote_line_costs lc
+   where lc.quote_line_id = v_line.id and lc.organization_id = v_org;
 
   if v_line.catalog_item_id is not null then
     select ci.norm_minutes_tenths, coalesce(cp.client_price_cents, 0), coalesce(cc.purchase_cost_cents, 0)
       into v_cat_norm, v_cat_price, v_cat_cost
       from public.catalog_items ci
-      left join public.catalog_item_prices cp on cp.catalog_item_id = ci.id
-      left join public.catalog_item_costs cc on cc.catalog_item_id = ci.id
-     where ci.id = v_line.catalog_item_id;
+      left join public.catalog_item_prices cp
+        on cp.catalog_item_id = ci.id and cp.organization_id = v_org
+      left join public.catalog_item_costs cc
+        on cc.catalog_item_id = ci.id and cc.organization_id = v_org
+     where ci.id = v_line.catalog_item_id
+       and ci.organization_id = v_org;
+    if not found then
+      raise exception 'CrossTenantCatalogAccessDenied: catalog_item % does not belong to organization %',
+        v_line.catalog_item_id, v_org using errcode = '42501';
+    end if;
   else
     v_cat_norm := v_line.norm_minutes_tenths;
     v_cat_price := coalesce(v_cur_price, 0);
@@ -2691,23 +2869,23 @@ begin
 
   if p_reset_override then
     delete from public.quote_version_overrides
-     where quote_version_id = v_qv.id and override_target_key = p_override_target_key;
+     where quote_version_id = v_qv.id and organization_id = v_org and override_target_key = p_override_target_key;
     update public.quote_lines
        set norm_minutes_tenths = case when cost_class = 'FIELD_LABOR' then v_cat_norm else 0 end,
            is_price_overridden = false,
            is_norm_overridden = false
-     where id = v_line.id;
+     where id = v_line.id and organization_id = v_org;
     update public.quote_line_prices
        set unit_price_cents = case when v_line.client_supplied and v_line.cost_class = 'MATERIAL_SUPPLY' then 0 else v_cat_price end,
            line_total_cents = (case when v_line.client_supplied and v_line.cost_class = 'MATERIAL_SUPPLY' then 0 else v_cat_price end) * v_line.qty
-     where quote_line_id = v_line.id;
+     where quote_line_id = v_line.id and organization_id = v_org;
     if auth_guard.has_perm('quote.price.write') then
       delete from public.quote_version_cost_overrides
-       where quote_version_id = v_qv.id and override_target_key = p_override_target_key;
+       where quote_version_id = v_qv.id and organization_id = v_org and override_target_key = p_override_target_key;
       update public.quote_line_costs
          set material_purchase_cents = case when v_line.cost_class = 'MATERIAL_SUPPLY' and not v_line.client_supplied then v_cat_cost else 0 end,
              is_cost_overridden = false
-       where quote_line_id = v_line.id;
+       where quote_line_id = v_line.id and organization_id = v_org;
     end if;
   else
     if p_override_unit_price_cents is not null or p_override_norm_minutes_tenths is not null then
@@ -2736,13 +2914,14 @@ begin
          set norm_minutes_tenths = v_eff_norm,
              is_price_overridden = is_price_overridden or (p_override_unit_price_cents is not null),
              is_norm_overridden = is_norm_overridden or (p_override_norm_minutes_tenths is not null)
-       where id = v_line.id;
+       where id = v_line.id and organization_id = v_org;
 
       insert into public.quote_line_prices (quote_line_id, organization_id, client_supplied, cost_class, unit_price_cents, line_total_cents)
       values (v_line.id, v_org, v_line.client_supplied, v_line.cost_class, v_eff_price, v_eff_price * v_line.qty)
       on conflict (quote_line_id) do update
          set unit_price_cents = excluded.unit_price_cents,
-             line_total_cents = excluded.line_total_cents;
+             line_total_cents = excluded.line_total_cents
+       where public.quote_line_prices.organization_id = v_org;
     end if;
 
     if p_override_material_purchase_cents is not null then
@@ -2757,28 +2936,45 @@ begin
          set override_material_purchase_cents = excluded.override_material_purchase_cents,
              reason = coalesce(excluded.reason, public.quote_version_cost_overrides.reason),
              overridden_by = v_actor,
-             updated_at = now();
+             updated_at = now()
+       where public.quote_version_cost_overrides.organization_id = v_org;
 
       insert into public.quote_line_costs (quote_line_id, organization_id, client_supplied, cost_class, material_purchase_cents, is_cost_overridden)
       values (v_line.id, v_org, v_line.client_supplied, v_line.cost_class, p_override_material_purchase_cents, true)
       on conflict (quote_line_id) do update
          set material_purchase_cents = excluded.material_purchase_cents,
-             is_cost_overridden = true;
+             is_cost_overridden = true
+       where public.quote_line_costs.organization_id = v_org;
     end if;
 
     if p_also_update_master then
       if p_override_norm_minutes_tenths is not null then
-        update public.catalog_items set norm_minutes_tenths = p_override_norm_minutes_tenths where id = v_line.catalog_item_id;
+        update public.catalog_items
+           set norm_minutes_tenths = p_override_norm_minutes_tenths
+         where id = v_line.catalog_item_id and organization_id = v_org;
+        if not found then
+          raise exception 'CrossTenantCatalogAccessDenied' using errcode = '42501';
+        end if;
       end if;
       if p_override_unit_price_cents is not null then
         insert into public.catalog_item_prices (catalog_item_id, organization_id, client_supplied, cost_class, client_price_cents)
         values (v_line.catalog_item_id, v_org, v_line.client_supplied, v_line.cost_class, p_override_unit_price_cents)
-        on conflict (catalog_item_id) do update set client_price_cents = excluded.client_price_cents;
+        on conflict (catalog_item_id) do update
+           set client_price_cents = excluded.client_price_cents
+         where public.catalog_item_prices.organization_id = v_org;
+        if not found then
+          raise exception 'CrossTenantCatalogAccessDenied' using errcode = '42501';
+        end if;
       end if;
       if p_override_material_purchase_cents is not null then
         insert into public.catalog_item_costs (catalog_item_id, organization_id, client_supplied, cost_class, purchase_cost_cents)
         values (v_line.catalog_item_id, v_org, v_line.client_supplied, v_line.cost_class, p_override_material_purchase_cents)
-        on conflict (catalog_item_id) do update set purchase_cost_cents = excluded.purchase_cost_cents;
+        on conflict (catalog_item_id) do update
+           set purchase_cost_cents = excluded.purchase_cost_cents
+         where public.catalog_item_costs.organization_id = v_org;
+        if not found then
+          raise exception 'CrossTenantCatalogAccessDenied' using errcode = '42501';
+        end if;
       end if;
 
       insert into public.catalog_price_audit_log (
@@ -2797,14 +2993,14 @@ begin
     end if;
   end if;
 
-  if exists (select 1 from public.quote_version_totals where quote_version_id = v_qv.id) then
+  if exists (select 1 from public.quote_version_totals where quote_version_id = v_qv.id and organization_id = v_org) then
     select coalesce(sum(lp.line_total_cents), 0) into v_sub
-      from public.quote_lines ql join public.quote_line_prices lp on lp.quote_line_id = ql.id
-     where ql.quote_version_id = v_qv.id and ql.cancellation_status <> 'CANCELLED_PRE_START';
+      from public.quote_lines ql join public.quote_line_prices lp on lp.quote_line_id = ql.id and lp.organization_id = v_org
+     where ql.quote_version_id = v_qv.id and ql.organization_id = v_org and ql.cancellation_status <> 'CANCELLED_PRE_START';
     update public.quote_version_totals
        set subtotal_cents = v_sub,
            total_cents = greatest(0, v_sub - adjustments_cents)
-     where quote_version_id = v_qv.id;
+     where quote_version_id = v_qv.id and organization_id = v_org;
   end if;
 
   return jsonb_build_object(
@@ -2834,7 +3030,7 @@ create or replace function public.rpc_n1_promote_manual_line_to_catalog(
 ) returns uuid
 language plpgsql
 security definer
-set search_path = pg_catalog, public, auth_guard
+set search_path = ''
 as $$
 declare
   v_org uuid := auth_guard.current_org_id();
@@ -2863,6 +3059,11 @@ begin
     if not found then
       raise exception 'QuoteLineNotFound' using errcode = 'P0001';
     end if;
+    if v_line.catalog_item_id is not null and not exists (
+      select 1 from public.catalog_items ci where ci.id = v_line.catalog_item_id and ci.organization_id = v_org
+    ) then
+      raise exception 'CrossTenantCatalogAccessDenied' using errcode = '42501';
+    end if;
     select v.* into v_qv from public.quote_versions v where v.id = v_line.quote_version_id and v.organization_id = v_org;
     if v_qv.status <> 'DRAFT' then
       raise exception 'HistoricalFreezeError: quote_versions % is frozen (%)', v_qv.id, v_qv.status using errcode = 'P0001';
@@ -2890,7 +3091,10 @@ begin
        set catalog_item_id = v_cat_id,
            sku_code = btrim(p_sku_code),
            norm_maturity_status = 'SHADOW_RUN'
-     where id = p_quote_line_id;
+     where id = p_quote_line_id and organization_id = v_org;
+    if not found then
+      raise exception 'CrossTenantCatalogAccessDenied' using errcode = '42501';
+    end if;
   end if;
 
   insert into public.catalog_price_audit_log (
@@ -3232,7 +3436,8 @@ create table checklist_template_items (
 );
 
 -- активная версия неизменяема; DOD: 3..5 пунктов, пункт №1 = DRAWING_SYNC_CHECK
-create or replace function node2.tg_checklist_templates_guard() returns trigger language plpgsql as $$
+create or replace function node2.tg_checklist_templates_guard() returns trigger
+language plpgsql set search_path = '' as $$
 declare n integer; k text;
 begin
   if tg_op = 'UPDATE' and old.status in ('ACTIVE','RETIRED') then
@@ -3243,8 +3448,8 @@ begin
     raise exception using errcode = 'P0001', message = 'HistoricalFreezeError: checklist_templates active version is immutable';
   end if;
   if new.status = 'ACTIVE' and new.kind = 'DOD' then
-    select count(*) into n from checklist_template_items where template_id = new.id;
-    select item_key into k from checklist_template_items where template_id = new.id and seq = 1;
+    select count(*) into n from public.checklist_template_items where template_id = new.id;
+    select item_key into k from public.checklist_template_items where template_id = new.id and seq = 1;
     if n < 3 or n > 5 or k is distinct from 'DRAWING_SYNC_CHECK' then
       raise exception using errcode = 'P0001', message = 'CHECKLIST_TEMPLATE_INVALID: DOD needs 3..5 items and item 1 = DRAWING_SYNC_CHECK';
     end if;
@@ -3254,11 +3459,12 @@ end $$;
 create trigger trg_checklist_templates_immutable before update on checklist_templates
   for each row execute function node2.tg_checklist_templates_guard();
 
-create or replace function node2.tg_template_items_guard() returns trigger language plpgsql as $$
+create or replace function node2.tg_template_items_guard() returns trigger
+language plpgsql set search_path = '' as $$
 declare s text; t uuid;
 begin
   t := case when tg_op = 'DELETE' then old.template_id else new.template_id end;
-  select status into s from checklist_templates where id = t;
+  select status into s from public.checklist_templates where id = t;
   if s is distinct from 'DRAFT' then
     raise exception using errcode = 'P0001', message = 'HistoricalFreezeError: checklist_template_items of a non-draft template are immutable';
   end if;
@@ -3353,11 +3559,12 @@ create table task_crew_splits (
   unique (task_id, split_set_version, employee_id)
 );
 
-create or replace function node2.tg_crew_split_sum() returns trigger language plpgsql as $$
+create or replace function node2.tg_crew_split_sum() returns trigger
+language plpgsql set search_path = '' as $$
 declare s bigint;
 begin
   select coalesce(sum(contribution_factor_bps), 0) into s
-    from task_crew_splits where task_id = new.task_id and split_set_version = new.split_set_version;
+    from public.task_crew_splits where task_id = new.task_id and split_set_version = new.split_set_version;
   if s <> 10000 then
     raise exception using errcode = 'P0001', message = 'CREW_SPLIT_INVALID: sum of contribution_factor_bps must be 10000';
   end if;
@@ -3469,16 +3676,17 @@ create table milestone_run_tasks (
 );
 
 -- спецпункты: не более 2 на запуск; закрытый запуск неизменяем
-create or replace function node2.tg_checklist_items_rules() returns trigger language plpgsql as $$
+create or replace function node2.tg_checklist_items_rules() returns trigger
+language plpgsql set search_path = '' as $$
 declare locked timestamptz; n integer; r uuid;
 begin
   r := case when tg_op = 'DELETE' then old.run_id else new.run_id end;
-  select locked_at into locked from task_checklist_runs where id = r;
+  select locked_at into locked from public.task_checklist_runs where id = r;
   if locked is not null then
     raise exception using errcode = 'P0001', message = 'HistoricalFreezeError: checklist run is locked';
   end if;
   if tg_op in ('INSERT','UPDATE') and new.origin <> 'TEMPLATE' then
-    select count(*) into n from task_checklist_items
+    select count(*) into n from public.task_checklist_items
       where run_id = new.run_id and origin <> 'TEMPLATE' and id <> new.id;
     if n >= 2 then
       raise exception using errcode = 'P0001', message = 'CHECKLIST_SPECIAL_LIMIT: at most 2 special items per run';
@@ -3586,10 +3794,11 @@ create trigger trg_qa_verdicts_immutable before update or delete on qa_verdicts
   for each row execute function node2.tg_immutable();
 
 -- APPROVED по фото невозможен, пока обязательные медиа не достигли R2_COMPLETE (DEFERRED_MEDIA_PENDING)
-create or replace function node2.tg_qa_verdicts_media_gate() returns trigger language plpgsql as $$
+create or replace function node2.tg_qa_verdicts_media_gate() returns trigger
+language plpgsql set search_path = '' as $$
 begin
   if new.verdict = 'APPROVED' and new.review_basis = 'PHOTO_REVIEW' and exists (
-       select 1 from task_media_assets m
+       select 1 from public.task_media_assets m
        where m.task_id = new.task_id
          and m.purpose in ('DOD_EVIDENCE','MILESTONE_EVIDENCE','AS_BUILT','REWORK_AFTER','INSTRUMENT_VIDEO')
          and m.state in ('REGISTERED','UPLOADING','UPLOAD_RETRY','QUARANTINED')) then
@@ -3673,7 +3882,8 @@ create trigger trg_voice_variation_orders_frozen_cols before update on voice_var
     'before_photo_media_id','requested_by','requested_at');
 
 -- approved_at и client_approval_ref задаются один раз (переход NULL -> значение)
-create or replace function node2.tg_vo_approval_once() returns trigger language plpgsql as $$
+create or replace function node2.tg_vo_approval_once() returns trigger
+language plpgsql set search_path = '' as $$
 begin
   if old.approved_at is not null and (new.approved_at is distinct from old.approved_at
      or new.client_approval_ref is distinct from old.client_approval_ref) then
@@ -3684,11 +3894,12 @@ end $$;
 create trigger trg_voice_variation_orders_approval_once before update on voice_variation_orders
   for each row execute function node2.tg_vo_approval_once();
 
-create or replace function node2.tg_field_tasks_vo_gate() returns trigger language plpgsql as $$
-declare v voice_variation_orders;
+create or replace function node2.tg_field_tasks_vo_gate() returns trigger
+language plpgsql set search_path = '' as $$
+declare v public.voice_variation_orders;
 begin
   if new.task_origin_kind = 'EXTRA_WORK' and new.status = 'IN_PROGRESS' and old.status is distinct from 'IN_PROGRESS' then
-    select * into v from voice_variation_orders where id = new.vo_id;
+    select * into v from public.voice_variation_orders where id = new.vo_id;
     if v.id is null or v.approved_at is null or v.client_approval_ref is null then
       raise exception using errcode = 'P0001', message = 'VO_NOT_APPROVED';
     end if;
@@ -3762,12 +3973,13 @@ create trigger trg_spec_change_alerts_frozen_cols before update on spec_change_a
     'after_text_en','source_ref','issued_by','issued_at','task_id','target_employee_id');
 
 -- блокирует работу при неподтверждённом оповещении (время эффекта задаёт RPC: set_config('node2.effective_at', ...))
-create or replace function node2.tg_field_tasks_spec_alert_gate() returns trigger language plpgsql as $$
+create or replace function node2.tg_field_tasks_spec_alert_gate() returns trigger
+language plpgsql set search_path = '' as $$
 declare eff timestamptz := coalesce(nullif(current_setting('node2.effective_at', true), '')::timestamptz, now());
 begin
   if (new.status in ('IN_PROGRESS','SUBMITTED') and new.status is distinct from old.status)
      or new.done_qty_milli is distinct from old.done_qty_milli then
-    if exists (select 1 from spec_change_alerts a
+    if exists (select 1 from public.spec_change_alerts a
                where a.task_id = new.id and a.state in ('ISSUED','DELIVERED') and a.issued_at <= eff) then
       raise exception using errcode = 'P0001', message = 'SPEC_ALERT_UNACKNOWLEDGED';
     end if;
@@ -3778,7 +3990,8 @@ create trigger trg_field_tasks_spec_alert_gate before update of status, done_qty
   for each row execute function node2.tg_field_tasks_spec_alert_gate();
 
 -- задача с cancellation_status <> ACTIVE неподвижна (кроме системного приёма CTR-01)
-create or replace function node2.tg_field_tasks_cancel_guard() returns trigger language plpgsql as $$
+create or replace function node2.tg_field_tasks_cancel_guard() returns trigger
+language plpgsql set search_path = '' as $$
 begin
   if old.cancellation_status <> 'ACTIVE' and coalesce(current_setting('node2.ingest', true), '') <> 'on'
      and (new.status is distinct from old.status or new.done_qty_milli is distinct from old.done_qty_milli) then
@@ -3833,18 +4046,19 @@ create table rework_orders (
 );
 create index ro_task_idx on rework_orders (task_id, state);
 
-create or replace function node2.tg_rework_orders_rules() returns trigger language plpgsql as $$
+create or replace function node2.tg_rework_orders_rules() returns trigger
+language plpgsql set search_path = '' as $$
 declare v record;
 begin
   -- чужой дефект: вина монтажника на задаче с подтверждённым THIRD_PARTY_DAMAGE запрещена
   if new.fault_employee_id is not null and exists (
-       select 1 from pre_existing_defects d where d.task_id = new.task_id
+       select 1 from public.pre_existing_defects d where d.task_id = new.task_id
          and d.state in ('THIRD_PARTY_DAMAGE','CLIENT_RECOVERY','RESTORED')) then
     raise exception using errcode = 'P0001', message = 'THIRD_PARTY_NO_FAULT';
   end if;
   -- хук escaped_qa_defect
   if tg_op = 'INSERT' and new.discovery_context in ('LATER_STAGE_WORK','STAGE_6_TESTING','EAC_INSPECTION','CLIENT_HANDOVER') then
-    select q.id, q.reviewer_employee_id into v from qa_verdicts q
+    select q.id, q.reviewer_employee_id into v from public.qa_verdicts q
       where q.task_id = new.task_id and q.verdict = 'APPROVED' order by q.reviewed_at desc limit 1;
     if v.id is not null then
       new.escaped_qa_defect := true;
@@ -3968,14 +4182,28 @@ create index cpi_conduit_idx on conduit_pull_items (organization_id, project_id,
 
 -- снятие покинутых жил из pull-листов: вызывается rpc_v1_ingest_task_projection в той же транзакции
 create or replace function node2.strip_conductors_for_task(p_task uuid, p_reason text) returns integer
-language plpgsql security definer set search_path = pg_catalog, public as $$
-declare n integer;
+language plpgsql security definer set search_path = '' as $$
+declare
+  n integer;
+  v_org uuid;
 begin
-  update conduit_pull_items
-     set stripped_at = now(), strip_reason = p_reason,
-         conductor_disposition = case when pull_status = 'PLANNED' or p_reason = 'CANCELLED_PRE_START'
-                                      then 'PURGED_UNPULLED' else 'RETAINED_DEAD_ISOLATED' end::public.conductor_disposition
-   where owner_task_id = p_task and stripped_at is null;
+  if pg_catalog.current_setting('node2.internal_rpc', true) is distinct from 'on' then
+    if not (auth_guard.session_is_live() and auth_guard.has_perm('qa.dispatch.write')) then
+      raise exception 'PermissionDenied: strip_conductors_for_task' using errcode = '42501';
+    end if;
+    v_org := auth_guard.org_id();
+    update public.conduit_pull_items
+       set stripped_at = now(), strip_reason = p_reason,
+           conductor_disposition = case when pull_status = 'PLANNED' or p_reason = 'CANCELLED_PRE_START'
+                                        then 'PURGED_UNPULLED' else 'RETAINED_DEAD_ISOLATED' end::public.conductor_disposition
+     where owner_task_id = p_task and organization_id = v_org and stripped_at is null;
+  else
+    update public.conduit_pull_items
+       set stripped_at = now(), strip_reason = p_reason,
+           conductor_disposition = case when pull_status = 'PLANNED' or p_reason = 'CANCELLED_PRE_START'
+                                        then 'PURGED_UNPULLED' else 'RETAINED_DEAD_ISOLATED' end::public.conductor_disposition
+     where owner_task_id = p_task and stripped_at is null;
+  end if;
   get diagnostics n = row_count;
   return n;
 end $$;
@@ -4007,16 +4235,17 @@ create unique index dte_entry_uidx on daily_time_entries
   (employee_id, work_date, project_id, coalesce(task_id, '00000000-0000-0000-0000-000000000000'::uuid))
   where corrects_entry_id is null;
 
-create or replace function node2.tg_daily_time_entries_rules() returns trigger language plpgsql as $$
+create or replace function node2.tg_daily_time_entries_rules() returns trigger
+language plpgsql set search_path = '' as $$
 declare s integer;
 begin
   if tg_op = 'UPDATE' and old.frozen_at is not null and coalesce(current_setting('node2.freeze', true), '') <> 'on' then
     raise exception using errcode = 'P0001', message = 'HistoricalFreezeError: PERIOD_FROZEN';
   end if;
-  select coalesce(sum(e.worked_minutes), 0) into s from daily_time_entries e
+  select coalesce(sum(e.worked_minutes), 0) into s from public.daily_time_entries e
     where e.employee_id = new.employee_id and e.work_date = new.work_date and e.id <> new.id
       and e.id is distinct from new.corrects_entry_id
-      and not exists (select 1 from daily_time_entries c where c.corrects_entry_id = e.id);
+      and not exists (select 1 from public.daily_time_entries c where c.corrects_entry_id = e.id);
   if s + new.worked_minutes > 1440 then
     raise exception using errcode = 'P0001', message = 'TIME_ENTRY_DAY_CAP: more than 1440 minutes per day';
   end if;
@@ -4151,31 +4380,62 @@ create schema if not exists node2;
 
 -- @invariant [INV-02]
 create or replace function node2.row_ok(p_org uuid, p_perm text) returns boolean
-language sql stable security definer set search_path = pg_catalog, public, auth_guard as $$
+language sql stable security definer set search_path = '' as $$
   select auth_guard.session_is_live() and p_org = auth_guard.org_id() and auth_guard.has_perm(p_perm)
 $$;
 
 create or replace function node2.is_assigned(p_task uuid) returns boolean
-language sql stable security definer set search_path = pg_catalog, public as $$
-  select exists (select 1 from public.task_assignments ta
-                 where ta.task_id = p_task and ta.employee_id = auth.uid() and ta.released_at is null)
+language sql stable security definer set search_path = '' as $$
+  select auth_guard.session_is_live() and exists (
+    select 1 from public.task_assignments ta
+     where ta.task_id = p_task
+       and ta.organization_id = auth_guard.current_org_id()
+       and ta.employee_id = auth.uid()
+       and ta.released_at is null
+  )
 $$;
 
 create or replace function node2.is_on_project(p_project uuid) returns boolean
-language sql stable security definer set search_path = pg_catalog, public as $$
-  select exists (select 1 from public.task_assignments ta join public.field_tasks ft on ft.id = ta.task_id
-                 where ft.project_id = p_project and ta.employee_id = auth.uid() and ta.released_at is null)
+language sql stable security definer set search_path = '' as $$
+  select auth_guard.session_is_live() and exists (
+    select 1
+      from public.task_assignments ta
+      join public.field_tasks ft on ft.id = ta.task_id and ft.organization_id = ta.organization_id
+     where ft.project_id = p_project
+       and ta.organization_id = auth_guard.current_org_id()
+       and ta.employee_id = auth.uid()
+       and ta.released_at is null
+  )
 $$;
 
 create or replace function node2.norms_masked(p_org uuid) returns boolean
-language sql stable security definer set search_path = pg_catalog, public as $$
-  select coalesce((select s.mask_norms_in_field_app from public.field_runtime_settings s
-                   where s.organization_id = p_org), true)
+language sql stable security definer set search_path = '' as $$
+  select coalesce((
+    select s.mask_norms_in_field_app
+      from public.field_runtime_settings s
+     where s.organization_id = p_org
+       and (
+         (
+           auth.role() = 'service_role'
+           and pg_catalog.current_setting('role', true) is distinct from 'authenticated'
+           and session_user <> 'authenticated'
+         )
+         or (
+           auth_guard.session_is_live()
+           and p_org = auth_guard.current_org_id()
+         )
+       )
+  ), true)
 $$;
 
 create or replace function node2.milestone_run_visible(p_run uuid) returns boolean
-language sql stable security definer set search_path = pg_catalog, public as $$
-  select exists (select 1 from public.milestone_run_tasks m where m.run_id = p_run and node2.is_assigned(m.task_id))
+language sql stable security definer set search_path = '' as $$
+  select auth_guard.session_is_live() and exists (
+    select 1 from public.milestone_run_tasks m
+     where m.run_id = p_run
+       and m.organization_id = auth_guard.current_org_id()
+       and node2.is_assigned(m.task_id)
+  )
 $$;
 
 -- @invariant [INV-03]
@@ -4204,26 +4464,27 @@ begin
 end $$;
 
 create or replace function node2.semver_lt(p_a text, p_b text) returns boolean
-language sql immutable parallel safe as $$
-  select string_to_array(p_a, '.')::int[] < string_to_array(p_b, '.')::int[]
+language sql immutable parallel safe set search_path = '' as $$
+  select pg_catalog.string_to_array(p_a, '.')::int[] < pg_catalog.string_to_array(p_b, '.')::int[]
 $$;
 
 create or replace function node2.canonical_json(p_val jsonb) returns text
-language sql immutable parallel safe as $$
+language sql immutable parallel safe set search_path = '' as $$
   select coalesce(p_val, '{}'::jsonb)::text
 $$;
 
 create or replace function node2.map_reject_code(p_sqlstate text, p_sqlerrm text) returns text
-language sql immutable parallel safe as $$
+language sql immutable parallel safe set search_path = '' as $$
   select case
     when p_sqlstate = '42501' then 'PERMISSION_DENIED'
-    when p_sqlerrm ~ '^[A-Z0-9_]+(:|$)' then substring(p_sqlerrm from '^([A-Z0-9_]+)')
+    when p_sqlerrm like 'HistoricalFreezeError%' then 'HISTORICAL_FREEZE'
+    when p_sqlerrm ~ '^[A-Z0-9_]+(:|$)' then pg_catalog.substring(p_sqlerrm, '^([A-Z0-9_]+)')
     else 'SCHEMA_INVALID'
   end
 $$;
 
 create or replace function node2.validate_envelope(p_env jsonb, p_org uuid, p_emp uuid) returns void
-language plpgsql stable set search_path = pg_catalog, public as $$
+language plpgsql stable set search_path = '' as $$
 declare
   v_len int;
   v_prev_seq bigint := 0;
@@ -4268,7 +4529,7 @@ create or replace function node2.apply_mutation(
   p_eff timestamptz,
   p_cfg public.field_runtime_settings
 ) returns jsonb
-language plpgsql set search_path = pg_catalog, public, node2, auth_guard as $$
+language plpgsql set search_path = '' as $$
 declare
   v_kind text := p_m ->> 'kind';
   v_entity uuid := (p_m ->> 'entity_id')::uuid;
@@ -4590,19 +4851,31 @@ create policy claim_candidates_upd_dir on claim_candidates for update to authent
 
 -- @contract [CTR-04]
 create or replace function node2.escrow_gate_status(p_task uuid) returns text
-language sql stable security definer set search_path = pg_catalog, public as $$
+language sql stable security definer set search_path = '' as $$
   select case
     when t.milestone_template_key is null then 'NO_GATE'
-    when exists (select 1 from rework_orders r where r.task_id = t.id and r.state <> 'CLOSED') then 'GATE_FAILED'
-    when exists (select 1 from milestone_run_tasks m join task_checklist_runs r on r.id = m.run_id
+    when exists (select 1 from public.rework_orders r where r.task_id = t.id and r.state <> 'CLOSED') then 'GATE_FAILED'
+    when exists (select 1 from public.milestone_run_tasks m join public.task_checklist_runs r on r.id = m.run_id
                  where m.task_id = t.id and r.status = 'FAILED') then 'GATE_FAILED'
     when t.status in ('ACCEPTED','MILESTONE_CLEARED')
-         and exists (select 1 from milestone_run_tasks m where m.task_id = t.id)
-         and not exists (select 1 from milestone_run_tasks m join task_checklist_runs r on r.id = m.run_id
+         and exists (select 1 from public.milestone_run_tasks m where m.task_id = t.id)
+         and not exists (select 1 from public.milestone_run_tasks m join public.task_checklist_runs r on r.id = m.run_id
                          where m.task_id = t.id and r.status <> 'PASSED') then 'GATE_PASSED'
     else 'GATE_PENDING'
   end
-  from field_tasks t where t.id = p_task
+  from public.field_tasks t
+ where t.id = p_task
+   and (
+     (
+       auth.role() = 'service_role'
+       and pg_catalog.current_setting('role', true) is distinct from 'authenticated'
+       and session_user <> 'authenticated'
+     )
+     or (
+       auth_guard.session_is_live()
+       and t.organization_id = auth_guard.current_org_id()
+     )
+   )
 $$;
 
 -- ===== WORKER_VIEW  (Apr, EM, E, AE) =====
@@ -4703,7 +4976,7 @@ create or replace function public.rpc_v1_sync_field_mutations(p_envelope jsonb)
 returns jsonb
 language plpgsql
 security definer
-set search_path = pg_catalog, public, node2, auth_guard, extensions
+set search_path = ''
 as $$
 declare
   v_org     uuid := auth_guard.org_id();
@@ -4745,7 +5018,10 @@ begin
              order by (e.value ->> 'seq')::bigint
   loop
     v_cmid := (v_m ->> 'client_mutation_id')::uuid;
-    v_hash := encode(digest(convert_to(node2.canonical_json(v_m -> 'payload'), 'UTF8'), 'sha256'), 'hex');
+    v_hash := pg_catalog.encode(
+      extensions.digest(pg_catalog.convert_to(node2.canonical_json(v_m -> 'payload'), 'UTF8'), 'sha256'),
+      'hex'
+    );
     v_eff  := (v_m ->> 'created_at_device')::timestamptz + v_off_ms * interval '1 millisecond';
 
     -- 1) идемпотентность
@@ -4777,10 +5053,17 @@ begin
     -- 3) применение в собственной субтранзакции (partial success)
     if v_res is null then
       begin
-        perform set_config('node2.effective_at', v_eff::text, true);
+        perform pg_catalog.set_config('node2.effective_at', v_eff::text, true);
         v_res := node2.apply_mutation(v_org, v_emp, v_m, v_eff, v_cfg);   -- диспетчер по kind, см. §3.3
       exception when others then
-        v_res := jsonb_build_object('status', 'REJECTED', 'reject_code', node2.map_reject_code(sqlstate, sqlerrm));
+        if sqlstate in ('40001','40P01','55P03','42703','42883','42P01')
+           or pg_catalog.left(sqlstate, 2) in ('53','57','58','XX') then
+          raise;
+        end if;
+        v_res := pg_catalog.jsonb_build_object(
+          'status', 'REJECTED',
+          'reject_code', node2.map_reject_code(sqlstate, sqlerrm)
+        );
       end;
     end if;
 
@@ -4814,7 +5097,6 @@ end $$;
 
 revoke all on function public.rpc_v1_sync_field_mutations(jsonb) from public, anon;
 grant execute on function public.rpc_v1_sync_field_mutations(jsonb) to authenticated;
-alter function public.rpc_v1_sync_field_mutations(jsonb) owner to app_rpc;
 
 -- -----------------------------------------------------------------------------
 -- BLOCK 5: Node 3 Remaining Ledger & Payroll Tables (18 Tables, Views, RLS)
@@ -4899,9 +5181,10 @@ create table budget_transfers (                         -- CALIBRATION_GRANT и 
   check (to_pocket <> 'P2_MOTIVATION' or stage is not null)
 );
 
-create function fn_budget_balanced(p_budget uuid) returns boolean language sql stable as $$
-  select coalesce(sum(actual_cents),0) = (select revenue_cents from project_budgets where id = p_budget)
-  from budget_pockets where budget_id = p_budget;
+create function public.fn_budget_balanced(p_budget uuid) returns boolean
+language sql stable set search_path = '' as $$
+  select coalesce(sum(actual_cents),0) = (select revenue_cents from public.project_budgets where id = p_budget)
+  from public.budget_pockets where budget_id = p_budget;
 $$;
 
 -- @invariant [INV-05] — ежемесячные расчётные периоды (payroll_periods)
@@ -5003,19 +5286,32 @@ end $$;
 create trigger trg_ledger_no_update before update or delete on ledger_transactions
   for each row execute function trg_ledger_append_only();
 
-create or replace function fn_ledger_balance(p_org uuid, p_emp uuid, p_bucket ledger_bucket)
-returns bigint language sql stable security definer set search_path = pg_catalog, public, auth_guard as $$
+create or replace function public.fn_ledger_balance(p_org uuid, p_emp uuid, p_bucket public.ledger_bucket)
+returns bigint language sql stable security definer set search_path = '' as $$
   select coalesce(sum(amount_cents)::bigint, 0)
     from public.ledger_transactions
-   where auth_guard.session_is_live()
-     and organization_id = p_org
-     and p_org = auth_guard.org_id()
+   where organization_id = p_org
      and employee_id = p_emp
      and bucket = p_bucket
      and status = 'APPROVED'
      and (
-       auth_guard.has_perm('finance.payroll.read')
-       or (p_emp = auth.uid() and auth_guard.has_perm('finance.payroll.read_own'))
+       (
+         auth.role() = 'service_role'
+         and pg_catalog.current_setting('role', true) is distinct from 'authenticated'
+         and session_user <> 'authenticated'
+       )
+       or (
+         auth_guard.session_is_live()
+         and p_org = auth_guard.org_id()
+         and (
+           auth_guard.has_perm('finance.payroll.read')
+           or (
+             p_emp = auth.uid()
+             and auth_guard.has_perm('finance.payroll.read_own')
+             and auth_guard.field_session_mode() = 'BYOD_PERSONAL_PWA'
+           )
+         )
+       )
      );
 $$;
 
@@ -5199,10 +5495,11 @@ create trigger trg_node3_snapshots_immutable before update or delete on public.n
   for each row execute function public.fn_forbid_mutation();
 
 -- @invariant [INV-03]
-create function trg_payroll_locked_immutable() returns trigger language plpgsql as $$
-declare st payroll_status;
+create function public.trg_payroll_locked_immutable() returns trigger
+language plpgsql set search_path = '' as $$
+declare st public.payroll_status;
 begin
-  select status into st from payroll_runs
+  select status into st from public.payroll_runs
    where id = coalesce(new.payroll_run_id, old.payroll_run_id);
   if st in ('LOCKED','PAID') then
     raise exception 'HistoricalFreezeError: payroll run is %', st;
@@ -5329,26 +5626,33 @@ create view payslip_self with (security_invoker = false, security_barrier = true
          e.held_excess_cents as stage_bonus_waiting_signoff_cents,            -- Бонус за объём — ждёт приёмки этапа (HELD)
          (e.gross_before_debt_cents - e.base_worked_cents) as approved_bonus_to_pay_cents, -- Одобренный бонус к выплате (AVAILABLE)
          (e.rework_deduct_cents + e.debt_recovery_cents) as rework_cost_deducted_from_bonus_cents, -- Стоимость переделки по акту (из бонуса)
-         abs(fn_ledger_balance(e.organization_id, e.employee_id, 'DEBT')) as rework_balance_carried_max_50pct_cents,
+         coalesce((
+           select abs(sum(lt.amount_cents))::bigint
+             from public.ledger_transactions lt
+            where lt.organization_id = e.organization_id
+              and lt.employee_id = e.employee_id
+              and lt.bucket = 'DEBT'
+              and lt.status = 'APPROVED'
+         ), 0::bigint) as rework_balance_carried_max_50pct_cents,
          e.payable_cents
-    from payroll_entries e join payroll_runs r on r.id = e.payroll_run_id
+    from public.payroll_entries e join public.payroll_runs r on r.id = e.payroll_run_id
    where auth_guard.session_is_live()
      and e.organization_id = auth_guard.org_id()
      and e.employee_id = auth.uid()
      and auth_guard.has_perm('finance.payroll.read_own')
      and r.status in ('LOCKED','PAID')
-     and coalesce(auth.jwt() ->> 'field_session_mode', 'BYOD_PERSONAL_PWA') = 'BYOD_PERSONAL_PWA';
+     and auth_guard.field_session_mode() = 'BYOD_PERSONAL_PWA';
 
 create view rework_advisor_ranks with (security_invoker = false, security_barrier = true) as   -- SUPERVISOR / EE: без денег
   select rework_id, candidate_employee_id, queue, rank, w_rework_minutes_tenths, flags, selectable
-    from rework_advisor_scores
+    from public.rework_advisor_scores
    where auth_guard.session_is_live()
      and organization_id = auth_guard.org_id()
      and (auth_guard.has_perm('qa.read') or auth_guard.has_perm('qa.milestone.write'));
 
 create or replace function public.fn_rework_economics(p_rework_id uuid)
 returns setof public.rework_advisor_scores
-language sql stable security definer set search_path = pg_catalog, public, auth_guard as $$
+language sql stable security definer set search_path = '' as $$
   select s.*
     from public.rework_advisor_scores s
    where auth_guard.session_is_live()
@@ -5936,7 +6240,7 @@ end $$;
 
 -- @invariant [INV-06]  Подтверждение человеком: reason в append-only аудите
 create or replace function public.n4_audit_status_change() returns trigger language plpgsql security definer
-set search_path = public, pg_temp as $$
+set search_path = '' as $$
 declare v_reason text := nullif(btrim(current_setting('app.transition_reason', true)), '');
 begin
   if new.status::text is distinct from old.status::text then
@@ -6253,47 +6557,126 @@ create policy node4_audit_log_select on public.node4_audit_log for select to aut
 create or replace function public.rpc_n4_register_snapshot(
   p_contract text, p_direction public.n4_snapshot_direction, p_schema_version integer, p_rules_version uuid,
   p_project uuid, p_period text, p_source_id uuid, p_source_hash text, p_supersedes uuid, p_payload jsonb, p_payload_hash text)
-returns uuid language plpgsql security definer set search_path = public, pg_temp as $$
-declare v_id uuid; v_org uuid := auth_guard.org_id();
+returns uuid language plpgsql security definer set search_path = '' as $$
+declare
+  v_id uuid;
+  v_org uuid := auth_guard.org_id();
+  v_existing_id uuid;
+  v_existing_hash text;
+  v_nil constant uuid := '00000000-0000-0000-0000-000000000000'::uuid;
 begin
-  if not auth_guard.session_is_live() then raise exception 'SessionRevoked' using errcode = '42501'; end if;
+  if not auth_guard.session_is_live() or v_org is null then
+    raise exception 'SessionRevoked' using errcode = '42501';
+  end if;
   if not ((p_contract = 'CTR-06' and p_direction = 'OUTBOUND' and auth_guard.has_perm('procurement.write'))
        or (p_contract = 'CTR-06' and p_direction = 'INBOUND' and auth_guard.has_perm('finance.payroll.read') and auth_guard.has_perm('finance.cybooks.write'))
        or (p_contract in ('CTR-03','CTR-04','CTR-05') and auth_guard.has_perm('finance.ar.write'))) then
     raise exception 'PermissionDenied: register % %', p_contract, p_direction using errcode = '42501';
   end if;
+  if not exists (
+    select 1 from public.rules_versions rv
+     where rv.id = p_rules_version and rv.organization_id = v_org
+  ) then
+    raise exception 'CrossTenantRulesForbidden: rules_version % not in organization', p_rules_version
+      using errcode = '42501';
+  end if;
+  if p_project is not null and not exists (
+    select 1 from public.projects p
+     where p.id = p_project and p.organization_id = v_org
+  ) then
+    raise exception 'CrossTenantProjectForbidden: project % not in organization', p_project
+      using errcode = '42501';
+  end if;
+  if p_supersedes is not null and not exists (
+    select 1 from public.node4_snapshots s
+     where s.id = p_supersedes and s.organization_id = v_org
+  ) then
+    raise exception 'CrossTenantSnapshotForbidden: supersedes snapshot % not in organization', p_supersedes
+      using errcode = '42501';
+  end if;
+
+  select s.id, s.payload_hash
+    into v_existing_id, v_existing_hash
+    from public.node4_snapshots s
+   where s.organization_id = v_org
+     and s.contract_id = p_contract
+     and s.direction = p_direction
+     and coalesce(s.project_id, v_nil) = coalesce(p_project, v_nil)
+     and coalesce(s.period_key, '') = coalesce(p_period, '')
+   order by s.created_at desc, s.id desc
+   limit 1;
+
+  if v_existing_id is not null then
+    if v_existing_hash = p_payload_hash then
+      return v_existing_id;
+    elsif p_supersedes is distinct from v_existing_id then
+      raise exception 'SnapshotHashCollision: natural key (% / % / % / %) already registered with a different payload_hash',
+        p_contract, p_direction, coalesce(p_project::text, '-'), coalesce(p_period, '-')
+        using errcode = 'P0001';
+    end if;
+  end if;
+
   insert into public.node4_snapshots (organization_id, contract_id, direction, snapshot_schema_version, rules_version_id, project_id,
                                       period_key, source_snapshot_id, source_payload_hash, supersedes_snapshot_id, payload_hash, payload)
   values (v_org, p_contract, p_direction, p_schema_version, p_rules_version, p_project, p_period, p_source_id, p_source_hash,
           p_supersedes, p_payload_hash, p_payload)
-  on conflict do nothing returning id into v_id;
+  on conflict (
+    organization_id,
+    contract_id,
+    direction,
+    coalesce(project_id, '00000000-0000-0000-0000-000000000000'::uuid),
+    coalesce(period_key, ''),
+    payload_hash
+  ) do nothing
+  returning id into v_id;
+
   if v_id is null then
     select id into v_id from public.node4_snapshots
      where organization_id = v_org and contract_id = p_contract and direction = p_direction and payload_hash = p_payload_hash
-       and coalesce(project_id, '00000000-0000-0000-0000-000000000000'::uuid) = coalesce(p_project, '00000000-0000-0000-0000-000000000000'::uuid)
+       and coalesce(project_id, v_nil) = coalesce(p_project, v_nil)
        and coalesce(period_key, '') = coalesce(p_period, '');
+  end if;
+  if v_id is null then
+    raise exception 'SnapshotRegistrationFailed: unable to persist node4_snapshots' using errcode = 'P0001';
   end if;
   return v_id;
 end $$;
 
 -- Закрытие периода закупок: ALLOCATED -> POSTED после регистрации исходящего слепка CTR-06
 create or replace function public.rpc_n4_post_purchase_period(p_period_key text, p_snapshot_id uuid) returns integer
-language plpgsql set search_path = public, pg_temp as $$
-declare v_n integer;
+language plpgsql set search_path = '' as $$
+declare
+  v_n integer;
+  v_org uuid := auth_guard.org_id();
 begin
-  if not exists (select 1 from public.node4_snapshots s where s.id = p_snapshot_id and s.contract_id = 'CTR-06'
-                  and s.direction = 'OUTBOUND' and s.period_key = p_period_key) then
+  if not auth_guard.session_is_live() or v_org is null then
+    raise exception 'SessionRevoked' using errcode = '42501';
+  end if;
+  if not auth_guard.has_perm('procurement.write') then
+    raise exception 'PermissionDenied: procurement.write required' using errcode = '42501';
+  end if;
+  if not exists (
+    select 1 from public.node4_snapshots s
+     where s.id = p_snapshot_id
+       and s.organization_id = v_org
+       and s.contract_id = 'CTR-06'
+       and s.direction = 'OUTBOUND'
+       and s.period_key = p_period_key
+  ) then
     raise exception 'PostingError: outbound CTR-06 snapshot for % not found', p_period_key using errcode = 'P0001';
   end if;
-  update public.purchase_invoices set status = 'POSTED', posted_snapshot_id = p_snapshot_id
-   where period_key = p_period_key and status = 'ALLOCATED';
+  update public.purchase_invoices
+     set status = 'POSTED', posted_snapshot_id = p_snapshot_id
+   where organization_id = v_org
+     and period_key = p_period_key
+     and status = 'ALLOCATED';
   get diagnostics v_n = row_count;
   return v_n;
 end $$;
 
 -- Выпуск счёта: проверки НДС, порядок вех, сквозная нумерация, заморозка данных клиента
 create or replace function public.rpc_n4_issue_sales_invoice(p_invoice_id uuid, p_reason text default null) returns text
-language plpgsql set search_path = public, pg_temp as $$
+language plpgsql set search_path = '' as $$
 declare inv public.sales_invoices; cust public.customers; ms public.billing_milestones;
         v_net bigint; v_vat bigint; v_rc boolean; v_red boolean; v_year integer; v_no bigint; v_num text;
 begin
@@ -6369,6 +6752,8 @@ select 'INPUT'::text, p.organization_id, p.period_key, coalesce(l.vat_code::text
 -- -----------------------------------------------------------------------------
 alter table public.attendance_shifts
   add constraint attendance_shifts_project_fk foreign key (project_id) references public.projects(id);
+create trigger trg_00_attendance_shifts_tenant_fk before insert or update on public.attendance_shifts
+  for each row execute function auth_guard.enforce_same_tenant_fk('project_id', 'projects');
 
 -- Statement-level append-only freeze guards so UPDATE/DELETE under authenticated always raises HistoricalFreezeError
 do $$
@@ -6389,81 +6774,186 @@ begin
   end loop;
 end $$;
 
--- Grant app_rpc full operational privileges on internal schemas/tables so SECURITY DEFINER RPCs & owner views work without superuser
-grant usage on schema public, auth_guard, hr, engineering_view, client_view, node2, extensions to app_rpc;
-grant select, insert, update, delete on all tables in schema public to app_rpc;
-grant execute on all functions in schema public, auth_guard, hr, node2, extensions to app_rpc;
-
-do $$ begin
-  if to_regnamespace('auth') is not null then
-    execute 'grant usage on schema auth to authenticated, service_role, app_rpc';
-    execute 'grant execute on all functions in schema auth to authenticated, service_role, app_rpc';
+-- Dynamic SECURITY DEFINER / owner-barrier view role assignment compatible with hosted Supabase (RT-S1-011)
+do $$
+declare
+  v_definer_owner text;
+  rec record;
+begin
+  if exists (select 1 from pg_catalog.pg_roles where rolname = 'app_rpc' and rolbypassrls)
+     and (
+       (select r.rolsuper from pg_catalog.pg_roles r where r.rolname = current_user)
+       or pg_catalog.pg_has_role(current_user, 'app_rpc', 'SET')
+     ) then
+    v_definer_owner := 'app_rpc';
+  elsif exists (select 1 from pg_catalog.pg_roles where rolname = current_user and rolbypassrls) then
+    v_definer_owner := current_user;
+  else
+    raise exception 'DefinerOwnerMissingBypassRls: neither app_rpc nor current_user (%) holds BYPASSRLS',
+      current_user using errcode = '42501';
   end if;
+
+  execute pg_catalog.format(
+    'grant usage on schema public, auth_guard, hr, engineering_view, client_view, node2, extensions to %I',
+    v_definer_owner
+  );
+  execute pg_catalog.format(
+    'grant select, insert, update, delete on all tables in schema public to %I',
+    v_definer_owner
+  );
+  execute pg_catalog.format(
+    'grant select on all tables in schema engineering_view, client_view to %I',
+    v_definer_owner
+  );
+  execute pg_catalog.format(
+    'grant execute on all functions in schema public, auth_guard, hr, node2, extensions to %I',
+    v_definer_owner
+  );
+
+  if pg_catalog.to_regnamespace('auth') is not null then
+    execute pg_catalog.format('grant usage on schema auth to %I', v_definer_owner);
+    execute pg_catalog.format('grant execute on all functions in schema auth to %I', v_definer_owner);
+    if exists (select 1 from pg_catalog.pg_roles where rolname = 'authenticated') then
+      execute 'grant usage on schema auth to authenticated';
+      execute 'grant execute on all functions in schema auth to authenticated';
+    end if;
+    if exists (select 1 from pg_catalog.pg_roles where rolname = 'service_role') then
+      execute 'grant usage on schema auth to service_role';
+      execute 'grant execute on all functions in schema auth to service_role';
+    end if;
+  end if;
+
+  for rec in
+    select p.oid::pg_catalog.regprocedure as sig
+      from pg_catalog.pg_proc p
+      join pg_catalog.pg_namespace n on n.oid = p.pronamespace
+     where p.prosecdef
+       and n.nspname in ('public', 'auth_guard', 'hr', 'node2')
+  loop
+    execute pg_catalog.format('alter function %s owner to %I', rec.sig, v_definer_owner);
+  end loop;
+
+  foreach v_definer_owner in array array[v_definer_owner] loop
+    execute pg_catalog.format('alter view public.v_workforce_snapshot_engineering owner to %I', v_definer_owner);
+    execute pg_catalog.format('alter view public.payslip_self owner to %I', v_definer_owner);
+    execute pg_catalog.format('alter view public.rework_advisor_ranks owner to %I', v_definer_owner);
+  end loop;
 end $$;
 
--- Assign SECURITY DEFINER RPCs, auth_guard.*, hr.*, node2.* and owner-barrier views to app_rpc (BYPASSRLS)
-alter function auth_guard.session_is_live() owner to app_rpc;
-alter function auth_guard.current_org_id() owner to app_rpc;
-alter function auth_guard.org_id() owner to app_rpc;
-alter function auth_guard.is_on_shift(uuid, timestamptz) owner to app_rpc;
-alter function auth_guard.my_role() owner to app_rpc;
-alter function auth_guard.has_perm(text) owner to app_rpc;
+-- Role Privilege Lockdown: views strictly read-only, PUBLIC/anon/authenticated function ACL whitelisted (RT-S1-002 / RT-S1-003)
+do $$
+declare
+  rec record;
+  v_has_anon boolean := exists (select 1 from pg_catalog.pg_roles where rolname = 'anon');
+  v_has_auth boolean := exists (select 1 from pg_catalog.pg_roles where rolname = 'authenticated');
+  v_has_svc  boolean := exists (select 1 from pg_catalog.pg_roles where rolname = 'service_role');
+begin
+  execute 'alter default privileges in schema public, auth_guard, hr, engineering_view, client_view, node2, extensions revoke all on tables from public';
+  execute 'alter default privileges in schema public, auth_guard, hr, engineering_view, client_view, node2, extensions revoke all on functions from public';
+  execute 'revoke all on all functions in schema public, auth_guard, hr, node2, extensions from public';
 
-alter function hr.check_stage_admission(uuid, public.installation_stage, uuid, public.norm_maturity_status) owner to app_rpc;
-alter function hr.record_stage_admission_override(uuid, public.installation_stage, uuid, text) owner to app_rpc;
-alter function hr.revoke_access(uuid, text, boolean, boolean) owner to app_rpc;
-alter function hr.reinstate_employee(uuid, text) owner to app_rpc;
-alter function hr.change_role(uuid, public.employee_role, public.grade_change_kind, text, uuid) owner to app_rpc;
-alter function hr.insert_workforce_snapshot(uuid, uuid, public.snapshot_trigger, jsonb, text) owner to app_rpc;
-alter function hr.seed_org_defaults(uuid, uuid) owner to app_rpc;
-alter function hr.employees_guard() owner to app_rpc;
-alter function hr.employees_grade_history() owner to app_rpc;
-alter function hr.audit_row() owner to app_rpc;
-alter function hr.comp_profile_guard() owner to app_rpc;
-alter function hr.escalation_guard() owner to app_rpc;
-alter function hr.pip_guard() owner to app_rpc;
-alter function hr.asset_assignment_sync() owner to app_rpc;
-alter function hr.calibration_apply() owner to app_rpc;
-alter function hr.calibration_after() owner to app_rpc;
-
-alter function node2.row_ok(uuid, text) owner to app_rpc;
-alter function node2.is_assigned(uuid) owner to app_rpc;
-alter function node2.is_on_project(uuid) owner to app_rpc;
-alter function node2.norms_masked(uuid) owner to app_rpc;
-alter function node2.milestone_run_visible(uuid) owner to app_rpc;
-alter function node2.escrow_gate_status(uuid) owner to app_rpc;
-alter function node2.strip_conductors_for_task(uuid, text) owner to app_rpc;
-alter function public.rpc_v1_sync_field_mutations(jsonb) owner to app_rpc;
-
-alter function public.rpc_n1_apply_line_override_and_optional_master(uuid, text, bigint, integer, bigint, boolean, boolean, text) owner to app_rpc;
-alter function public.rpc_n1_promote_manual_line_to_catalog(text, text, public.cost_class, public.installation_stage, public.catalog_uom, bigint, bigint, integer, boolean, text, text, uuid, text) owner to app_rpc;
-alter function public.fn_ledger_balance(uuid, uuid, public.ledger_bucket) owner to app_rpc;
-alter function public.fn_rework_economics(uuid) owner to app_rpc;
-alter function public.n4_audit_status_change() owner to app_rpc;
-alter function public.rpc_n4_register_snapshot(text, public.n4_snapshot_direction, integer, uuid, uuid, text, uuid, text, uuid, jsonb, text) owner to app_rpc;
-
-alter view public.v_workforce_snapshot_engineering owner to app_rpc;
-alter view public.payslip_self owner to app_rpc;
-alter view public.rework_advisor_ranks owner to app_rpc;
-
--- Role Privilege Lockdown (RLS + FORCE ROW LEVEL SECURITY governs per-row/per-role access)
-do $$ begin
-  if exists (select 1 from pg_roles where rolname = 'anon') then
+  if v_has_anon then
+    execute 'alter default privileges in schema public, auth_guard, hr, engineering_view, client_view, node2, extensions revoke all on tables from anon';
+    execute 'alter default privileges in schema public, auth_guard, hr, engineering_view, client_view, node2, extensions revoke all on functions from anon';
     execute 'revoke all on all tables in schema public, engineering_view, client_view from anon';
-    execute 'revoke all on all functions in schema public, auth_guard, hr, node2 from anon';
+    execute 'revoke all on all functions in schema public, auth_guard, hr, node2, extensions from anon';
   end if;
-  if exists (select 1 from pg_roles where rolname = 'authenticated') then
+
+  if v_has_auth then
+    execute 'alter default privileges in schema public, auth_guard, hr, engineering_view, client_view, node2, extensions revoke all on tables from authenticated';
+    execute 'alter default privileges in schema public, auth_guard, hr, engineering_view, client_view, node2, extensions revoke all on functions from authenticated';
+    execute 'revoke all on all functions in schema public, auth_guard, hr, node2, extensions from authenticated';
     execute 'grant usage on schema public, auth_guard, hr, engineering_view, client_view, node2, extensions to authenticated';
-    execute 'grant select, insert, update, delete on all tables in schema public to authenticated';
-    execute 'grant select on all tables in schema engineering_view, client_view to authenticated';
-    execute 'grant execute on all functions in schema public, auth_guard, hr, node2, extensions to authenticated';
-    execute 'revoke execute on function hr.seed_org_defaults(uuid, uuid), hr.insert_workforce_snapshot(uuid, uuid, public.snapshot_trigger, jsonb, text) from authenticated';
-    -- Strict [INV-04] lockdown: direct access to rework_advisor_scores is revoked; roles use rework_advisor_ranks or fn_rework_economics
-    execute 'revoke all on public.rework_advisor_scores from authenticated';
   end if;
-  if exists (select 1 from pg_roles where rolname = 'service_role') then
+
+  -- Base tables (relkind = 'r'): grant DML only to authenticated (excluding rework_advisor_scores [INV-04])
+  for rec in
+    select c.relname
+      from pg_catalog.pg_class c
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+     where n.nspname = 'public' and c.relkind = 'r'
+  loop
+    execute pg_catalog.format('revoke all on table public.%I from public', rec.relname);
+    if v_has_anon then
+      execute pg_catalog.format('revoke all on table public.%I from anon', rec.relname);
+    end if;
+    if v_has_auth then
+      execute pg_catalog.format('revoke all on table public.%I from authenticated', rec.relname);
+      if rec.relname <> 'rework_advisor_scores' then
+        execute pg_catalog.format(
+          'grant select, insert, update, delete on table public.%I to authenticated',
+          rec.relname
+        );
+      end if;
+    end if;
+  end loop;
+
+  -- Views (relkind = 'v'): revoke all DML/TRUNCATE from PUBLIC, anon, authenticated; grant SELECT only to authenticated
+  for rec in
+    select n.nspname, c.relname
+      from pg_catalog.pg_class c
+      join pg_catalog.pg_namespace n on n.oid = c.relnamespace
+     where n.nspname in ('public', 'engineering_view', 'client_view')
+       and c.relkind = 'v'
+  loop
+    execute pg_catalog.format(
+      'revoke insert, update, delete, truncate on table %I.%I from public',
+      rec.nspname, rec.relname
+    );
+    execute pg_catalog.format('revoke all on table %I.%I from public', rec.nspname, rec.relname);
+    if v_has_anon then
+      execute pg_catalog.format('revoke all on table %I.%I from anon', rec.nspname, rec.relname);
+    end if;
+    if v_has_auth then
+      execute pg_catalog.format('revoke all on table %I.%I from authenticated', rec.nspname, rec.relname);
+      execute pg_catalog.format('grant select on table %I.%I to authenticated', rec.nspname, rec.relname);
+    end if;
+  end loop;
+
+  -- Strict EXECUTE whitelist for authenticated (internal helpers remain owner / service_role only)
+  if v_has_auth then
+    execute 'grant execute on function
+      public.gen_uuid_v7(),
+      public.fn_alerts_have_blocking(jsonb),
+      public.fn_backboxes_valid(jsonb),
+      public.fn_budget_balanced(uuid),
+      public.n4_round_div_half_away(bigint, bigint),
+      public.n4_transition_allowed(text, text, text),
+      auth_guard.session_is_live(),
+      auth_guard.field_session_mode(),
+      auth_guard.current_org_id(),
+      auth_guard.org_id(),
+      auth_guard.is_on_shift(uuid, timestamptz),
+      auth_guard.my_role(),
+      auth_guard.has_perm(text),
+      hr.today(),
+      hr.strip_comp(jsonb),
+      hr.employer_burden_bps(uuid),
+      hr.instrument_is_selectable(uuid, date),
+      hr.check_stage_admission(uuid, public.installation_stage, uuid, public.norm_maturity_status),
+      hr.record_stage_admission_override(uuid, public.installation_stage, uuid, text),
+      hr.revoke_access(uuid, text, boolean, boolean),
+      hr.change_role(uuid, public.employee_role, public.grade_change_kind, text, uuid),
+      hr.reinstate_employee(uuid, text),
+      node2.row_ok(uuid, text),
+      node2.is_assigned(uuid),
+      node2.is_on_project(uuid),
+      node2.norms_masked(uuid),
+      node2.milestone_run_visible(uuid),
+      node2.escrow_gate_status(uuid),
+      public.rpc_n1_apply_line_override_and_optional_master(uuid, text, bigint, integer, bigint, boolean, boolean, text),
+      public.rpc_n1_promote_manual_line_to_catalog(text, text, public.cost_class, public.installation_stage, public.catalog_uom, bigint, bigint, integer, boolean, text, text, uuid, text),
+      public.rpc_v1_sync_field_mutations(jsonb),
+      public.fn_rework_economics(uuid),
+      public.rpc_n4_register_snapshot(text, public.n4_snapshot_direction, integer, uuid, uuid, text, uuid, text, uuid, jsonb, text),
+      public.rpc_n4_post_purchase_period(text, uuid),
+      public.rpc_n4_issue_sales_invoice(uuid, text)
+    to authenticated';
+  end if;
+
+  if v_has_svc then
     execute 'grant usage on schema public, auth_guard, hr, engineering_view, client_view, node2, extensions to service_role';
-    execute 'grant all privileges on all tables in schema public to service_role';
+    execute 'grant all privileges on all tables in schema public, engineering_view, client_view to service_role';
     execute 'grant execute on all functions in schema public, auth_guard, hr, node2, extensions to service_role';
   end if;
 end $$;

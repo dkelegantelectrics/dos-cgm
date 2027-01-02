@@ -61,3 +61,10 @@ grant usage on schema auth, extensions to anon, authenticated, service_role, app
 grant select on auth.users to service_role, app_rpc;
 grant execute on function auth.jwt(), auth.uid(), auth.role() to anon, authenticated, service_role, app_rpc;
 grant execute on function extensions.digest(bytea, text) to anon, authenticated, service_role, app_rpc;
+
+-- Emulate hosted Supabase default privileges on public schema so 0001 must explicitly revoke & lockdown ACLs (RT-S1-003 / RT-S1-033)
+do $$ begin
+  execute format('grant temporary on database %I to authenticated', current_database());
+end $$;
+alter default privileges in schema public grant all on tables to anon, authenticated;
+alter default privileges in schema public grant all on functions to anon, authenticated;

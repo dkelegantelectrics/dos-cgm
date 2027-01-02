@@ -624,3 +624,337 @@ insert into public.sales_invoice_lines (
   5700,
   '4100-ENG-FEE'
 );
+
+-- =============================================================================
+-- RT-S1-033 Non-Vacuous Financial Coverage: Seed all 13 remaining *_cents tables
+-- =============================================================================
+
+insert into public.budget_line_allocations (
+  id, organization_id, budget_id, line_id, cost_class, stage, client_price_cents,
+  norm_minutes_tenths, norm_value_cents,
+  p0_cents, p1_cents, p2_cents, p3_cents, p4_cents, p5_cents, p6_cents, p7_cents,
+  client_supplied
+) values (
+  '01941f00-0000-7000-8000-000000000803',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000801',
+  '01941f00-0000-7000-8000-000000000651',
+  'MATERIAL_SUPPLY',
+  'STAGE_1_BOXES',
+  180,
+  0,
+  0,
+  110, 0, 0, 0, 0, 0, 28, 42,
+  false
+);
+
+insert into public.budget_transfers (
+  id, organization_id, budget_id, from_pocket, to_pocket, stage, amount_cents,
+  grant_norm_minutes_tenths, task_id, status, reason, decided_by, decided_at
+) values (
+  '01941f00-0000-7000-8000-000000000804',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000801',
+  'P3_BUFFER_AWP',
+  'P2_MOTIVATION',
+  'STAGE_1_BOXES',
+  1500,
+  45,
+  '01941f00-0000-7000-8000-000000000721',
+  'APPROVED',
+  'Stone wall chasing calibration grant',
+  '01941f00-0000-7000-8000-000000000101',
+  now()
+);
+
+insert into public.payroll_entry_tasks (
+  id, organization_id, payroll_entry_id, task_id, project_id, stage,
+  task_origin_kind, norm_maturity_status, accepted_norm_minutes_tenths,
+  split_bps, conditions_bps, piece_cents, prior_base_topup_offset_cents,
+  excess_share_cents, held_cents
+) values (
+  '01941f00-0000-7000-8000-000000000816',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000811',
+  '01941f00-0000-7000-8000-000000000721',
+  '01941f00-0000-7000-8000-000000000601',
+  'STAGE_1_BOXES',
+  'BASE_CONTRACT',
+  'LIVE_VALIDATED',
+  150,
+  10000,
+  10000,
+  240000,
+  0,
+  40000,
+  10000
+);
+
+insert into public.rework_cost_entries (
+  id, organization_id, project_id, rework_id, cause, queue,
+  fault_employee_id, assignee_employee_id, w_rework_minutes_tenths, conditions_bps,
+  c_rework_cents, deducted_cents, debt_opened_cents, status, reason
+) values (
+  '01941f00-0000-7000-8000-000000000817',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000601',
+  '01941f00-0000-7000-8000-000000000899',
+  'SELF_DEFECT',
+  'SELF_REWORK',
+  '01941f00-0000-7000-8000-000000000107',
+  '01941f00-0000-7000-8000-000000000107',
+  120,
+  10000,
+  4000,
+  4000,
+  0,
+  'APPROVED',
+  'Verified self-defect box alignment rework'
+);
+
+insert into public.itr_time_entries (
+  id, organization_id, employee_id, itr_role, work_date, minutes,
+  artifact_type, artifact_ref, project_id, cost_target, hourly_rate_cents,
+  pay_cents, period_key, status
+) values (
+  '01941f00-0000-7000-8000-000000000818',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000105',
+  'EE',
+  '2026-11-10',
+  120,
+  'project_id',
+  '01941f00-0000-7000-8000-000000000601',
+  '01941f00-0000-7000-8000-000000000601',
+  'P5_ENG_SUPERVISION',
+  2500,
+  5000,
+  '2026-11',
+  'APPROVED'
+);
+
+insert into public.itr_quality_bonuses (
+  id, organization_id, employee_id, period_key, itr_pay_cents,
+  coefficient_bps, target_bps, bonus_cents, metrics, escaped_qa_defects,
+  status, decided_by, decided_at, reason
+) values (
+  '01941f00-0000-7000-8000-000000000819',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000105',
+  '2026-11',
+  5000,
+  8000,
+  2000,
+  800,
+  '{"sla_bps":9500}'::jsonb,
+  0,
+  'APPROVED',
+  '01941f00-0000-7000-8000-000000000101',
+  now(),
+  'Monthly EE engineering quality KPI verified'
+);
+
+insert into public.eop_bonus_runs (
+  id, organization_id, budget_id, payroll_run_id, eop_settlement_status,
+  actual_direct_labor_cents, planned_bwp_motivation_cents, buffer_remaining_cents,
+  crew_share_bps, pool_cents, wages_cents, burden_cents, condition_met,
+  status, decided_by, decided_at, reason
+) values (
+  '01941f00-0000-7000-8000-000000000820',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000801',
+  '01941f00-0000-7000-8000-000000000810',
+  'PENDING_MONTH_CLOSE',
+  150000,
+  180000,
+  30000,
+  5000,
+  15000,
+  11500,
+  3500,
+  true,
+  'PENDING_APPROVAL',
+  null,
+  null,
+  'Preliminary EoP calculation awaiting settlement'
+);
+
+-- Separate APPROVED purchase invoice & line for non-vacuous allocations / baselines / drift alerts
+insert into public.purchase_invoices (
+  id, organization_id, supplier_id, invoice_kind, status, ingestion_source,
+  supplier_invoice_no, invoice_date, period_key, rules_version_id,
+  net_cents, vat_cents, gross_cents, approved_by, approved_at, approval_note, created_by
+) values (
+  '01941f00-0000-7000-8000-000000000912',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000902',
+  'INVOICE',
+  'INGESTED',
+  'SPARKRECEIPT_CSV',
+  'KAF-2026-1002',
+  '2026-11-16',
+  '2026-11',
+  '01941f00-0000-7000-8000-000000000301',
+  12000,
+  2280,
+  14280,
+  null,
+  null,
+  null,
+  '01941f00-0000-7000-8000-000000000102'
+);
+
+insert into public.purchase_invoice_lines (
+  id, organization_id, purchase_invoice_id, line_no, sku_code, description,
+  quantity_milli, net_cents, vat_code, vat_bps, vat_cents
+) values (
+  '01941f00-0000-7000-8000-000000000913',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000912',
+  1,
+  'EXT_RING_10MM',
+  'Modular Backbox Extension Ring 10mm (Batch 2)',
+  100000,
+  12000,
+  'STANDARD_CY_19',
+  1900,
+  2280
+);
+
+select set_config('app.transition_reason', 'Seed approved supplier invoice for baseline & allocation coverage', false);
+update public.purchase_invoices
+   set status = 'PENDING_APPROVAL'
+ where id = '01941f00-0000-7000-8000-000000000912';
+update public.purchase_invoices
+   set status = 'APPROVED',
+       approved_by = '01941f00-0000-7000-8000-000000000102',
+       approved_at = now(),
+       approval_note = 'Seed approved supplier invoice'
+ where id = '01941f00-0000-7000-8000-000000000912';
+select set_config('app.transition_reason', '', false);
+
+insert into public.purchase_allocations (
+  id, organization_id, purchase_invoice_id, purchase_invoice_line_id, split_no,
+  alloc_kind, project_id, is_roughin_basket, amount_cents, share_bps, created_by
+) values (
+  '01941f00-0000-7000-8000-000000000914',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000912',
+  '01941f00-0000-7000-8000-000000000913',
+  1,
+  'PROJECT_MATERIAL',
+  '01941f00-0000-7000-8000-000000000601',
+  true,
+  12000,
+  10000,
+  '01941f00-0000-7000-8000-000000000102'
+);
+
+insert into public.supplier_price_baselines (
+  id, organization_id, supplier_id, sku_code, baseline_unit_cost_cents,
+  source, source_line_id, set_by
+) values (
+  '01941f00-0000-7000-8000-000000000915',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000902',
+  'EXT_RING_10MM',
+  100,
+  'DIRECTOR_SET',
+  '01941f00-0000-7000-8000-000000000913',
+  '01941f00-0000-7000-8000-000000000101'
+);
+
+insert into public.price_drift_alerts (
+  id, organization_id, purchase_invoice_line_id, supplier_id, sku_code,
+  baseline_id, baseline_unit_cost_cents, observed_net_cents, observed_quantity_milli,
+  price_drift_bps, threshold_bps, rules_version_id, status
+) values (
+  '01941f00-0000-7000-8000-000000000916',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000913',
+  '01941f00-0000-7000-8000-000000000902',
+  'EXT_RING_10MM',
+  '01941f00-0000-7000-8000-000000000915',
+  100,
+  12000,
+  100000,
+  2000,
+  500,
+  '01941f00-0000-7000-8000-000000000301',
+  'OPEN'
+);
+
+insert into public.roughin_basket_benchmarks (
+  id, organization_id, project_id, actual_sparkreceipt_roughin_cents,
+  graph_expected_roughin_cents, threshold_bps, rules_version_id,
+  drift_alert_active, severity, status
+) values (
+  '01941f00-0000-7000-8000-000000000917',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000601',
+  95000,
+  100000,
+  1500,
+  '01941f00-0000-7000-8000-000000000301',
+  false,
+  'SILENT_LEDGER_TAG',
+  'OPEN'
+);
+
+-- Prior-fiscal-year issued sales invoice (2025) so 2026 counter stays DK-2026-0001 in suite 03
+insert into public.sales_invoices (
+  id, organization_id, kind, status, invoice_number, customer_id, customer_snapshot,
+  project_id, project_code, rules_version_id, invoice_date, due_date, payment_terms,
+  net_cents, vat_cents, gross_cents, issued_at, issued_by, created_by
+) values (
+  '01941f00-0000-7000-8000-000000000922',
+  '01941f00-0000-7000-8000-000000000001',
+  'ESTIMATION_FEE',
+  'ISSUED',
+  'DK-2025-0001',
+  '01941f00-0000-7000-8000-000000000901',
+  '{"display_name":"Georgiou Developments Ltd","vat_id":"CY10293847L"}'::jsonb,
+  '01941f00-0000-7000-8000-000000000601',
+  'PRJ-LIM-CLASSIC',
+  '01941f00-0000-7000-8000-000000000301',
+  '2025-12-15',
+  '2025-12-30',
+  'NET_15',
+  10000,
+  1900,
+  11900,
+  '2025-12-15T10:00:00Z',
+  '01941f00-0000-7000-8000-000000000102',
+  '01941f00-0000-7000-8000-000000000102'
+);
+
+insert into public.sales_invoice_payments (
+  id, organization_id, invoice_id, amount_cents, paid_on, method, bank_reference, recorded_by
+) values (
+  '01941f00-0000-7000-8000-000000000923',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000922',
+  5000,
+  '2025-12-20',
+  'BANK_TRANSFER',
+  'BOC-SEPA-20251220',
+  '01941f00-0000-7000-8000-000000000102'
+);
+
+insert into public.accounting_export_batches (
+  id, organization_id, format, status, period_key, rules_version_id,
+  row_count, doc_count, total_net_cents, total_vat_cents, total_gross_cents, created_by
+) values (
+  '01941f00-0000-7000-8000-000000000924',
+  '01941f00-0000-7000-8000-000000000001',
+  'CYBOOKS_INVOICE_CSV',
+  'DRAFT',
+  '2026-11',
+  '01941f00-0000-7000-8000-000000000301',
+  0,
+  0,
+  30000,
+  5700,
+  35700,
+  '01941f00-0000-7000-8000-000000000102'
+);

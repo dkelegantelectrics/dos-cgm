@@ -108,8 +108,31 @@ export const USERS = {
   }),
 } as const;
 
+function serializeClaimsToJwt(claims: Claims): string {
+  const payload: Record<string, unknown> = {
+    sub: claims.sub,
+    organization_id: claims.organization_id,
+    role: 'authenticated',
+    iat: claims.iat,
+    ...(claims.field_session_mode !== undefined
+      ? { field_session_mode: claims.field_session_mode }
+      : {}),
+    app_metadata: {
+      employee_role: claims.role,
+      ...(claims.field_session_mode !== undefined
+        ? { field_session_mode: claims.field_session_mode }
+        : {}),
+    },
+  };
+  return JSON.stringify(payload);
+}
+
 export function useDb() {
-  const state: { db: PGlite | null; spSeq: number } = { db: null, spSeq: 0 };
+  const state: {
+    db: PGlite | null;
+    spSeq: number;
+    userStack: Array<{ readonly jwtJson: string }>;
+  } = { db: null, spSeq: 0, userStack: [] };
 
   beforeAll(async () => {
     const db = new PGlite();
@@ -129,6 +152,7 @@ export function useDb() {
 
   beforeEach(async () => {
     state.spSeq = 0;
+    state.userStack = [];
     await state.db!.exec('SAVEPOINT t; SET CONSTRAINTS ALL DEFERRED');
   });
 
@@ -174,13 +198,14 @@ export function useDb() {
 
     async asUser<T>(claims: Claims, fn: (db: PGlite) => Promise<T>): Promise<T> {
       const db = state.db!;
+      const prev = state.userStack[state.userStack.length - 1] ?? null;
+      const jwtJson = serializeClaimsToJwt(claims);
       const sp = `u_${++state.spSeq}`;
       await db.exec(`SAVEPOINT ${sp}`);
+      state.userStack.push({ jwtJson });
       try {
         await db.exec('SET LOCAL ROLE authenticated');
-        await db.query("SELECT set_config('request.jwt.claims', $1, true)", [
-          JSON.stringify(claims),
-        ]);
+        await db.query("SELECT set_config('request.jwt.claims', $1, true)", [jwtJson]);
         const roleInfo = await db.query<{ rolsuper: boolean; rolbypassrls: boolean }>(
           'SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user',
         );
@@ -189,13 +214,22 @@ export function useDb() {
         expect(r?.rolbypassrls).toBe(false);
 
         const out = await fn(db);
+        await db.exec('SET CONSTRAINTS ALL IMMEDIATE');
+        await db.exec('SET CONSTRAINTS ALL DEFERRED');
         await db.exec(`RELEASE SAVEPOINT ${sp}`);
-        await db.exec('RESET ROLE');
-        await db.query("SELECT set_config('request.jwt.claims', '', true)");
         return out;
       } catch (err) {
         await db.exec(`ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp}`);
         throw err;
+      } finally {
+        state.userStack.pop();
+        if (prev !== null) {
+          await db.exec('SET LOCAL ROLE authenticated');
+          await db.query("SELECT set_config('request.jwt.claims', $1, true)", [prev.jwtJson]);
+        } else {
+          await db.exec('RESET ROLE');
+          await db.query("SELECT set_config('request.jwt.claims', '', true)");
+        }
       }
     },
   };
