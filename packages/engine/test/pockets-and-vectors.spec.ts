@@ -82,6 +82,14 @@ function createTv01Rules(): RulesParameters {
       bom_conduit_waste_factor_bps: 10500,
       coil_length_mm: 100000,
     },
+    solver_thresholds: {
+      phase_imbalance_limit_bps: 1500,
+      tray_underutilized_bps: 1500,
+      tray_fill_limit_bps: 5000,
+      long_run_mm: 25000,
+      enclosure_spare_bps: 2000,
+      enclosure_dissipation_limit_mw: 45000,
+    },
     norms_masking_default: false,
     fresh_gallery_window_minutes: 15,
     handover_inspection_window_minutes: 30,
@@ -102,6 +110,7 @@ function createTv01Rules(): RulesParameters {
       STANDARD_CY_19: 1900,
       REDUCED_CY_5: 500,
     },
+    billing_milestones_bps: [4000, 4000, 2000],
     price_drift_threshold_bps: 500,
     roughin_basket_drift_threshold_bps: 1000,
     pip_shift_output_floor_bps: 7000,
@@ -295,6 +304,7 @@ describe('TV-01 Day 0 & Planned Waterfall (03 §10.1 B, C, E: 520000 -> 538000 -
       grantNormMinutesTenths: 1200,
       amountCents: 4000n,
       approvedByDirector: true,
+      approvedByRole: 'DIRECTOR',
       approvalStatus: 'APPROVED',
       reason: 'DB relay density calibration',
     });
@@ -611,6 +621,8 @@ describe('STAND_DOWN Circuit Breaker (00 §2.1, 03 §2.8)', () => {
       maxActiveDeviceSyncLagMinutes: 15,
       activeOverride: {
         overrideUntilMs: 1_700_000_600_000,
+        approvalStatus: 'APPROVED',
+        approvedByRole: 'DIRECTOR',
         reason: 'Pending client VO signature for rock trenching',
       },
     });

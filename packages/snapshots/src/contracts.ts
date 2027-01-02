@@ -20,8 +20,10 @@ import {
   NonEmptyStringSchema,
   NonNegativeCentsBigIntSchema,
   NormMaturityStatusSchema,
+  PositiveCentsBigIntSchema,
   ProjectStandDownStatusSchema,
   SNAPSHOT_SCHEMA_VERSION_V1,
+  SafeIntSchema,
   TaskOriginKindSchema,
   type ContractId,
 } from './codecs.js';
@@ -49,17 +51,28 @@ function withZeroCentsGuard<TSchema extends z.ZodTypeAny>(
 export function createSnapshotEnvelopeSchema<TPayload extends z.ZodTypeAny>(
   payloadSchema: TPayload,
 ) {
-  return z.object({
-    snapshot_id: NonEmptyStringSchema,
-    organization_id: NonEmptyStringSchema,
-    contract_id: ContractIdSchema.optional(),
-    snapshot_schema_version: z.literal(SNAPSHOT_SCHEMA_VERSION_V1),
-    rules_version_id: NonEmptyStringSchema,
-    created_at: NonEmptyStringSchema,
-    payload_hash: z.string().regex(/^[0-9a-f]{64}$/),
-    supersedes_snapshot_id: z.string().min(1).nullable().optional(),
-    payload: payloadSchema,
-  });
+  return z
+    .object({
+      snapshot_id: NonEmptyStringSchema,
+      organization_id: NonEmptyStringSchema,
+      contract_id: ContractIdSchema.optional(),
+      snapshot_schema_version: z.literal(SNAPSHOT_SCHEMA_VERSION_V1),
+      rules_version_id: NonEmptyStringSchema,
+      created_at: NonEmptyStringSchema,
+      payload_hash: z.string().regex(/^[0-9a-f]{64}$/),
+      supersedes_snapshot_id: z.string().min(1).nullable().optional(),
+      payload: payloadSchema,
+    })
+    .superRefine((env, ctx) => {
+      const expected = computeSnapshotPayloadHash(env.payload);
+      if (expected !== env.payload_hash) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['payload_hash'],
+          message: `SNAPSHOT_PAYLOAD_HASH_MISMATCH: expected ${expected}, received ${env.payload_hash}`,
+        });
+      }
+    });
 }
 
 export type SnapshotEnvelopeSchema<TPayload extends z.ZodTypeAny> = ReturnType<
@@ -121,12 +134,12 @@ const TaskProjectionTaskItemSchema = z.object({
   room_id: z.string().min(1).nullable(),
   floor_id: z.string().min(1).nullable(),
   catalog_ref: TaskProjectionCatalogRefSchema,
-  qty: z.number().int().positive(),
-  seeded_norm_minutes_tenths: z.number().int().min(0).optional(),
+  qty: SafeIntSchema.positive(),
+  seeded_norm_minutes_tenths: SafeIntSchema.min(0).optional(),
   required_grade: EmployeeRoleSchema,
   cancellation_status: CancellationStatusSchema,
   z_datum: z.enum(['TOP_OF_BOX_FFL', 'CENTER_AXIS_FFL']).nullable(),
-  z_m_mm: z.number().int().nullable(),
+  z_m_mm: SafeIntSchema.nullable(),
   dod_template_key: NonEmptyStringSchema,
   milestone_template_key: z.string().min(1).nullable(),
   conduit_pull_refs: z.array(NonEmptyStringSchema),
@@ -135,8 +148,8 @@ const TaskProjectionTaskItemSchema = z.object({
 
 const BuilderWorkOpeningItemSchema = z.object({
   opening_id: NonEmptyStringSchema,
-  diameter_mm: z.number().int().positive(),
-  z_center_m: z.number().int(),
+  diameter_mm: SafeIntSchema.positive(),
+  z_center_m: SafeIntSchema,
   status: NonEmptyStringSchema,
 });
 
@@ -169,11 +182,11 @@ export const BudgetAllocationLineSchema = z.object({
   cost_class: CostClassSchema,
   stage: InstallationStageSchema.nullable(),
   norm_maturity_status: NormMaturityStatusSchema,
-  qty: z.number().int().min(0),
+  qty: SafeIntSchema.min(0),
   client_price_cents: NonNegativeCentsBigIntSchema,
   material_purchase_cents: NonNegativeCentsBigIntSchema,
   client_supplied: z.boolean(),
-  seeded_norm_minutes_tenths: z.number().int().min(0),
+  seeded_norm_minutes_tenths: SafeIntSchema.min(0),
   labor_rate_ref: z.string().min(1).nullable(),
   cancellation_status: CancellationStatusSchema.optional(),
 });
@@ -214,7 +227,7 @@ export const BillingMilestoneItemSchema = z.object({
 export const BillingInvoiceLineSchema = z.object({
   line_id: NonEmptyStringSchema,
   description: NonEmptyStringSchema,
-  qty: z.number().int().min(0),
+  qty: SafeIntSchema.min(0),
   unit_price_cents: CentsBigIntSchema,
   tax_rule_code: CyVatCodeSchema,
   vat_bps: Bps0To10000Schema,
@@ -229,13 +242,27 @@ export const EstimationFeeLineSchema = z.object({
 
 // @contract [CTR-03]
 // @invariant [INV-01], [INV-03]
-export const BillingSnapshotSchema = z.object({
-  project_id: NonEmptyStringSchema,
-  customer_id: NonEmptyStringSchema,
-  milestones: z.array(BillingMilestoneItemSchema),
-  invoice_lines: z.array(BillingInvoiceLineSchema),
-  estimation_fee_line: EstimationFeeLineSchema.nullable().optional(),
-});
+export const BillingSnapshotSchema = z
+  .object({
+    project_id: NonEmptyStringSchema,
+    customer_id: NonEmptyStringSchema,
+    milestones: z.array(BillingMilestoneItemSchema).min(1),
+    invoice_lines: z.array(BillingInvoiceLineSchema),
+    estimation_fee_line: EstimationFeeLineSchema.nullable().optional(),
+  })
+  .superRefine((snap, ctx) => {
+    let bpsSum = 0;
+    for (const m of snap.milestones) {
+      bpsSum += m.bps;
+    }
+    if (bpsSum !== 10000) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['milestones'],
+        message: `BILLING_MILESTONES_BPS_SUM_MISMATCH: expected 10000, received ${String(bpsSum)}`,
+      });
+    }
+  });
 export type BillingSnapshot = z.infer<typeof BillingSnapshotSchema>;
 export const BillingSnapshotEnvelopeSchema = createSnapshotEnvelopeSchema(BillingSnapshotSchema);
 
@@ -245,28 +272,54 @@ export const BillingSnapshotEnvelopeSchema = createSnapshotEnvelopeSchema(Billin
 
 export const CrewSplitItemSchema = z.object({
   employee_id: NonEmptyStringSchema,
-  share_bps: z.number().int().positive().max(10000),
+  share_bps: SafeIntSchema.positive().max(10000),
 });
 
-export const AcceptedTaskItemSchema = z.object({
-  task_id: NonEmptyStringSchema,
-  stage: InstallationStageSchema.optional(),
-  task_origin_kind: TaskOriginKindSchema,
-  norm_maturity_status: NormMaturityStatusSchema,
-  qa_verdict: NonEmptyStringSchema,
-  accepted_norm_minutes_tenths: z.number().int().min(0),
-  crew_splits: z.array(CrewSplitItemSchema),
-  escrow_gate_status: NonEmptyStringSchema,
-  pre_cover_verified_at: z.string().min(1).nullable(),
-  milestone_passed_at: z.string().min(1).nullable(),
-});
+export const AcceptedTaskItemSchema = z
+  .object({
+    task_id: NonEmptyStringSchema,
+    stage: InstallationStageSchema.optional(),
+    task_origin_kind: TaskOriginKindSchema,
+    norm_maturity_status: NormMaturityStatusSchema,
+    qa_verdict: NonEmptyStringSchema,
+    accepted_norm_minutes_tenths: SafeIntSchema.min(0),
+    crew_splits: z.array(CrewSplitItemSchema),
+    escrow_gate_status: NonEmptyStringSchema,
+    pre_cover_verified_at: z.string().min(1).nullable(),
+    milestone_passed_at: z.string().min(1).nullable(),
+  })
+  .superRefine((item, ctx) => {
+    if (item.crew_splits.length === 0) {
+      return;
+    }
+    const seenEmployees = new Set<string>();
+    let shareSum = 0;
+    for (const split of item.crew_splits) {
+      if (seenEmployees.has(split.employee_id)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['crew_splits'],
+          message: `DUPLICATE_CREW_SPLIT_EMPLOYEE: duplicate employee_id '${split.employee_id}' on task '${item.task_id}'`,
+        });
+      }
+      seenEmployees.add(split.employee_id);
+      shareSum += split.share_bps;
+    }
+    if (shareSum !== 10000) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['crew_splits'],
+        message: `CREW_SPLIT_SUM_MISMATCH: expected 10000, received ${String(shareSum)} on task '${item.task_id}'`,
+      });
+    }
+  });
 
 export const ReworkAcceptanceItemSchema = z.object({
   rework_id: NonEmptyStringSchema,
   queue: z.enum(['SELF_REWORK', 'REWORK_ASSIGNEE']),
   fault_employee_id: z.string().min(1).nullable(),
   assignee_employee_id: NonEmptyStringSchema,
-  w_rework_minutes_tenths: z.number().int().min(0),
+  w_rework_minutes_tenths: SafeIntSchema.min(0),
   cause_code: NonEmptyStringSchema,
   failed_checklist_item: z.string().min(1).nullable(),
 });
@@ -276,7 +329,7 @@ export const WorkedHoursItemSchema = z.object({
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   norm_maturity_status: NormMaturityStatusSchema,
   task_origin_kind: TaskOriginKindSchema,
-  worked_minutes: z.number().int().min(0),
+  worked_minutes: SafeIntSchema.min(0),
 });
 
 export const HandoverPactItemSchema = z.object({
@@ -296,7 +349,7 @@ export const EscapedQaDefectItemSchema = z.object({
 export const BenchmarkSessionItemSchema = z.object({
   session_id: NonEmptyStringSchema,
   task_key: NonEmptyStringSchema,
-  benchmark_norm_minutes_tenths: z.number().int().positive(),
+  benchmark_norm_minutes_tenths: SafeIntSchema.positive(),
 });
 
 const WorkAcceptancePayloadObjectSchema = z.object({
@@ -333,14 +386,14 @@ const FieldChangePayloadObjectSchema = z.object({
       vo_id: NonEmptyStringSchema,
       source_ref: NonEmptyStringSchema,
       approved_at: z.string().min(1).nullable(),
-      est_norm_minutes_tenths: z.number().int().min(0),
+      est_norm_minutes_tenths: SafeIntSchema.min(0),
     }),
   ),
   claim_candidates: z.array(
     z.object({
       candidate_id: NonEmptyStringSchema,
       claim_kind: z.enum(['VARIATION_ORDER', 'EXTENSION_OF_TIME', 'COMBINED_VO_EOT']),
-      accumulated_minutes_tenths: z.number().int().min(0),
+      accumulated_minutes_tenths: SafeIntSchema.min(0),
       evidence_sla_met: z.boolean(),
     }),
   ),
@@ -365,7 +418,7 @@ const FieldChangePayloadObjectSchema = z.object({
     z.object({
       defect_id: NonEmptyStringSchema,
       photo_ref: NonEmptyStringSchema,
-      norm_minutes_tenths: z.number().int().min(0),
+      norm_minutes_tenths: SafeIntSchema.min(0),
     }),
   ),
   calendar_shift_approvals: z.array(
@@ -401,35 +454,78 @@ export const FieldChangeSnapshotEnvelopeSchema = createSnapshotEnvelopeSchema(
 // [CTR-06] Node 4 <-> Node 3: financial_journal_snapshot ([INV-01], [INV-03])
 // ---------------------------------------------------------------------------
 
-export const FinancialPurchaseItemSchema = z.object({
-  allocation_id: NonEmptyStringSchema,
-  kind: z.enum(['PROJECT_MATERIAL', 'COMPANY_EXPENSE', 'WARRANTY_DLP']),
-  project_id: z.string().min(1).nullable(),
-  origin_project_id: z.string().min(1).nullable().optional(),
-  is_roughin_basket: z.boolean(),
-  amount_cents: CentsBigIntSchema,
-  vat_code: CyVatCodeSchema.nullable(),
-});
+export const FinancialPurchaseItemSchema = z
+  .object({
+    allocation_id: NonEmptyStringSchema,
+    kind: z.enum(['PROJECT_MATERIAL', 'COMPANY_EXPENSE', 'WARRANTY_DLP']),
+    project_id: z.string().min(1).nullable(),
+    origin_project_id: z.string().min(1).nullable().optional(),
+    is_roughin_basket: z.boolean(),
+    amount_cents: CentsBigIntSchema,
+    vat_code: CyVatCodeSchema.nullable(),
+  })
+  .superRefine((item, ctx) => {
+    const hasProject = item.project_id !== null;
+    const hasOrigin =
+      item.origin_project_id !== undefined && item.origin_project_id !== null;
+
+    if (item.kind === 'PROJECT_MATERIAL') {
+      if (!hasProject || hasOrigin) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `PURCHASE_TARGET_EXCLUSIVITY_VIOLATION: PROJECT_MATERIAL '${item.allocation_id}' requires project_id and forbids origin_project_id`,
+        });
+      }
+    } else if (item.kind === 'COMPANY_EXPENSE') {
+      if (hasProject || hasOrigin || item.is_roughin_basket) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `PURCHASE_TARGET_EXCLUSIVITY_VIOLATION: COMPANY_EXPENSE '${item.allocation_id}' forbids project_id, origin_project_id, and is_roughin_basket`,
+        });
+      }
+    } else {
+      // WARRANTY_DLP
+      if (hasProject || !hasOrigin || item.is_roughin_basket) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `PURCHASE_TARGET_EXCLUSIVITY_VIOLATION: WARRANTY_DLP '${item.allocation_id}' requires origin_project_id and forbids project_id and is_roughin_basket`,
+        });
+      }
+    }
+  });
 
 export const FinancialPriceDriftItemSchema = z.object({
   sku_code: NonEmptyStringSchema,
-  price_drift_bps: z.number().int(),
+  price_drift_bps: SafeIntSchema,
 });
 
 export const FinancialRoughinBasketItemSchema = z.object({
   project_id: NonEmptyStringSchema,
   comparator_project_id: z.string().min(1).nullable(),
-  roughin_basket_ratio_bps: z.number().int().min(0),
+  roughin_basket_ratio_bps: SafeIntSchema.min(0),
 });
 
-export const PayrollJournalItemSchema = z.object({
-  payroll_run_id: NonEmptyStringSchema,
-  employee_id: NonEmptyStringSchema,
-  guaranteed_hourly_pay_cents: NonNegativeCentsBigIntSchema,
-  net_approved_period_bonus_cents: NonNegativeCentsBigIntSchema,
-  gross_cents: NonNegativeCentsBigIntSchema,
-  employer_burden_cents: NonNegativeCentsBigIntSchema,
-});
+export const PayrollJournalItemSchema = z
+  .object({
+    payroll_run_id: NonEmptyStringSchema,
+    employee_id: NonEmptyStringSchema,
+    guaranteed_hourly_pay_cents: NonNegativeCentsBigIntSchema,
+    net_approved_period_bonus_cents: NonNegativeCentsBigIntSchema,
+    gross_cents: NonNegativeCentsBigIntSchema,
+    employer_burden_cents: NonNegativeCentsBigIntSchema,
+  })
+  .superRefine((row, ctx) => {
+    if (
+      row.guaranteed_hourly_pay_cents + row.net_approved_period_bonus_cents !==
+      row.gross_cents
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['gross_cents'],
+        message: `PAYROLL_JOURNAL_GROSS_MISMATCH: guaranteed + bonus !== gross_cents for employee '${row.employee_id}'`,
+      });
+    }
+  });
 
 // @contract [CTR-06]
 // @invariant [INV-01], [INV-03]
@@ -452,16 +548,56 @@ export const FinancialJournalSnapshotEnvelopeSchema = createSnapshotEnvelopeSche
 export const PayModeSchema = z.enum([
   'PIECEWORK_WITH_BASE_FLOOR',
   'HOURLY_PLUS_QUALITY_BONUS',
-  'MONTHLY_FIXED',
+  'MANAGEMENT_FIXED',
 ]);
 export type PayMode = z.infer<typeof PayModeSchema>;
 
-export const WorkforceCompProfileRefSchema = z.object({
-  pay_mode: PayModeSchema,
-  base_daily_rate_cents: NonNegativeCentsBigIntSchema.optional(),
-  hourly_rate_cents: NonNegativeCentsBigIntSchema.optional(),
-  monthly_fixed_cents: NonNegativeCentsBigIntSchema.optional(),
-});
+export const WorkforceCompProfileRefSchema = z
+  .object({
+    pay_mode: PayModeSchema,
+    base_daily_rate_cents: PositiveCentsBigIntSchema.nullable().optional(),
+    hourly_rate_cents: PositiveCentsBigIntSchema.nullable().optional(),
+    monthly_fixed_cents: PositiveCentsBigIntSchema.nullable().optional(),
+    itr_quality_bonus_cap_bps: Bps0To10000Schema.nullable().optional(),
+  })
+  .superRefine((cp, ctx) => {
+    const hasDaily =
+      cp.base_daily_rate_cents !== undefined && cp.base_daily_rate_cents !== null;
+    const hasHourly =
+      cp.hourly_rate_cents !== undefined && cp.hourly_rate_cents !== null;
+    const hasMonthly =
+      cp.monthly_fixed_cents !== undefined && cp.monthly_fixed_cents !== null;
+    const hasItrCap =
+      cp.itr_quality_bonus_cap_bps !== undefined &&
+      cp.itr_quality_bonus_cap_bps !== null;
+
+    if (cp.pay_mode === 'PIECEWORK_WITH_BASE_FLOOR') {
+      if (!hasDaily || hasHourly || hasMonthly || hasItrCap) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'COMP_PROFILE_SHAPE_MISMATCH: PIECEWORK_WITH_BASE_FLOOR requires positive base_daily_rate_cents only',
+        });
+      }
+    } else if (cp.pay_mode === 'HOURLY_PLUS_QUALITY_BONUS') {
+      if (!hasHourly || hasDaily || hasMonthly) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'COMP_PROFILE_SHAPE_MISMATCH: HOURLY_PLUS_QUALITY_BONUS requires positive hourly_rate_cents only',
+        });
+      }
+    } else {
+      // MANAGEMENT_FIXED
+      if (!hasMonthly || hasDaily || hasHourly || hasItrCap) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            'COMP_PROFILE_SHAPE_MISMATCH: MANAGEMENT_FIXED requires positive monthly_fixed_cents only',
+        });
+      }
+    }
+  });
 export type WorkforceCompProfileRef = z.infer<typeof WorkforceCompProfileRefSchema>;
 
 export const WorkforceEmployeeItemSchema = z.object({

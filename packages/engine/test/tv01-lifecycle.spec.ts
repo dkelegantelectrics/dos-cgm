@@ -84,6 +84,14 @@ function createTv01Rules(): RulesParameters {
       bom_conduit_waste_factor_bps: 10500,
       coil_length_mm: 100000,
     },
+    solver_thresholds: {
+      phase_imbalance_limit_bps: 1500,
+      tray_underutilized_bps: 1500,
+      tray_fill_limit_bps: 5000,
+      long_run_mm: 25000,
+      enclosure_spare_bps: 2000,
+      enclosure_dissipation_limit_mw: 45000,
+    },
     norms_masking_default: false,
     fresh_gallery_window_minutes: 15,
     handover_inspection_window_minutes: 30,
@@ -104,6 +112,7 @@ function createTv01Rules(): RulesParameters {
       STANDARD_CY_19: 1900,
       REDUCED_CY_5: 500,
     },
+    billing_milestones_bps: [4000, 4000, 2000],
     price_drift_threshold_bps: 500,
     roughin_basket_drift_threshold_bps: 1000,
     pip_shift_output_floor_bps: 7000,
@@ -226,6 +235,7 @@ describe('TV-01 Full Two-Month Lifecycle (03 §10.1: 2026-10 & 2026-11, D1..D21,
       grantNormMinutesTenths: 1200,
       amountCents: 4000n,
       approvedByDirector: true,
+      approvedByRole: 'DIRECTOR',
       approvalStatus: 'APPROVED',
       reason: 'DB relay density calibration on EST-201',
     });
@@ -528,7 +538,13 @@ describe('TV-01 Full Two-Month Lifecycle (03 §10.1: 2026-10 & 2026-11, D1..D21,
           taskOriginKind: 'BASE_CONTRACT',
           normMaturityStatus: 'LIVE_VALIDATED',
           acceptedNormMinutesTenths: 7200, // 5760 + 1440 = 7200 -> 24000n
+          inPeriodReworkId: 'RWK-TV01-D16',
           inPeriodReworkDeductCents: 1440n, // 2750n -> 1310n
+          inPeriodReworkApproval: {
+            status: 'APPROVED',
+            actorRole: 'DIRECTOR',
+            reason: 'EMP_EM_1 busy on other site; assigned to EMP_E_1 on site',
+          },
           milestonePassedInPeriod: true, // D16 AFTER_PLASTER HOLD_RELEASE = 1310n
         },
       ],
@@ -949,6 +965,7 @@ describe('TV-01 Full Two-Month Lifecycle (03 §10.1: 2026-10 & 2026-11, D1..D21,
       ],
       rules,
       approvedByDirector: true,
+      approvedByRole: 'DIRECTOR',
       approvalStatus: 'APPROVED',
       reason: 'Final handover complete and direct labor within planned envelope',
     });
@@ -1018,7 +1035,7 @@ describe('TV-01 Full Two-Month Lifecycle (03 §10.1: 2026-10 & 2026-11, D1..D21,
     expect(emMyPay?.curtainMaskedByDefault).toBe(true);
     expect(emMyPay?.curtainPlaceholder).toBe('•••• €');
     expect(emMyPay?.guaranteedHourlyPayCents).toBe(42500n);
-    expect(emMyPay?.approvedBonusToPayCents).toBe(4060n);
+    expect(emMyPay?.approvedBonusToPayCents).toBe(5500n);
     expect(emMyPay?.reworkCostDeductedFromBonusCents).toBe(1440n);
     expect(emMyPay?.payableCents).toBe(46560n);
 

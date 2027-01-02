@@ -72,6 +72,14 @@ function createBaseRules(overrides?: Partial<RulesParameters>): RulesParameters 
       bom_conduit_waste_factor_bps: 10500,
       coil_length_mm: 100000,
     },
+    solver_thresholds: {
+      phase_imbalance_limit_bps: 1500,
+      tray_underutilized_bps: 1500,
+      tray_fill_limit_bps: 5000,
+      long_run_mm: 25000,
+      enclosure_spare_bps: 2000,
+      enclosure_dissipation_limit_mw: 45000,
+    },
     norms_masking_default: true,
     fresh_gallery_window_minutes: 15,
     handover_inspection_window_minutes: 30,
@@ -92,6 +100,7 @@ function createBaseRules(overrides?: Partial<RulesParameters>): RulesParameters 
       STANDARD_CY_19: 1900,
       REDUCED_CY_5: 500,
     },
+    billing_milestones_bps: [4000, 4000, 2000],
     price_drift_threshold_bps: 500,
     roughin_basket_drift_threshold_bps: 1000,
     pip_shift_output_floor_bps: 7000,
@@ -250,6 +259,11 @@ describe('TV-02..TV-07 Reference Vector Suite (03 §10.2)', () => {
       openDebts: [m1Rework.bonusDebtRecord!],
       originProjectStatuses: { TV03_PRJ_A: 'NOT_ELIGIBLE' },
       isOffboarding: false,
+      debtApproval: {
+        status: 'APPROVED',
+        actorRole: 'DIRECTOR',
+        reason: 'Approved FIFO bonus debt recovery under 5000 bps cap',
+      },
     });
 
     expect(m2Slip.baseWorkedCents).toBe(100000n);
@@ -314,6 +328,11 @@ describe('TV-02..TV-07 Reference Vector Suite (03 §10.2)', () => {
       openDebts: m2Slip.debtRecovery.updatedDebts,
       originProjectStatuses: { TV03_PRJ_A: 'SETTLED' },
       isOffboarding: true,
+      debtApproval: {
+        status: 'APPROVED',
+        actorRole: 'DIRECTOR',
+        reason: 'Approved final offboarding 5000 bps debt recovery and write-off',
+      },
     });
 
     expect(m3Slip.baseWorkedCents).toBe(50000n);
@@ -675,6 +694,7 @@ describe('TV-02..TV-07 Reference Vector Suite (03 §10.2)', () => {
         payrollRunId: 'PRUN_TV07',
         payrollStatus: 'LOCKED',
         fieldSessionMode: 'BORROWED_DEVICE_SESSION',
+        viewerEmployeeId: 'EMP_E_HT_1',
         slip: htSlip,
       }),
     ).toBeNull();
@@ -683,6 +703,7 @@ describe('TV-02..TV-07 Reference Vector Suite (03 §10.2)', () => {
         payrollRunId: 'PRUN_TV07',
         payrollStatus: 'LOCKED',
         fieldSessionMode: 'BENCH_DRAWING_VIEWER',
+        viewerEmployeeId: 'EMP_E_HT_1',
         slip: htSlip,
       }),
     ).toBeNull();
@@ -691,6 +712,7 @@ describe('TV-02..TV-07 Reference Vector Suite (03 §10.2)', () => {
         payrollRunId: 'PRUN_TV07',
         payrollStatus: 'APPROVED',
         fieldSessionMode: 'BYOD_PERSONAL_PWA',
+        viewerEmployeeId: 'EMP_E_HT_1',
         slip: htSlip,
       }),
     ).toBeNull();

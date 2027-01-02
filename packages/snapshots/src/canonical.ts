@@ -75,6 +75,29 @@ export function computeSnapshotPayloadHash(payload: unknown): string {
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
+const FORBIDDEN_MONETARY_TOKENS: ReadonlySet<string> = new Set([
+  'cents',
+  'eur',
+  'price',
+  'margin',
+  'payout',
+  'wage',
+  'salary',
+]);
+
+function hasForbiddenMonetaryToken(key: string): boolean {
+  const snakeNormalized = key
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2');
+  const tokens = snakeNormalized.split(/[^A-Za-z0-9]+/);
+  for (const rawToken of tokens) {
+    if (rawToken.length > 0 && FORBIDDEN_MONETARY_TOKENS.has(rawToken.toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function findZeroCentsViolations(payload: unknown, pathPrefix = ''): string[] {
   const violations: string[] = [];
   if (Array.isArray(payload)) {
@@ -89,7 +112,7 @@ export function findZeroCentsViolations(payload: unknown, pathPrefix = ''): stri
     const keys = Object.keys(record).sort(compareLex);
     for (const key of keys) {
       const fullPath = pathPrefix.length > 0 ? `${pathPrefix}.${key}` : key;
-      if (key.endsWith('_cents') || key.endsWith('Cents')) {
+      if (hasForbiddenMonetaryToken(key)) {
         violations.push(fullPath);
       }
       violations.push(...findZeroCentsViolations(record[key], fullPath));

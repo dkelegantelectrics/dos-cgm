@@ -4,6 +4,13 @@ import type { ApprovalStatus, EmployeeRole, RulesParameters } from '@dos-cgm/sna
 import type { LedgerTransactionInput } from './ledger.js';
 import { floorBps, roundHalfUpPos } from './math.js';
 import type { EngineSignal } from './pockets.js';
+import {
+  assertDirectorApproval,
+  resolveDirectorApprovalMeta,
+  type DirectorApprovalMeta,
+} from './rules.js';
+
+const PERIOD_KEY_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 
 export const REWORK_CAUSES = [
   'SELF_DEFECT',
@@ -132,6 +139,7 @@ export interface EvaluateReworkEventInput {
   readonly assigneeGrossWithReworkCents?: bigint | undefined;
   readonly assigneeGrossWithoutReworkCents?: bigint | undefined;
   readonly debtRecoveryCapBps?: number | undefined;
+  readonly directorApproval?: DirectorApprovalMeta | undefined;
   readonly status?: ApprovalStatus | undefined;
   readonly approvedByRole?: EmployeeRole | undefined;
   readonly reason?: string | null | undefined;
@@ -289,14 +297,15 @@ export function evaluateReworkEvent(
   }
 
   // Queue 2: REWORK_ASSIGNEE — requires explicit DIRECTOR approval & reason ([INV-06])
-  const reasonTrimmed = (input.reason ?? '').trim();
-  const roleOk =
-    input.approvedByRole === undefined || input.approvedByRole === 'DIRECTOR';
-  if (input.status !== 'APPROVED' || !roleOk || reasonTrimmed.length < 3) {
-    throw new Error(
-      `APPROVAL_REQUIRED: REWORK_ASSIGNEE '${input.reworkId}' requires DIRECTOR APPROVED status and reason`,
-    );
-  }
+  const reasonTrimmed = assertDirectorApproval(
+    resolveDirectorApprovalMeta({
+      directorApproval: input.directorApproval,
+      status: input.status,
+      actorRole: input.approvedByRole,
+      reason: input.reason,
+    }),
+    `REWORK_ASSIGNEE '${input.reworkId}'`,
+  );
 
   const faultMilestoneHeldCents = input.faultMilestoneHeldCents ?? 0n;
   if (faultMilestoneHeldCents < 0n) {
@@ -350,7 +359,10 @@ export function evaluateReworkEvent(
 
   let bonusDebtRecord: BonusDebtRecord | null = null;
   if (debtOpenedCents > 0n) {
-    const recoveryCapBps = input.debtRecoveryCapBps ?? 5000;
+    if (input.debtRecoveryCapBps === undefined) {
+      throw new Error('RULES_PARAMETER_MISSING: debtRecoveryCapBps');
+    }
+    const recoveryCapBps = input.debtRecoveryCapBps;
     if (
       !Number.isSafeInteger(recoveryCapBps) ||
       recoveryCapBps < 0 ||
@@ -445,6 +457,10 @@ export interface RecoverBonusDebtInput {
     | Readonly<Record<string, EopSettlementStatus>>
     | undefined;
   readonly isOffboarding?: boolean | undefined;
+  readonly directorApproval?: DirectorApprovalMeta | undefined;
+  readonly approvalStatus?: ApprovalStatus | undefined;
+  readonly approvedByRole?: EmployeeRole | undefined;
+  readonly reason?: string | undefined;
 }
 
 export interface RecoverBonusDebtResult {
@@ -488,29 +504,38 @@ function computeAvailableBonusPoolCents(
   return availExcess + zeroDefect + escrowRelease + eopBonus + netDeferred;
 }
 
-function lookupSettlementStatus(
+function requireSettlementStatus(
   statuses: RecoverBonusDebtInput['originProjectStatuses'],
   originProjectId: string,
 ): EopSettlementStatus {
-  if (statuses === undefined) {
-    return 'NOT_ELIGIBLE';
-  }
+  let found: EopSettlementStatus | undefined;
   if (statuses instanceof Map) {
-    return statuses.get(originProjectId) ?? 'NOT_ELIGIBLE';
+    found = statuses.get(originProjectId);
+  } else if (statuses !== undefined) {
+    const rec = statuses as Readonly<Record<string, EopSettlementStatus>>;
+    found = rec[originProjectId];
   }
-  const rec = statuses as Readonly<Record<string, EopSettlementStatus>>;
-  return rec[originProjectId] ?? 'NOT_ELIGIBLE';
+  if (found === undefined) {
+    throw new Error(
+      `ORIGIN_PROJECT_STATUS_REQUIRED: missing settlement status for originProjectId='${originProjectId}'`,
+    );
+  }
+  return found;
 }
 
 /**
  * Unified `debt_recovery_cap_bps` (`<= 5000 bps`, `floor`) strictly on approved `AVAILABLE` bonuses
- * identically for active monthly runs AND offboarding (`Rule C`, `03 §5.3`, `[P0]`, `[P3]`, `[INV-03]`, `[INV-05]`):
+ * identically for active monthly runs AND offboarding (`Rule C`, `03 §5.3`, `[P0]`, `[P3]`, `[INV-03]`, `[INV-05]`, `[INV-06]`):
  * - Base pay (`B_shadow + B_live`) and newly accrued `HELD` escrow are never touched;
+ * - Debts opened in the current month (`debt.openedPeriod === periodKey`) are never recovered from `AVAILABLE` in the same month;
  * - FIFO recovery routes to `P3_BUFFER_AWP` of `originProjectId` while open, or `P6_COMPANY_EXPENSES` if `SETTLED`;
  * - On offboarding (`isOffboarding === true`), writes off remaining balance via `DEBT_WRITE_OFF -> unrecovered_loss`.
  */
-// @invariant [INV-01], [INV-03], [INV-05]
+// @invariant [INV-01], [INV-03], [INV-05], [INV-06]
 export function recoverBonusDebt(input: RecoverBonusDebtInput): RecoverBonusDebtResult {
+  if (!PERIOD_KEY_RE.test(input.periodKey)) {
+    throw new Error(`INVALID_PERIOD_KEY:${input.periodKey}`);
+  }
   if (
     !Number.isSafeInteger(input.debtRecoveryCapBps) ||
     input.debtRecoveryCapBps < 0 ||
@@ -529,13 +554,48 @@ export function recoverBonusDebt(input: RecoverBonusDebtInput): RecoverBonusDebt
   let totalOpenDebtBeforeCents = 0n;
   for (const debt of input.openDebts) {
     if (debt.status === 'OPEN' && debt.remainingCents > 0n) {
+      if (!PERIOD_KEY_RE.test(debt.openedPeriod)) {
+        throw new Error(`INVALID_DEBT_OPENED_PERIOD:${debt.openedPeriod}`);
+      }
+      if (debt.openedPeriod > input.periodKey) {
+        throw new Error(
+          `FUTURE_DEBT_PERIOD_INVALID: debt '${debt.debtId}' openedPeriod=${debt.openedPeriod} > periodKey=${input.periodKey}`,
+        );
+      }
+      if (
+        debt.recoveryCapBps !== undefined &&
+        (!Number.isSafeInteger(debt.recoveryCapBps) ||
+          debt.recoveryCapBps < 0 ||
+          debt.recoveryCapBps > 5000)
+      ) {
+        throw new RangeError(
+          `INVALID_DEBT_RECOVERY_CAP_BPS:${String(debt.recoveryCapBps)}`,
+        );
+      }
+      requireSettlementStatus(input.originProjectStatuses, debt.originProjectId);
       totalOpenDebtBeforeCents += debt.remainingCents;
     }
   }
 
-  const targetRecoveryCents =
-    totalOpenDebtBeforeCents < capCents ? totalOpenDebtBeforeCents : capCents;
-  let remainingToRecover = targetRecoveryCents;
+  let remainingGlobalCap = capCents;
+  let actualDebtRecoveryCents = 0n;
+  let approvedHitlReason: string | null = null;
+
+  const ensureHitlReason = (context: string): string => {
+    if (approvedHitlReason !== null) {
+      return approvedHitlReason;
+    }
+    approvedHitlReason = assertDirectorApproval(
+      resolveDirectorApprovalMeta({
+        directorApproval: input.directorApproval,
+        status: input.approvalStatus,
+        actorRole: input.approvedByRole,
+        reason: input.reason,
+      }),
+      context,
+    );
+    return approvedHitlReason;
+  };
 
   const recoveryRoutings: DebtRecoveryRoutingItem[] = [];
   const writeOffs: DebtWriteOffItem[] = [];
@@ -550,18 +610,30 @@ export function recoverBonusDebt(input: RecoverBonusDebtInput): RecoverBonusDebt
       continue;
     }
 
-    const take =
-      remainingToRecover < debt.remainingCents
-        ? remainingToRecover
-        : debt.remainingCents;
-    remainingToRecover -= take;
-
-    const originStatus = lookupSettlementStatus(
+    const originStatus = requireSettlementStatus(
       input.originProjectStatuses,
       debt.originProjectId,
     );
 
+    let take = 0n;
+    if (debt.openedPeriod < input.periodKey) {
+      const effectiveCapBps =
+        debt.recoveryCapBps !== undefined &&
+        debt.recoveryCapBps < input.debtRecoveryCapBps
+          ? debt.recoveryCapBps
+          : input.debtRecoveryCapBps;
+      const perDebtCapCents = floorBps(availableBonusPoolCents, effectiveCapBps);
+      const maxForDebt =
+        remainingGlobalCap < perDebtCapCents ? remainingGlobalCap : perDebtCapCents;
+      take = maxForDebt < debt.remainingCents ? maxForDebt : debt.remainingCents;
+      remainingGlobalCap -= take;
+      actualDebtRecoveryCents += take;
+    }
+
     if (take > 0n) {
+      const reason = ensureHitlReason(
+        `BONUS_DEBT_RECOVERY employee=${input.employeeId} debt=${debt.debtId}`,
+      );
       const isSettled = originStatus === 'SETTLED';
       recoveryRoutings.push({
         debtId: debt.debtId,
@@ -584,6 +656,8 @@ export function recoverBonusDebt(input: RecoverBonusDebtInput): RecoverBonusDebt
           amountCents: -take,
           sourceRef: debt.debtId,
           rulesVersionId,
+          status: 'APPROVED',
+          reason,
         },
         {
           id: `TX-DEBT-REC-DEBT-${input.periodKey}-${debt.debtId}`,
@@ -596,6 +670,8 @@ export function recoverBonusDebt(input: RecoverBonusDebtInput): RecoverBonusDebt
           amountCents: take,
           sourceRef: debt.debtId,
           rulesVersionId,
+          status: 'APPROVED',
+          reason,
         },
       );
     }
@@ -603,6 +679,9 @@ export function recoverBonusDebt(input: RecoverBonusDebtInput): RecoverBonusDebt
     const afterRecovery = debt.remainingCents - take;
 
     if (isOffboarding && afterRecovery > 0n) {
+      const reason = ensureHitlReason(
+        `DEBT_WRITE_OFF employee=${input.employeeId} debt=${debt.debtId}`,
+      );
       unrecoveredLossCents += afterRecovery;
       writeOffs.push({
         debtId: debt.debtId,
@@ -620,6 +699,8 @@ export function recoverBonusDebt(input: RecoverBonusDebtInput): RecoverBonusDebt
         amountCents: afterRecovery,
         sourceRef: debt.debtId,
         rulesVersionId,
+        status: 'APPROVED',
+        reason,
       });
       updatedDebts.push({
         ...debt,
@@ -643,10 +724,10 @@ export function recoverBonusDebt(input: RecoverBonusDebtInput): RecoverBonusDebt
     availableBonusPoolCents,
     capCents,
     totalOpenDebtBeforeCents,
-    debtRecoveryCents: targetRecoveryCents,
+    debtRecoveryCents: actualDebtRecoveryCents,
     remainingOpenDebtAfterCents,
     unrecoveredLossCents,
-    retainedAvailableBonusCents: availableBonusPoolCents - targetRecoveryCents,
+    retainedAvailableBonusCents: availableBonusPoolCents - actualDebtRecoveryCents,
     recoveryRoutings,
     writeOffs,
     updatedDebts,

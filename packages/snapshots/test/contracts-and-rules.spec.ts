@@ -84,6 +84,14 @@ function createSyntheticRawRulesJsonb(): Record<string, unknown> {
       bom_conduit_waste_factor_bps: 10500,
       coil_length_mm: 100000,
     },
+    solver_thresholds: {
+      phase_imbalance_limit_bps: 1500,
+      tray_underutilized_bps: 1500,
+      tray_fill_limit_bps: 5000,
+      long_run_mm: 25000,
+      enclosure_spare_bps: 2000,
+      enclosure_dissipation_limit_mw: 45000,
+    },
 
     // Node 2
     norms_masking_default: true,
@@ -108,6 +116,7 @@ function createSyntheticRawRulesJsonb(): Record<string, unknown> {
       STANDARD_CY_19: 1900,
       REDUCED_CY_5: 500,
     },
+    billing_milestones_bps: [4000, 4000, 2000],
     price_drift_threshold_bps: 500,
     roughin_basket_drift_threshold_bps: 1000,
 
@@ -133,7 +142,7 @@ describe('ARCH-001: Unified Anti-Anchoring RulesParametersSchema ([CTR-08], [INV
   });
 
   it('throws RULES_PARAMETER_MISSING naming the exact key when ANY top-level mandatory key is omitted', () => {
-    expect(REQUIRED_RULES_PARAMETER_KEYS.length).toBe(48);
+    expect(REQUIRED_RULES_PARAMETER_KEYS.length).toBe(50);
 
     for (const key of REQUIRED_RULES_PARAMETER_KEYS) {
       const clone = createSyntheticRawRulesJsonb();
@@ -171,6 +180,12 @@ describe('ARCH-001: Unified Anti-Anchoring RulesParametersSchema ([CTR-08], [INV
       ['waste_factors_bps', 'bom_cable_waste_factor_bps'],
       ['waste_factors_bps', 'bom_conduit_waste_factor_bps'],
       ['waste_factors_bps', 'coil_length_mm'],
+      ['solver_thresholds', 'phase_imbalance_limit_bps'],
+      ['solver_thresholds', 'tray_underutilized_bps'],
+      ['solver_thresholds', 'tray_fill_limit_bps'],
+      ['solver_thresholds', 'long_run_mm'],
+      ['solver_thresholds', 'enclosure_spare_bps'],
+      ['solver_thresholds', 'enclosure_dissipation_limit_mw'],
       ['vat_regimes', 'ART_11B_REVERSE_CHARGE'],
       ['vat_regimes', 'STANDARD_CY_19'],
       ['vat_regimes', 'REDUCED_CY_5'],
@@ -581,8 +596,6 @@ describe('Inter-Node Snapshot Contracts [CTR-01]..[CTR-08] & Zero-Cents Guards (
           comp_profile_ref: {
             pay_mode: 'PIECEWORK_WITH_BASE_FLOOR',
             base_daily_rate_cents: 12000n,
-            hourly_rate_cents: 1500n,
-            monthly_fixed_cents: 0n,
           },
         },
       ],

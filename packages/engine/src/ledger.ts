@@ -279,9 +279,48 @@ function assertEmployeeBucketInvariants(
   }
 }
 
+function collectActiveReworkDeductKeys(
+  transactions: readonly LedgerTransaction[],
+): Map<string, string> {
+  const byTxId = new Map<string, string>();
+  const activeByKey = new Map<string, string>();
+
+  for (const t of transactions) {
+    if (t.status !== 'APPROVED') {
+      continue;
+    }
+    if (t.reversesTransactionId !== null) {
+      const reversedKey = byTxId.get(t.reversesTransactionId);
+      if (reversedKey !== undefined) {
+        activeByKey.delete(reversedKey);
+      }
+      continue;
+    }
+    if (t.txType === 'REWORK_DEDUCT' && t.amountCents < 0n) {
+      const key = `${t.employeeId}::${t.sourceRef.trim()}`;
+      byTxId.set(t.id, key);
+      activeByKey.set(key, t.id);
+    }
+  }
+  return activeByKey;
+}
+
+export function hasActiveReworkDeductInLedger(
+  state: LedgerState | undefined,
+  employeeId: string,
+  sourceRef: string,
+): boolean {
+  if (state === undefined) {
+    return false;
+  }
+  const active = collectActiveReworkDeductKeys(state.transactions);
+  return active.has(`${employeeId}::${sourceRef.trim()}`);
+}
+
 /**
  * Append-only sub-ledger state transition (`03 §4`, `[INV-01]`, `[INV-03]`, `[INV-05]`):
  * - Rejects duplicate IDs (no UPDATE / DELETE);
+ * - Rejects duplicate `REWORK_DEDUCT` postings on the same `(employeeId, sourceRef)` (`DUPLICATE_REWORK_DEDUCT`);
  * - Rejects postings into frozen/locked periods (`HistoricalFreezeError`);
  * - Verifies `AVAILABLE >= 0n`, `HELD >= 0n`, and `DEBT <= 0n` after every single transaction.
  */
@@ -296,10 +335,26 @@ export function appendLedgerTransactions(
 
   const seenIds = new Set<string>(state.transactions.map((t) => t.id));
   const byId = new Map<string, LedgerTransaction>(state.transactions.map((t) => [t.id, t]));
+  const activeReworkDeducts = collectActiveReworkDeductKeys(state.transactions);
   const nextTransactions = [...state.transactions];
   const nextBalances = new Map<string, EmployeeBucketBalances>(state.balancesByEmployee);
 
   for (const raw of txInputs) {
+    const isUnreversedApprovedReworkDeduct =
+      raw.txType === 'REWORK_DEDUCT' &&
+      (raw.reversesTransactionId === undefined || raw.reversesTransactionId === null) &&
+      (raw.status ?? 'APPROVED') === 'APPROVED' &&
+      raw.amountCents < 0n;
+
+    if (isUnreversedApprovedReworkDeduct) {
+      const rwkKey = `${raw.employeeId}::${raw.sourceRef.trim()}`;
+      if (activeReworkDeducts.has(rwkKey)) {
+        throw new Error(
+          `DUPLICATE_REWORK_DEDUCT: employee=${raw.employeeId} sourceRef=${raw.sourceRef}`,
+        );
+      }
+    }
+
     if (seenIds.has(raw.id)) {
       throw new Error(`LEDGER_APPEND_ONLY_DUPLICATE_ID:${raw.id}`);
     }
@@ -345,6 +400,17 @@ export function appendLedgerTransactions(
     nextTransactions.push(tx);
 
     if (tx.status === 'APPROVED') {
+      if (tx.reversesTransactionId !== null) {
+        const reversed = byId.get(tx.reversesTransactionId);
+        if (reversed?.txType === 'REWORK_DEDUCT') {
+          activeReworkDeducts.delete(
+            `${reversed.employeeId}::${reversed.sourceRef.trim()}`,
+          );
+        }
+      } else if (tx.txType === 'REWORK_DEDUCT' && tx.amountCents < 0n) {
+        activeReworkDeducts.set(`${tx.employeeId}::${tx.sourceRef.trim()}`, tx.id);
+      }
+
       const prev = nextBalances.get(tx.employeeId) ?? createZeroBucketBalances();
       const updated: EmployeeBucketBalances = {
         AVAILABLE:

@@ -8,10 +8,13 @@ import {
   type InstallationStage,
   type NormMaturityStatus,
   type RulesParameters,
-  type SignalSeverity,
   type TaskOriginKind,
 } from '@dos-cgm/snapshots';
-import type { LedgerTransactionInput } from './ledger.js';
+import {
+  hasActiveReworkDeductInLedger,
+  type LedgerState,
+  type LedgerTransactionInput,
+} from './ledger.js';
 import {
   allocateLargestRemainder,
   floorBps,
@@ -29,7 +32,12 @@ import {
   type EopSettlementStatus,
   type RecoverBonusDebtResult,
 } from './rework.js';
-import { resolveEscrowHoldBps } from './rules.js';
+import {
+  assertDirectorApproval,
+  resolveDirectorApprovalMeta,
+  resolveEscrowHoldBps,
+  type DirectorApprovalMeta,
+} from './rules.js';
 
 export const PAYROLL_MODES = ['SHADOW', 'LIVE'] as const;
 export type PayrollMode = (typeof PAYROLL_MODES)[number];
@@ -105,7 +113,8 @@ export function assertShadowRunAdmission(
 
 export interface WorkedShiftInput {
   readonly date?: string | undefined;
-  readonly projectId: string;
+  readonly projectId?: string | null | undefined;
+  readonly originProjectId?: string | null | undefined;
   readonly normMaturityStatus: NormMaturityStatus;
   readonly taskOriginKind?: TaskOriginKind | undefined;
   readonly workedMinutes: number;
@@ -113,7 +122,7 @@ export interface WorkedShiftInput {
 
 export interface FieldPayrollTaskInput {
   readonly taskId: string;
-  readonly projectId: string;
+  readonly projectId?: string | null | undefined;
   readonly originProjectId?: string | null | undefined;
   readonly stage: InstallationStage;
   readonly taskOriginKind: TaskOriginKind;
@@ -123,7 +132,10 @@ export interface FieldPayrollTaskInput {
   readonly crewSplitBps?: number | undefined;
   readonly conditionsBps?: number | undefined;
   readonly milestonePassedInPeriod?: boolean | undefined;
+  readonly inPeriodReworkId?: string | undefined;
   readonly inPeriodReworkDeductCents?: bigint | undefined;
+  readonly inPeriodReworkApproval?: DirectorApprovalMeta | undefined;
+  readonly hasSelfDefect?: boolean | undefined;
   readonly streakBeforeSubmission?: number | undefined;
   readonly completesNodeFirstPass?: boolean | undefined;
   readonly catalogSkuOrAssembly?: string | undefined;
@@ -133,15 +145,20 @@ export interface FieldPayrollTaskInput {
 
 export interface ApprovedDeferredTaskInput {
   readonly taskId: string;
-  readonly projectId: string;
+  readonly projectId?: string | null | undefined;
+  readonly originProjectId?: string | null | undefined;
   readonly deferredFromPeriodKey: string;
   readonly stage: InstallationStage;
   readonly taskOriginKind: TaskOriginKind;
   readonly acceptedNormMinutesTenths: number;
   readonly crewSplitBps?: number | undefined;
   readonly conditionsBps?: number | undefined;
-  readonly priorBaseTopupOffsetCents: bigint;
+  readonly priorBaseTopupOffsetCents?: bigint | undefined;
+  readonly priorPeriodExcessCeilingCents?: bigint | undefined;
   readonly milestonePassedInPeriod?: boolean | undefined;
+  readonly hasSelfDefect?: boolean | undefined;
+  readonly streakBeforeSubmission?: number | undefined;
+  readonly completesNodeFirstPass?: boolean | undefined;
 }
 
 export interface PriorEscrowReleaseInput {
@@ -154,6 +171,7 @@ export interface PriorEscrowReleaseInput {
 export interface ProjectBonusShareInput {
   readonly projectId: string;
   readonly amountCents: bigint;
+  readonly approval?: DirectorApprovalMeta | undefined;
 }
 
 export interface OvertimeApprovalInput {
@@ -184,6 +202,7 @@ export interface ShadowRunObservation {
 export interface EvaluatedLiveTaskBreakdown {
   readonly taskId: string;
   readonly projectId: string;
+  readonly originProjectId: string | null;
   readonly stage: InstallationStage;
   readonly taskOriginKind: TaskOriginKind;
   readonly acceptedNormMinutesTenths: number;
@@ -210,10 +229,12 @@ export interface DeferredTaskCarryover {
   readonly taskOriginKind: TaskOriginKind;
   readonly deferredPieceCents: bigint;
   readonly priorBaseTopupOffsetCents: bigint;
+  readonly periodBaseTopupCents: bigint;
 }
 
 export interface PayrollSignal extends EngineSignal {
   readonly projectId?: string | undefined;
+  readonly originProjectId?: string | undefined;
   readonly topupCents?: bigint | undefined;
   readonly baseFloorSubsidyCents?: bigint | undefined;
 }
@@ -229,6 +250,20 @@ export interface ProjectSlipAllocation {
   readonly employerBurdenCents: bigint;
 }
 
+export interface WarrantyMarginAllocation {
+  readonly originProjectId: string;
+  readonly targetCorporatePocket: 'P7_MARGIN';
+  readonly baseShadowCents: bigint;
+  readonly baseLiveCents: bigint;
+  readonly baseWorkedCents: bigint;
+  readonly pieceLiveCents: bigint;
+  readonly motivationPaidCents: bigint;
+  readonly directLaborCents: bigint;
+  readonly employerBurdenCents: bigint;
+  readonly totalCorporateChargeCents: bigint;
+  readonly originProjectBudgetMutationCents: 0n;
+}
+
 export interface ComputeFieldEmployeeMonthlyPayrollInput {
   readonly employeeId: string;
   readonly periodKey: string;
@@ -237,15 +272,27 @@ export interface ComputeFieldEmployeeMonthlyPayrollInput {
   readonly baseDailyRateCents: bigint;
   readonly rules: RulesParameters;
   readonly rulesVersionId?: string | undefined;
+  readonly existingLedgerState?: LedgerState | undefined;
   readonly shifts: readonly WorkedShiftInput[];
   readonly tasks: readonly FieldPayrollTaskInput[];
   readonly approvedDeferredTasks?: readonly ApprovedDeferredTaskInput[] | undefined;
+  readonly priorPeriodBaseTopupByPeriod?:
+    | ReadonlyMap<string, bigint>
+    | Readonly<Record<string, bigint>>
+    | undefined;
+  readonly priorPeriodExcessCeilingByPeriod?:
+    | ReadonlyMap<string, bigint>
+    | Readonly<Record<string, bigint>>
+    | undefined;
   readonly priorEscrowReleases?: readonly PriorEscrowReleaseInput[] | undefined;
   readonly escrowReleaseCents?: bigint | undefined;
   readonly escrowReleaseProjectId?: string | undefined;
   readonly projectEopBonuses?: readonly ProjectBonusShareInput[] | undefined;
   readonly eopBonusCents?: bigint | undefined;
   readonly eopBonusProjectId?: string | undefined;
+  readonly eopApproval?: DirectorApprovalMeta | undefined;
+  readonly reworkApproval?: DirectorApprovalMeta | undefined;
+  readonly debtApproval?: DirectorApprovalMeta | undefined;
   readonly overtime?: OvertimeApprovalInput | undefined;
   readonly initialZeroDefectStreak?: number | undefined;
   readonly selfDefectOccurredInPeriod?: boolean | undefined;
@@ -300,6 +347,7 @@ export interface FieldEmployeeMonthlyPayrollResult {
   readonly deferredCarryovers: readonly DeferredTaskCarryover[];
   readonly shadowRunObservations: readonly ShadowRunObservation[];
   readonly projectAllocations: readonly ProjectSlipAllocation[];
+  readonly warrantyMarginAllocations: readonly WarrantyMarginAllocation[];
   readonly ledgerTransactions: readonly LedgerTransactionInput[];
   readonly signals: readonly PayrollSignal[];
 }
@@ -388,6 +436,23 @@ function addMapBigInt(map: Map<string, bigint>, key: string, delta: bigint): voi
   map.set(key, (map.get(key) ?? 0n) + delta);
 }
 
+function lookupPeriodBigInt(
+  source:
+    | ReadonlyMap<string, bigint>
+    | Readonly<Record<string, bigint>>
+    | undefined,
+  periodKey: string,
+): bigint | undefined {
+  if (source === undefined) {
+    return undefined;
+  }
+  if (source instanceof Map) {
+    return source.get(periodKey);
+  }
+  const rec = source as Readonly<Record<string, bigint>>;
+  return rec[periodKey];
+}
+
 /**
  * Full Cyprus monthly payroll calculation for a field employee under Protection of Wages Law `35(I)/2007`
  * (`PIECEWORK_WITH_BASE_FLOOR`, `03 §3–§5`, `[INV-01]`, `[INV-03]`, `[INV-05]`, `[INV-06]`).
@@ -403,8 +468,15 @@ export function computeFieldEmployeeMonthlyPayroll(
   if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(input.periodKey)) {
     throw new Error(`INVALID_PERIOD_KEY:${input.periodKey}`);
   }
-  if (input.baseDailyRateCents < 0n) {
-    throw new RangeError('NEGATIVE_BASE_DAILY_RATE');
+  if (input.baseDailyRateCents <= 0n) {
+    throw new RangeError(
+      'INVALID_COMPENSATION_RATE: baseDailyRateCents must be > 0n',
+    );
+  }
+
+  const initialStreak = input.initialZeroDefectStreak ?? 0;
+  if (!Number.isSafeInteger(initialStreak) || initialStreak < 0) {
+    throw new RangeError('INVALID_INITIAL_ZERO_DEFECT_STREAK');
   }
 
   const mode: PayrollMode = input.mode ?? 'LIVE';
@@ -421,11 +493,16 @@ export function computeFieldEmployeeMonthlyPayroll(
     }
   }
 
-  // 2. Worked minutes & daily shift base accrual (03 §3.2)
+  // 2. Worked minutes & daily shift base accrual (03 §3.2, §2.8 WARRANTY_DLP isolation)
   const allProjects = new Set<string>();
   const projectBaseShadow = new Map<string, bigint>();
   const projectBaseLive = new Map<string, bigint>();
   const projectShadowMinutesTenths = new Map<string, number>();
+
+  const allWarrantyOrigins = new Set<string>();
+  const warrantyBaseShadow = new Map<string, bigint>();
+  const warrantyBaseLive = new Map<string, bigint>();
+  const warrantyShadowMinutesTenths = new Map<string, number>();
 
   let workedMinutesShadow = 0;
   let workedMinutesLive = 0;
@@ -433,30 +510,54 @@ export function computeFieldEmployeeMonthlyPayroll(
   let baseLiveCents = 0n;
 
   for (const shift of input.shifts) {
-    if (shift.projectId.trim().length === 0) {
-      throw new Error('SHIFT_PROJECT_ID_REQUIRED');
-    }
     if (!Number.isSafeInteger(shift.workedMinutes) || shift.workedMinutes < 0) {
       throw new RangeError('INVALID_WORKED_MINUTES');
     }
-    allProjects.add(shift.projectId);
     const shiftBase = roundHalfUpPos(
       input.baseDailyRateCents * BigInt(shift.workedMinutes),
       480n,
     );
 
-    if (shift.normMaturityStatus === 'SHADOW_RUN') {
-      workedMinutesShadow += shift.workedMinutes;
-      baseShadowCents += shiftBase;
-      addMapBigInt(projectBaseShadow, shift.projectId, shiftBase);
-      projectShadowMinutesTenths.set(
-        shift.projectId,
-        (projectShadowMinutesTenths.get(shift.projectId) ?? 0) + shift.workedMinutes * 10,
-      );
+    if (shift.taskOriginKind === 'WARRANTY_DLP') {
+      const originProj = (shift.originProjectId ?? '').trim();
+      if (originProj.length === 0) {
+        throw new Error('WARRANTY_DLP_ORIGIN_PROJECT_REQUIRED');
+      }
+      allWarrantyOrigins.add(originProj);
+
+      if (shift.normMaturityStatus === 'SHADOW_RUN') {
+        workedMinutesShadow += shift.workedMinutes;
+        baseShadowCents += shiftBase;
+        addMapBigInt(warrantyBaseShadow, originProj, shiftBase);
+        warrantyShadowMinutesTenths.set(
+          originProj,
+          (warrantyShadowMinutesTenths.get(originProj) ?? 0) + shift.workedMinutes * 10,
+        );
+      } else {
+        workedMinutesLive += shift.workedMinutes;
+        baseLiveCents += shiftBase;
+        addMapBigInt(warrantyBaseLive, originProj, shiftBase);
+      }
     } else {
-      workedMinutesLive += shift.workedMinutes;
-      baseLiveCents += shiftBase;
-      addMapBigInt(projectBaseLive, shift.projectId, shiftBase);
+      const projId = (shift.projectId ?? '').trim();
+      if (projId.length === 0) {
+        throw new Error('SHIFT_PROJECT_ID_REQUIRED');
+      }
+      allProjects.add(projId);
+
+      if (shift.normMaturityStatus === 'SHADOW_RUN') {
+        workedMinutesShadow += shift.workedMinutes;
+        baseShadowCents += shiftBase;
+        addMapBigInt(projectBaseShadow, projId, shiftBase);
+        projectShadowMinutesTenths.set(
+          projId,
+          (projectShadowMinutesTenths.get(projId) ?? 0) + shift.workedMinutes * 10,
+        );
+      } else {
+        workedMinutesLive += shift.workedMinutes;
+        baseLiveCents += shiftBase;
+        addMapBigInt(projectBaseLive, projId, shiftBase);
+      }
     }
   }
 
@@ -466,31 +567,79 @@ export function computeFieldEmployeeMonthlyPayroll(
   // 3. Separate SHADOW_RUN tasks, accepted LIVE_VALIDATED tasks, and NEED_INSPECTION deferred tasks
   interface RawLiveTask {
     readonly input: FieldPayrollTaskInput;
+    readonly isWarranty: boolean;
+    readonly projectId: string;
+    readonly originProjectId: string | null;
     readonly crewSplitBps: number;
     readonly conditionsBps: number;
     readonly pieceCents: bigint;
   }
 
-  const shadowTasksByProject = new Map<string, FieldPayrollTaskInput[]>();
+  const shadowTasksByGroup = new Map<
+    string,
+    {
+      readonly isWarranty: boolean;
+      readonly projectOrOriginId: string;
+      readonly tasks: FieldPayrollTaskInput[];
+    }
+  >();
   const acceptedLiveTasks: RawLiveTask[] = [];
   const deferredLiveTasks: RawLiveTask[] = [];
   const projectPieceLive = new Map<string, bigint>();
+  const warrantyPieceLive = new Map<string, bigint>();
   let pieceCents = 0n;
 
   for (const task of input.tasks) {
-    if (task.taskId.trim().length === 0 || task.projectId.trim().length === 0) {
+    if (task.taskId.trim().length === 0) {
       throw new Error('TASK_AND_PROJECT_ID_REQUIRED');
     }
-    allProjects.add(task.projectId);
+
+    const isWarranty = task.taskOriginKind === 'WARRANTY_DLP';
+    let resolvedProjectId = '';
+    let resolvedOriginProjectId: string | null = null;
+
+    if (isWarranty) {
+      const originProj = (task.originProjectId ?? '').trim();
+      if (originProj.length === 0) {
+        throw new Error('WARRANTY_DLP_ORIGIN_PROJECT_REQUIRED');
+      }
+      resolvedOriginProjectId = originProj;
+      resolvedProjectId = (task.projectId ?? originProj).trim() || originProj;
+      allWarrantyOrigins.add(originProj);
+    } else {
+      const projId = (task.projectId ?? '').trim();
+      if (projId.length === 0) {
+        throw new Error('TASK_AND_PROJECT_ID_REQUIRED');
+      }
+      resolvedProjectId = projId;
+      resolvedOriginProjectId =
+        task.originProjectId !== undefined &&
+        task.originProjectId !== null &&
+        task.originProjectId.trim().length > 0
+          ? task.originProjectId.trim()
+          : null;
+      allProjects.add(projId);
+    }
+
     const verdict = task.qaVerdict ?? 'APPROVED';
     if (verdict === 'REJECTED') {
       continue;
     }
 
     if (task.normMaturityStatus === 'SHADOW_RUN') {
-      const list = shadowTasksByProject.get(task.projectId) ?? [];
-      list.push(task);
-      shadowTasksByProject.set(task.projectId, list);
+      const groupKey = isWarranty
+        ? `W:${resolvedOriginProjectId!}`
+        : `P:${resolvedProjectId}`;
+      const existing = shadowTasksByGroup.get(groupKey);
+      if (existing !== undefined) {
+        existing.tasks.push(task);
+      } else {
+        shadowTasksByGroup.set(groupKey, {
+          isWarranty,
+          projectOrOriginId: isWarranty ? resolvedOriginProjectId! : resolvedProjectId,
+          tasks: [task],
+        });
+      }
       continue;
     }
 
@@ -503,31 +652,38 @@ export function computeFieldEmployeeMonthlyPayroll(
       conditionsBps,
     );
 
+    const rawItem: RawLiveTask = {
+      input: task,
+      isWarranty,
+      projectId: resolvedProjectId,
+      originProjectId: resolvedOriginProjectId,
+      crewSplitBps,
+      conditionsBps,
+      pieceCents: taskPiece,
+    };
+
     if (verdict === 'NEED_INSPECTION') {
-      deferredLiveTasks.push({
-        input: task,
-        crewSplitBps,
-        conditionsBps,
-        pieceCents: taskPiece,
-      });
+      deferredLiveTasks.push(rawItem);
     } else {
-      acceptedLiveTasks.push({
-        input: task,
-        crewSplitBps,
-        conditionsBps,
-        pieceCents: taskPiece,
-      });
+      acceptedLiveTasks.push(rawItem);
       pieceCents += taskPiece;
-      addMapBigInt(projectPieceLive, task.projectId, taskPiece);
+      if (isWarranty) {
+        addMapBigInt(warrantyPieceLive, resolvedOriginProjectId!, taskPiece);
+      } else {
+        addMapBigInt(projectPieceLive, resolvedProjectId, taskPiece);
+      }
     }
   }
 
   // Build SHADOW_RUN observations (03 §3.2, §11.4, TV-07b)
   const shadowRunObservations: ShadowRunObservation[] = [];
-  const sortedShadowProjectIds = [...shadowTasksByProject.keys()].sort();
-  for (const projId of sortedShadowProjectIds) {
-    const pTasks = shadowTasksByProject.get(projId) ?? [];
-    const projTotalTenths = projectShadowMinutesTenths.get(projId) ?? 0;
+  const sortedShadowGroupKeys = [...shadowTasksByGroup.keys()].sort();
+  for (const groupKey of sortedShadowGroupKeys) {
+    const group = shadowTasksByGroup.get(groupKey)!;
+    const pTasks = group.tasks;
+    const projTotalTenths = group.isWarranty
+      ? (warrantyShadowMinutesTenths.get(group.projectOrOriginId) ?? 0)
+      : (projectShadowMinutesTenths.get(group.projectOrOriginId) ?? 0);
 
     const obsTenthsByTask = pTasks.map((t) => {
       const obs =
@@ -539,7 +695,9 @@ export function computeFieldEmployeeMonthlyPayroll(
       return { task: t, obsTenths: obs };
     });
 
-    const pBaseShadow = projectBaseShadow.get(projId);
+    const pBaseShadow = group.isWarranty
+      ? warrantyBaseShadow.get(group.projectOrOriginId)
+      : projectBaseShadow.get(group.projectOrOriginId);
     const allocatedShadowPay =
       pBaseShadow !== undefined
         ? allocateLargestRemainder(
@@ -558,7 +716,7 @@ export function computeFieldEmployeeMonthlyPayroll(
           : roundHalfUpPos(input.baseDailyRateCents * BigInt(obsTenths), 4800n);
 
       shadowRunObservations.push({
-        projectId: projId,
+        projectId: group.projectOrOriginId,
         employeeId: input.employeeId,
         periodKey: input.periodKey,
         taskId: task.taskId,
@@ -596,27 +754,15 @@ export function computeFieldEmployeeMonthlyPayroll(
 
   const deferredCarryovers: DeferredTaskCarryover[] = deferredLiveTasks.map((dt) => ({
     taskId: dt.input.taskId,
-    projectId: dt.input.projectId,
+    projectId: dt.projectId,
     deferredFromPeriodKey: input.periodKey,
     stage: dt.input.stage,
     taskOriginKind: dt.input.taskOriginKind,
     deferredPieceCents: dt.pieceCents,
     priorBaseTopupOffsetCents: deferredOffsetsMap.get(dt.input.taskId) ?? 0n,
+    periodBaseTopupCents: baseTopupCents,
   }));
 
-  // 5. Decompose excessCents across accepted live tasks via Largest Remainder (03 §3.3)
-  const excessShares =
-    acceptedLiveTasks.length > 0
-      ? allocateLargestRemainder(
-          excessCents,
-          acceptedLiveTasks.map((t) => ({
-            id: t.input.taskId,
-            weight: t.pieceCents,
-          })),
-        )
-      : new Map<string, bigint>();
-
-  const taskBreakdowns: EvaluatedLiveTaskBreakdown[] = [];
   const ledgerTransactions: LedgerTransactionInput[] = [];
 
   if (baseWorkedCents > 0n) {
@@ -635,6 +781,7 @@ export function computeFieldEmployeeMonthlyPayroll(
 
   const projectMotivationAccrued = new Map<string, bigint>();
   const projectMotivationPaidNow = new Map<string, bigint>();
+  const warrantyMotivationPaid = new Map<string, bigint>();
 
   let heldExcessCents = 0n;
   let availExcessCents = 0n;
@@ -642,7 +789,269 @@ export function computeFieldEmployeeMonthlyPayroll(
   let reworkDeductCents = 0n;
   let zeroDefectAvailCents = 0n;
   let zeroDefectHeldCents = 0n;
-  let runningStreak = input.initialZeroDefectStreak ?? 0;
+  let netDeferredCreditAvailCents = 0n;
+  let netDeferredCreditHeldCents = 0n;
+  let runningStreak = input.selfDefectOccurredInPeriod === true ? 0 : initialStreak;
+
+  // 5. Approved deferred tasks from prior period (Rule F Month 2, TV-04b, RT-S1-025)
+  interface PreparedDeferredTask {
+    readonly def: ApprovedDeferredTaskInput;
+    readonly isWarranty: boolean;
+    readonly projectId: string;
+    readonly originProjectId: string | null;
+    readonly defPiece: bigint;
+  }
+
+  const preparedDeferred: PreparedDeferredTask[] = [];
+  const deferredByPeriod = new Map<string, PreparedDeferredTask[]>();
+
+  for (const def of input.approvedDeferredTasks ?? []) {
+    if (def.deferredFromPeriodKey >= input.periodKey) {
+      throw new Error(
+        `DEFERRED_TASK_MUST_COME_FROM_PRIOR_PERIOD:${def.deferredFromPeriodKey}`,
+      );
+    }
+    if (
+      def.priorBaseTopupOffsetCents !== undefined &&
+      def.priorBaseTopupOffsetCents < 0n
+    ) {
+      throw new RangeError('NEGATIVE_PRIOR_BASE_TOPUP_OFFSET');
+    }
+    if (
+      def.priorPeriodExcessCeilingCents !== undefined &&
+      def.priorPeriodExcessCeilingCents < 0n
+    ) {
+      throw new RangeError('NEGATIVE_PRIOR_PERIOD_EXCESS_CEILING');
+    }
+
+    const isWarranty = def.taskOriginKind === 'WARRANTY_DLP';
+    let resolvedProjectId = '';
+    let resolvedOriginProjectId: string | null = null;
+    if (isWarranty) {
+      const originProj = (def.originProjectId ?? '').trim();
+      if (originProj.length === 0) {
+        throw new Error('WARRANTY_DLP_ORIGIN_PROJECT_REQUIRED');
+      }
+      resolvedOriginProjectId = originProj;
+      resolvedProjectId = (def.projectId ?? originProj).trim() || originProj;
+      allWarrantyOrigins.add(originProj);
+    } else {
+      const projId = (def.projectId ?? '').trim();
+      if (projId.length === 0) {
+        throw new Error('TASK_AND_PROJECT_ID_REQUIRED');
+      }
+      resolvedProjectId = projId;
+      allProjects.add(projId);
+    }
+
+    const defPiece = computeTaskPieceCents(
+      def.acceptedNormMinutesTenths,
+      def.crewSplitBps ?? 10000,
+      rules.standard_hour_rate_cents,
+      def.conditionsBps ?? 10000,
+    );
+
+    const item: PreparedDeferredTask = {
+      def,
+      isWarranty,
+      projectId: resolvedProjectId,
+      originProjectId: resolvedOriginProjectId,
+      defPiece,
+    };
+    preparedDeferred.push(item);
+    const list = deferredByPeriod.get(def.deferredFromPeriodKey) ?? [];
+    list.push(item);
+    deferredByPeriod.set(def.deferredFromPeriodKey, list);
+  }
+
+  const netCreditByDeferredTaskId = new Map<string, bigint>();
+  const periodRemainingCeiling = new Map<string, bigint>();
+
+  for (const [pKey, group] of deferredByPeriod) {
+    const periodCeiling = lookupPeriodBigInt(
+      input.priorPeriodExcessCeilingByPeriod,
+      pKey,
+    );
+    if (periodCeiling !== undefined) {
+      if (periodCeiling < 0n) {
+        throw new RangeError('NEGATIVE_PRIOR_PERIOD_EXCESS_CEILING');
+      }
+      periodRemainingCeiling.set(pKey, periodCeiling);
+    }
+
+    const batchTopup = lookupPeriodBigInt(input.priorPeriodBaseTopupByPeriod, pKey);
+    if (batchTopup !== undefined) {
+      if (batchTopup < 0n) {
+        throw new RangeError('NEGATIVE_PRIOR_BASE_TOPUP_OFFSET');
+      }
+      let sumDefPiece = 0n;
+      for (const item of group) {
+        sumDefPiece += item.defPiece;
+      }
+      const batchOffset = batchTopup < sumDefPiece ? batchTopup : sumDefPiece;
+      const batchNetTotal = sumDefPiece - batchOffset;
+
+      if (batchNetTotal === 0n || sumDefPiece === 0n) {
+        for (const item of group) {
+          netCreditByDeferredTaskId.set(item.def.taskId, 0n);
+        }
+      } else {
+        const alloc = allocateLargestRemainder(
+          batchNetTotal,
+          group.map((item) => ({
+            id: item.def.taskId,
+            weight: item.defPiece,
+          })),
+        );
+        for (const item of group) {
+          netCreditByDeferredTaskId.set(
+            item.def.taskId,
+            alloc.get(item.def.taskId) ?? 0n,
+          );
+        }
+      }
+    } else {
+      for (const item of group) {
+        const offset = item.def.priorBaseTopupOffsetCents ?? 0n;
+        const netCredit = item.defPiece > offset ? item.defPiece - offset : 0n;
+        netCreditByDeferredTaskId.set(item.def.taskId, netCredit);
+      }
+    }
+  }
+
+  for (const item of preparedDeferred) {
+    const { def, isWarranty, projectId, originProjectId, defPiece } = item;
+    const netCredit = netCreditByDeferredTaskId.get(def.taskId) ?? 0n;
+    const holdBps = resolveEscrowHoldBps(rules, def.stage, def.taskOriginKind);
+    const closed = def.milestonePassedInPeriod === true || holdBps === 0;
+
+    let defHeld = closed ? 0n : floorBps(netCredit, holdBps);
+    if (
+      def.priorPeriodExcessCeilingCents !== undefined &&
+      defHeld > def.priorPeriodExcessCeilingCents
+    ) {
+      defHeld = def.priorPeriodExcessCeilingCents;
+    }
+    const remPeriodCeil = periodRemainingCeiling.get(def.deferredFromPeriodKey);
+    if (remPeriodCeil !== undefined) {
+      if (defHeld > remPeriodCeil) {
+        defHeld = remPeriodCeil;
+      }
+      periodRemainingCeiling.set(def.deferredFromPeriodKey, remPeriodCeil - defHeld);
+    }
+    if (defHeld > netCredit) {
+      defHeld = netCredit;
+    }
+    const defAvail = netCredit - defHeld;
+
+    const defHasDefect =
+      def.hasSelfDefect === true || input.selfDefectOccurredInPeriod === true;
+    if (defHasDefect) {
+      runningStreak = 0;
+    }
+    const defStreak = defHasDefect ? 0 : (def.streakBeforeSubmission ?? runningStreak);
+    const defZdbCents =
+      !defHasDefect && defStreak >= rules.zero_defect_nodes
+        ? floorBps(defPiece, rules.zero_defect_bps)
+        : 0n;
+    const defZdbAvail = closed ? defZdbCents : 0n;
+    const defZdbHeld = closed ? 0n : defZdbCents;
+
+    if (!defHasDefect && def.completesNodeFirstPass === true) {
+      runningStreak = defStreak + 1;
+    }
+
+    netDeferredCreditAvailCents += defAvail;
+    netDeferredCreditHeldCents += defHeld;
+    zeroDefectAvailCents += defZdbAvail;
+    zeroDefectHeldCents += defZdbHeld;
+
+    const txProjectId = isWarranty ? null : projectId;
+    const txOriginProjectId = isWarranty ? originProjectId : null;
+
+    if (isWarranty) {
+      addMapBigInt(warrantyMotivationPaid, originProjectId!, defAvail + defZdbAvail);
+    } else {
+      addMapBigInt(
+        projectMotivationAccrued,
+        projectId,
+        netCredit + defZdbAvail + defZdbHeld,
+      );
+      addMapBigInt(projectMotivationPaidNow, projectId, defAvail + defZdbAvail);
+    }
+
+    if (defAvail > 0n) {
+      ledgerTransactions.push({
+        id: `TX-DEF-AVAIL-${input.periodKey}-${input.employeeId}-${def.taskId}`,
+        employeeId: input.employeeId,
+        projectId: txProjectId,
+        originProjectId: txOriginProjectId,
+        periodKey: input.periodKey,
+        bucket: 'AVAILABLE',
+        txType: 'PIECE_EXCESS_AVAILABLE',
+        amountCents: defAvail,
+        sourceRef: def.taskId,
+        rulesVersionId,
+      });
+    }
+    if (defHeld > 0n) {
+      ledgerTransactions.push({
+        id: `TX-DEF-HELD-${input.periodKey}-${input.employeeId}-${def.taskId}`,
+        employeeId: input.employeeId,
+        projectId: txProjectId,
+        originProjectId: txOriginProjectId,
+        periodKey: input.periodKey,
+        bucket: 'HELD',
+        txType: 'PIECE_EXCESS_HELD',
+        amountCents: defHeld,
+        sourceRef: def.taskId,
+        rulesVersionId,
+      });
+    }
+    if (defZdbCents > 0n) {
+      if (closed) {
+        ledgerTransactions.push({
+          id: `TX-DEF-ZDB-${input.periodKey}-${input.employeeId}-${def.taskId}`,
+          employeeId: input.employeeId,
+          projectId: txProjectId,
+          originProjectId: txOriginProjectId,
+          periodKey: input.periodKey,
+          bucket: 'AVAILABLE',
+          txType: 'ZERO_DEFECT_BONUS',
+          amountCents: defZdbAvail,
+          sourceRef: def.taskId,
+          rulesVersionId,
+        });
+      } else {
+        ledgerTransactions.push({
+          id: `TX-DEF-ZDB-HELD-${input.periodKey}-${input.employeeId}-${def.taskId}`,
+          employeeId: input.employeeId,
+          projectId: txProjectId,
+          originProjectId: txOriginProjectId,
+          periodKey: input.periodKey,
+          bucket: 'HELD',
+          txType: 'ZERO_DEFECT_BONUS',
+          amountCents: defZdbHeld,
+          sourceRef: def.taskId,
+          rulesVersionId,
+        });
+      }
+    }
+  }
+
+  // 6. Decompose excessCents across accepted live tasks via Largest Remainder (03 §3.3)
+  const excessShares =
+    acceptedLiveTasks.length > 0
+      ? allocateLargestRemainder(
+          excessCents,
+          acceptedLiveTasks.map((t) => ({
+            id: t.input.taskId,
+            weight: t.pieceCents,
+          })),
+        )
+      : new Map<string, bigint>();
+
+  const taskBreakdowns: EvaluatedLiveTaskBreakdown[] = [];
 
   for (const item of acceptedLiveTasks) {
     const t = item.input;
@@ -652,9 +1061,20 @@ export function computeFieldEmployeeMonthlyPayroll(
     const initialAvail = taskExcess - initialHeld;
 
     const reworkDeduct = t.inPeriodReworkDeductCents ?? 0n;
-    if (reworkDeduct < 0n || reworkDeduct > initialHeld) {
+    if (reworkDeduct < 0n) {
+      throw new RangeError(`NEGATIVE_IN_PERIOD_REWORK_DEDUCT: task=${t.taskId}`);
+    }
+    if (reworkDeduct > initialHeld) {
       throw new Error(
-        `INVALID_IN_PERIOD_REWORK_DEDUCT: task=${t.taskId} deduct=${reworkDeduct.toString()} initialHeld=${initialHeld.toString()}`,
+        `REWORK_DEDUCT_EXCEEDS_TASK_HELD: task=${t.taskId} deduct=${reworkDeduct.toString()} initialHeld=${initialHeld.toString()}`,
+      );
+    }
+
+    let reworkReason: string | null = null;
+    if (reworkDeduct > 0n) {
+      reworkReason = assertDirectorApproval(
+        t.inPeriodReworkApproval ?? input.reworkApproval,
+        `IN_PERIOD_REWORK_DEDUCT task=${t.taskId}`,
       );
     }
 
@@ -664,17 +1084,26 @@ export function computeFieldEmployeeMonthlyPayroll(
     const finalHeld = milestoneClosed ? 0n : heldAfterRework;
     const finalAvail = initialAvail + holdRelease;
 
-    const streakAtSubmission = t.streakBeforeSubmission ?? runningStreak;
+    // RT-S1-026: check defect BEFORE computing ZERO_DEFECT_BONUS
+    const taskHasDefect =
+      reworkDeduct > 0n ||
+      t.hasSelfDefect === true ||
+      input.selfDefectOccurredInPeriod === true;
+    if (taskHasDefect) {
+      runningStreak = 0;
+    }
+
+    const streakAtSubmission = taskHasDefect
+      ? 0
+      : (t.streakBeforeSubmission ?? runningStreak);
     const zdbCents =
-      streakAtSubmission >= rules.zero_defect_nodes
+      !taskHasDefect && streakAtSubmission >= rules.zero_defect_nodes
         ? floorBps(item.pieceCents, rules.zero_defect_bps)
         : 0n;
     const zdbAvail = milestoneClosed ? zdbCents : 0n;
     const zdbHeld = milestoneClosed ? 0n : zdbCents;
 
-    if (reworkDeduct > 0n) {
-      runningStreak = 0;
-    } else if (t.completesNodeFirstPass === true) {
+    if (!taskHasDefect && t.completesNodeFirstPass === true) {
       runningStreak = streakAtSubmission + 1;
     }
 
@@ -685,19 +1114,30 @@ export function computeFieldEmployeeMonthlyPayroll(
     zeroDefectAvailCents += zdbAvail;
     zeroDefectHeldCents += zdbHeld;
 
-    // Project motivation tracking: net of fault rework deduction on this milestone
-    addMapBigInt(
-      projectMotivationAccrued,
-      t.projectId,
-      finalAvail + finalHeld + zdbAvail + zdbHeld,
-    );
-    addMapBigInt(projectMotivationPaidNow, t.projectId, finalAvail + zdbAvail);
+    const txProjectId = item.isWarranty ? null : item.projectId;
+    const txOriginProjectId = item.isWarranty ? item.originProjectId : null;
+
+    if (item.isWarranty) {
+      addMapBigInt(
+        warrantyMotivationPaid,
+        item.originProjectId!,
+        finalAvail + zdbAvail,
+      );
+    } else {
+      addMapBigInt(
+        projectMotivationAccrued,
+        item.projectId,
+        finalAvail + finalHeld + zdbAvail + zdbHeld,
+      );
+      addMapBigInt(projectMotivationPaidNow, item.projectId, finalAvail + zdbAvail);
+    }
 
     if (initialAvail > 0n) {
       ledgerTransactions.push({
         id: `TX-EX-AVAIL-${input.periodKey}-${input.employeeId}-${t.taskId}`,
         employeeId: input.employeeId,
-        projectId: t.projectId,
+        projectId: txProjectId,
+        originProjectId: txOriginProjectId,
         periodKey: input.periodKey,
         bucket: 'AVAILABLE',
         txType: 'PIECE_EXCESS_AVAILABLE',
@@ -710,7 +1150,8 @@ export function computeFieldEmployeeMonthlyPayroll(
       ledgerTransactions.push({
         id: `TX-EX-HELD-${input.periodKey}-${input.employeeId}-${t.taskId}`,
         employeeId: input.employeeId,
-        projectId: t.projectId,
+        projectId: txProjectId,
+        originProjectId: txOriginProjectId,
         periodKey: input.periodKey,
         bucket: 'HELD',
         txType: 'PIECE_EXCESS_HELD',
@@ -720,24 +1161,42 @@ export function computeFieldEmployeeMonthlyPayroll(
       });
     }
     if (reworkDeduct > 0n) {
-      ledgerTransactions.push({
-        id: `TX-RWK-DEDUCT-${input.periodKey}-${input.employeeId}-${t.taskId}`,
-        employeeId: input.employeeId,
-        projectId: t.projectId,
-        periodKey: input.periodKey,
-        bucket: 'HELD',
-        txType: 'REWORK_DEDUCT',
-        amountCents: -reworkDeduct,
-        sourceRef: t.taskId,
-        rulesVersionId,
-      });
+      const reworkSourceRef = (t.inPeriodReworkId ?? t.taskId).trim();
+      if (reworkSourceRef.length === 0) {
+        throw new Error('REWORK_ID_REQUIRED');
+      }
+      const alreadyPosted = hasActiveReworkDeductInLedger(
+        input.existingLedgerState,
+        input.employeeId,
+        reworkSourceRef,
+      );
+      if (!alreadyPosted) {
+        ledgerTransactions.push({
+          id:
+            t.inPeriodReworkId !== undefined
+              ? `TX-RWK-DEDUCT-${reworkSourceRef}`
+              : `TX-RWK-DEDUCT-${input.periodKey}-${input.employeeId}-${t.taskId}`,
+          employeeId: input.employeeId,
+          projectId: txProjectId,
+          originProjectId: txOriginProjectId ?? item.projectId,
+          periodKey: input.periodKey,
+          bucket: 'HELD',
+          txType: 'REWORK_DEDUCT',
+          amountCents: -reworkDeduct,
+          sourceRef: reworkSourceRef,
+          rulesVersionId,
+          status: 'APPROVED',
+          reason: reworkReason,
+        });
+      }
     }
     if (holdRelease > 0n) {
       ledgerTransactions.push(
         {
           id: `TX-HOLD-REL-H-${input.periodKey}-${input.employeeId}-${t.taskId}`,
           employeeId: input.employeeId,
-          projectId: t.projectId,
+          projectId: txProjectId,
+          originProjectId: txOriginProjectId,
           periodKey: input.periodKey,
           bucket: 'HELD',
           txType: 'HOLD_RELEASE',
@@ -748,7 +1207,8 @@ export function computeFieldEmployeeMonthlyPayroll(
         {
           id: `TX-HOLD-REL-A-${input.periodKey}-${input.employeeId}-${t.taskId}`,
           employeeId: input.employeeId,
-          projectId: t.projectId,
+          projectId: txProjectId,
+          originProjectId: txOriginProjectId,
           periodKey: input.periodKey,
           bucket: 'AVAILABLE',
           txType: 'HOLD_RELEASE',
@@ -763,7 +1223,8 @@ export function computeFieldEmployeeMonthlyPayroll(
         ledgerTransactions.push({
           id: `TX-ZDB-${input.periodKey}-${input.employeeId}-${t.taskId}`,
           employeeId: input.employeeId,
-          projectId: t.projectId,
+          projectId: txProjectId,
+          originProjectId: txOriginProjectId,
           periodKey: input.periodKey,
           bucket: 'AVAILABLE',
           txType: 'ZERO_DEFECT_BONUS',
@@ -775,7 +1236,8 @@ export function computeFieldEmployeeMonthlyPayroll(
         ledgerTransactions.push({
           id: `TX-ZDB-HELD-${input.periodKey}-${input.employeeId}-${t.taskId}`,
           employeeId: input.employeeId,
-          projectId: t.projectId,
+          projectId: txProjectId,
+          originProjectId: txOriginProjectId,
           periodKey: input.periodKey,
           bucket: 'HELD',
           txType: 'ZERO_DEFECT_BONUS',
@@ -788,7 +1250,8 @@ export function computeFieldEmployeeMonthlyPayroll(
 
     taskBreakdowns.push({
       taskId: t.taskId,
-      projectId: t.projectId,
+      projectId: item.projectId,
+      originProjectId: item.originProjectId,
       stage: t.stage,
       taskOriginKind: t.taskOriginKind,
       acceptedNormMinutesTenths: t.acceptedNormMinutesTenths,
@@ -809,72 +1272,7 @@ export function computeFieldEmployeeMonthlyPayroll(
   }
 
   const endingZeroDefectStreak =
-    input.selfDefectOccurredInPeriod === true || reworkDeductCents > 0n
-      ? 0
-      : runningStreak;
-
-  // 6. Approved deferred tasks from prior period (Rule F Month 2, TV-04b)
-  let netDeferredCreditAvailCents = 0n;
-  let netDeferredCreditHeldCents = 0n;
-
-  for (const def of input.approvedDeferredTasks ?? []) {
-    if (def.deferredFromPeriodKey >= input.periodKey) {
-      throw new Error(
-        `DEFERRED_TASK_MUST_COME_FROM_PRIOR_PERIOD:${def.deferredFromPeriodKey}`,
-      );
-    }
-    if (def.priorBaseTopupOffsetCents < 0n) {
-      throw new RangeError('NEGATIVE_PRIOR_BASE_TOPUP_OFFSET');
-    }
-    allProjects.add(def.projectId);
-
-    const defPiece = computeTaskPieceCents(
-      def.acceptedNormMinutesTenths,
-      def.crewSplitBps ?? 10000,
-      rules.standard_hour_rate_cents,
-      def.conditionsBps ?? 10000,
-    );
-    const netCredit =
-      defPiece > def.priorBaseTopupOffsetCents
-        ? defPiece - def.priorBaseTopupOffsetCents
-        : 0n;
-    const holdBps = resolveEscrowHoldBps(rules, def.stage, def.taskOriginKind);
-    const closed = def.milestonePassedInPeriod === true || holdBps === 0;
-    const defHeld = closed ? 0n : floorBps(netCredit, holdBps);
-    const defAvail = netCredit - defHeld;
-
-    netDeferredCreditAvailCents += defAvail;
-    netDeferredCreditHeldCents += defHeld;
-    addMapBigInt(projectMotivationAccrued, def.projectId, netCredit);
-    addMapBigInt(projectMotivationPaidNow, def.projectId, defAvail);
-
-    if (defAvail > 0n) {
-      ledgerTransactions.push({
-        id: `TX-DEF-AVAIL-${input.periodKey}-${input.employeeId}-${def.taskId}`,
-        employeeId: input.employeeId,
-        projectId: def.projectId,
-        periodKey: input.periodKey,
-        bucket: 'AVAILABLE',
-        txType: 'PIECE_EXCESS_AVAILABLE',
-        amountCents: defAvail,
-        sourceRef: def.taskId,
-        rulesVersionId,
-      });
-    }
-    if (defHeld > 0n) {
-      ledgerTransactions.push({
-        id: `TX-DEF-HELD-${input.periodKey}-${input.employeeId}-${def.taskId}`,
-        employeeId: input.employeeId,
-        projectId: def.projectId,
-        periodKey: input.periodKey,
-        bucket: 'HELD',
-        txType: 'PIECE_EXCESS_HELD',
-        amountCents: defHeld,
-        sourceRef: def.taskId,
-        rulesVersionId,
-      });
-    }
-  }
+    input.selfDefectOccurredInPeriod === true ? 0 : runningStreak;
 
   // 7. Prior-period ESCROW_RELEASE (Rule A), EOP_BONUS, and OVERTIME_APPROVED
   let escrowReleaseCents = input.escrowReleaseCents ?? 0n;
@@ -907,14 +1305,27 @@ export function computeFieldEmployeeMonthlyPayroll(
   if (eopBonusCents < 0n) {
     throw new RangeError('NEGATIVE_EOP_BONUS');
   }
-  if (eopBonusCents > 0n && input.eopBonusProjectId !== undefined) {
-    allProjects.add(input.eopBonusProjectId);
-    addMapBigInt(projectMotivationAccrued, input.eopBonusProjectId, eopBonusCents);
-    addMapBigInt(projectMotivationPaidNow, input.eopBonusProjectId, eopBonusCents);
+  let resolvedEopReason: string | null = null;
+  if (eopBonusCents > 0n) {
+    resolvedEopReason = assertDirectorApproval(
+      input.eopApproval,
+      `EOP_BONUS employee=${input.employeeId}`,
+    );
+    if (input.eopBonusProjectId !== undefined) {
+      allProjects.add(input.eopBonusProjectId);
+      addMapBigInt(projectMotivationAccrued, input.eopBonusProjectId, eopBonusCents);
+      addMapBigInt(projectMotivationPaidNow, input.eopBonusProjectId, eopBonusCents);
+    }
   }
   for (const eb of input.projectEopBonuses ?? []) {
     if (eb.amountCents < 0n) {
       throw new RangeError('NEGATIVE_EOP_BONUS');
+    }
+    if (eb.amountCents > 0n) {
+      resolvedEopReason = assertDirectorApproval(
+        eb.approval ?? input.eopApproval,
+        `EOP_BONUS project=${eb.projectId} employee=${input.employeeId}`,
+      );
     }
     allProjects.add(eb.projectId);
     eopBonusCents += eb.amountCents;
@@ -932,6 +1343,8 @@ export function computeFieldEmployeeMonthlyPayroll(
       amountCents: eopBonusCents,
       sourceRef: `EOP:${input.periodKey}`,
       rulesVersionId,
+      status: 'APPROVED',
+      reason: resolvedEopReason,
     });
   }
 
@@ -940,13 +1353,14 @@ export function computeFieldEmployeeMonthlyPayroll(
     if (input.overtime.amountCents < 0n) {
       throw new RangeError('NEGATIVE_OVERTIME_AMOUNT');
     }
-    if (
-      input.overtime.approvalStatus !== 'APPROVED' ||
-      input.overtime.approvedByRole !== 'DIRECTOR' ||
-      input.overtime.reason.trim().length < 3
-    ) {
-      throw new Error('OVERTIME_DIRECTOR_APPROVAL_REQUIRED');
-    }
+    const otReason = assertDirectorApproval(
+      {
+        status: input.overtime.approvalStatus,
+        actorRole: input.overtime.approvedByRole,
+        reason: input.overtime.reason,
+      },
+      'OVERTIME_DIRECTOR_APPROVAL_REQUIRED',
+    );
     overtimeApprovedCents = input.overtime.amountCents;
     if (overtimeApprovedCents > 0n) {
       ledgerTransactions.push({
@@ -959,7 +1373,8 @@ export function computeFieldEmployeeMonthlyPayroll(
         amountCents: overtimeApprovedCents,
         sourceRef: `OT:${input.periodKey}`,
         rulesVersionId,
-        reason: input.overtime.reason.trim(),
+        status: 'APPROVED',
+        reason: otReason,
       });
     }
   }
@@ -980,6 +1395,7 @@ export function computeFieldEmployeeMonthlyPayroll(
     openDebts: input.openDebts ?? [],
     originProjectStatuses: input.originProjectStatuses,
     isOffboarding: input.isOffboarding,
+    directorApproval: input.debtApproval,
   });
 
   const availableBonusPoolCents = debtRecovery.availableBonusPoolCents;
@@ -1013,7 +1429,7 @@ export function computeFieldEmployeeMonthlyPayroll(
     input.employerBurdenComponents,
   );
 
-  // 9. Signals [P5] and Project Allocations (SILENT_LEDGER_TAG, 03 §3.2, §3.6)
+  // 9. Signals [P5], Project Allocations & Warranty Corporate P7_MARGIN Allocations (03 §2.8, §3.2, §3.6)
   const signals: PayrollSignal[] = [];
   const monthlyPieceToBaseBps =
     baseLiveCents > 0n ? Number((pieceCents * 10000n) / baseLiveCents) : null;
@@ -1044,26 +1460,40 @@ export function computeFieldEmployeeMonthlyPayroll(
     }
   }
 
-  const burdenWeights: WeightedItem[] = sortedProjects.map((projId) => {
-    const pBase =
-      (projectBaseShadow.get(projId) ?? 0n) + (projectBaseLive.get(projId) ?? 0n);
-    const pMotPaid = projectMotivationPaidNow.get(projId) ?? 0n;
-    return {
-      id: projId,
-      weight: pBase + pMotPaid,
-    };
-  });
-  const totalProjectWeight = burdenWeights.reduce((acc, w) => acc + w.weight, 0n);
-  const projectBurdenMap =
-    sortedProjects.length > 0 && totalProjectWeight > 0n
+  const sortedWarrantyOrigins = [...allWarrantyOrigins].sort();
+  const burdenWeights: WeightedItem[] = [
+    ...sortedProjects.map((projId) => {
+      const pBase =
+        (projectBaseShadow.get(projId) ?? 0n) + (projectBaseLive.get(projId) ?? 0n);
+      const pMotPaid = projectMotivationPaidNow.get(projId) ?? 0n;
+      return {
+        id: `P:${projId}`,
+        weight: pBase + pMotPaid,
+      };
+    }),
+    ...sortedWarrantyOrigins.map((originProjId) => {
+      const wBase =
+        (warrantyBaseShadow.get(originProjId) ?? 0n) +
+        (warrantyBaseLive.get(originProjId) ?? 0n);
+      const wMotPaid = warrantyMotivationPaid.get(originProjId) ?? 0n;
+      return {
+        id: `W:${originProjId}`,
+        weight: wBase + wMotPaid,
+      };
+    }),
+  ];
+
+  const totalAllocationWeight = burdenWeights.reduce((acc, w) => acc + w.weight, 0n);
+  const combinedBurdenMap =
+    burdenWeights.length > 0 && totalAllocationWeight > 0n
       ? allocateLargestRemainder(employerBurdenCents, burdenWeights)
       : new Map<string, bigint>();
 
-  if (sortedProjects.length > 1 && employerBurdenCents > 0n) {
+  if (burdenWeights.length > 1 && employerBurdenCents > 0n) {
     signals.push({
       code: 'SLIP_FIRST_PROJECT_ALLOCATION',
       severity: 'SILENT_LEDGER_TAG',
-      detail: `employeeId=${input.employeeId} period=${input.periodKey} projects=${sortedProjects.join(',')}`,
+      detail: `employeeId=${input.employeeId} period=${input.periodKey} targets=${burdenWeights.map((w) => w.id).join(',')}`,
     });
   }
 
@@ -1078,9 +1508,41 @@ export function computeFieldEmployeeMonthlyPayroll(
       pieceLiveCents: projectPieceLive.get(projId) ?? 0n,
       motivationAccruedCents: projectMotivationAccrued.get(projId) ?? 0n,
       motivationPaidNowCents: projectMotivationPaidNow.get(projId) ?? 0n,
-      employerBurdenCents: projectBurdenMap.get(projId) ?? 0n,
+      employerBurdenCents: combinedBurdenMap.get(`P:${projId}`) ?? 0n,
     };
   });
+
+  const warrantyMarginAllocations: WarrantyMarginAllocation[] =
+    sortedWarrantyOrigins.map((originProjId) => {
+      const wBaseShadow = warrantyBaseShadow.get(originProjId) ?? 0n;
+      const wBaseLive = warrantyBaseLive.get(originProjId) ?? 0n;
+      const wBaseWorked = wBaseShadow + wBaseLive;
+      const wMotPaid = warrantyMotivationPaid.get(originProjId) ?? 0n;
+      const directLaborCents = wBaseWorked + wMotPaid;
+      const wBurdenCents = combinedBurdenMap.get(`W:${originProjId}`) ?? 0n;
+      const totalCorporateChargeCents = directLaborCents + wBurdenCents;
+
+      signals.push({
+        code: 'POST_PROJECT_WARRANTY_COST',
+        severity: 'SILENT_LEDGER_TAG',
+        originProjectId: originProjId,
+        detail: `employeeId=${input.employeeId} originProjectId=${originProjId} directLaborCents=${directLaborCents.toString()} employerBurdenCents=${wBurdenCents.toString()} totalCorporateChargeCents=${totalCorporateChargeCents.toString()}`,
+      });
+
+      return {
+        originProjectId: originProjId,
+        targetCorporatePocket: 'P7_MARGIN',
+        baseShadowCents: wBaseShadow,
+        baseLiveCents: wBaseLive,
+        baseWorkedCents: wBaseWorked,
+        pieceLiveCents: warrantyPieceLive.get(originProjId) ?? 0n,
+        motivationPaidCents: wMotPaid,
+        directLaborCents,
+        employerBurdenCents: wBurdenCents,
+        totalCorporateChargeCents,
+        originProjectBudgetMutationCents: 0n,
+      };
+    });
 
   ledgerTransactions.push(...debtRecovery.ledgerTransactions);
 
@@ -1126,6 +1588,7 @@ export function computeFieldEmployeeMonthlyPayroll(
     deferredCarryovers,
     shadowRunObservations,
     projectAllocations,
+    warrantyMarginAllocations,
     ledgerTransactions,
     signals,
   };
@@ -1145,6 +1608,7 @@ export interface ItrTimeEntryInput {
 
 export interface ItrQualityBonusInput {
   readonly coefficientBps: number;
+  readonly capBps?: number | null | undefined;
   readonly approvalStatus: ApprovalStatus;
   readonly approvedByRole: EmployeeRole;
   readonly reason: string;
@@ -1157,6 +1621,8 @@ export interface ComputeItrMonthlyPayrollInput {
   readonly hourlyRateCents: bigint;
   readonly timeEntries: readonly ItrTimeEntryInput[];
   readonly qualityBonus?: ItrQualityBonusInput | undefined;
+  readonly itrQualityBonusCapBps?: number | null | undefined;
+  readonly employerBurdenComponents?: readonly EmployerBurdenComponentInput[] | undefined;
   readonly rules: Pick<RulesParameters, 'itr_bonus_target_bps' | 'employer_burden_bps'>;
 }
 
@@ -1193,7 +1659,7 @@ export function computeItrMonthlyPayroll(
     throw new Error(`INVALID_ITR_ROLE:${input.role}`);
   }
   if (input.hourlyRateCents <= 0n) {
-    throw new RangeError('ITR_HOURLY_RATE_MUST_BE_POSITIVE');
+    throw new RangeError('INVALID_COMPENSATION_RATE: ITR_HOURLY_RATE_MUST_BE_POSITIVE');
   }
 
   let totalMinutes = 0;
@@ -1231,6 +1697,20 @@ export function computeItrMonthlyPayroll(
   const itrPayCents = p5TimePayCents + p6PresalesTimePayCents + p6InternalTimePayCents;
   let itrQualityBonusCents = 0n;
 
+  const resolvedBonusCapBps =
+    input.itrQualityBonusCapBps ?? input.qualityBonus?.capBps ?? null;
+  if (resolvedBonusCapBps !== null) {
+    if (
+      !Number.isSafeInteger(resolvedBonusCapBps) ||
+      resolvedBonusCapBps < 0 ||
+      resolvedBonusCapBps > 10000
+    ) {
+      throw new RangeError(
+        `INVALID_ITR_QUALITY_BONUS_CAP_BPS:${String(resolvedBonusCapBps)}`,
+      );
+    }
+  }
+
   if (input.qualityBonus !== undefined) {
     const { coefficientBps, approvalStatus, approvedByRole, reason } = input.qualityBonus;
     if (
@@ -1240,19 +1720,27 @@ export function computeItrMonthlyPayroll(
     ) {
       throw new RangeError(`INVALID_ITR_COEFFICIENT_BPS:${String(coefficientBps)}`);
     }
-    if (
-      approvalStatus !== 'APPROVED' ||
-      approvedByRole !== 'DIRECTOR' ||
-      reason.trim().length < 3
-    ) {
-      throw new Error('ITR_BONUS_DIRECTOR_APPROVAL_REQUIRED');
-    }
+    assertDirectorApproval(
+      {
+        status: approvalStatus,
+        actorRole: approvedByRole,
+        reason,
+      },
+      'ITR_BONUS_DIRECTOR_APPROVAL_REQUIRED',
+    );
 
-    itrQualityBonusCents =
+    const rawBonus =
       (itrPayCents *
         BigInt(input.rules.itr_bonus_target_bps) *
         BigInt(coefficientBps)) /
       (10000n * 10000n);
+
+    if (resolvedBonusCapBps !== null) {
+      const maxBonus = floorBps(itrPayCents, resolvedBonusCapBps);
+      itrQualityBonusCents = rawBonus < maxBonus ? rawBonus : maxBonus;
+    } else {
+      itrQualityBonusCents = rawBonus;
+    }
   }
 
   const p6TimePayCents = p6PresalesTimePayCents + p6InternalTimePayCents;
@@ -1269,7 +1757,11 @@ export function computeItrMonthlyPayroll(
   }
 
   const payableCents = itrPayCents + itrQualityBonusCents;
-  const employerBurdenCents = floorBps(payableCents, input.rules.employer_burden_bps);
+  const employerBurdenCents = computeSlipEmployerBurdenCents(
+    payableCents,
+    input.rules,
+    input.employerBurdenComponents,
+  );
 
   return {
     kind: 'ITR_EMPLOYEE',
@@ -1336,6 +1828,10 @@ export interface ActualPocketsBeforeSweepInput {
   readonly P6_COMPANY_EXPENSES: bigint;
 }
 
+export interface CrewEopWeightItem extends WeightedItem {
+  readonly workedMinutes?: number | bigint | undefined;
+}
+
 export interface SettleProjectEopAndSweepInput {
   readonly projectId: string;
   readonly eopSettlementStatus: EopSettlementStatus;
@@ -1343,9 +1839,12 @@ export interface SettleProjectEopAndSweepInput {
   readonly plannedBwpCents: bigint;
   readonly plannedMotivationCents: bigint;
   readonly actualBeforeSweep: ActualPocketsBeforeSweepInput;
-  readonly crewPieceworkWeights: readonly WeightedItem[];
+  readonly crewPieceworkWeights: readonly CrewEopWeightItem[];
+  readonly crewWorkedMinutesWeights?: readonly WeightedItem[] | undefined;
   readonly rules: Pick<RulesParameters, 'eop_crew_share_bps' | 'employer_burden_bps'>;
+  readonly directorApproval?: DirectorApprovalMeta | undefined;
   readonly approvedByDirector?: boolean | undefined;
+  readonly approvedByRole?: EmployeeRole | undefined;
   readonly approvalStatus?: ApprovalStatus | undefined;
   readonly reason?: string | undefined;
 }
@@ -1387,6 +1886,45 @@ export function settleProjectEopAndSweep(
     throw new RangeError('NEGATIVE_REMAINING_BUFFER');
   }
 
+  let pieceworkWeightSum = 0n;
+  const embeddedMinutesWeights: WeightedItem[] = [];
+  for (const item of input.crewPieceworkWeights) {
+    if (item.weight < 0n) {
+      throw new RangeError(`NEGATIVE_WEIGHT:${item.id}`);
+    }
+    pieceworkWeightSum += item.weight;
+    if (item.workedMinutes !== undefined) {
+      if (typeof item.workedMinutes === 'number') {
+        if (!Number.isSafeInteger(item.workedMinutes) || item.workedMinutes < 0) {
+          throw new RangeError(`INVALID_WORKED_MINUTES_WEIGHT:${item.id}`);
+        }
+        embeddedMinutesWeights.push({
+          id: item.id,
+          weight: BigInt(item.workedMinutes),
+        });
+      } else {
+        if (item.workedMinutes < 0n) {
+          throw new RangeError(`INVALID_WORKED_MINUTES_WEIGHT:${item.id}`);
+        }
+        embeddedMinutesWeights.push({ id: item.id, weight: item.workedMinutes });
+      }
+    }
+  }
+
+  const resolvedMinutesWeights: readonly WeightedItem[] =
+    input.crewWorkedMinutesWeights !== undefined &&
+    input.crewWorkedMinutesWeights.length > 0
+      ? input.crewWorkedMinutesWeights
+      : embeddedMinutesWeights;
+
+  let workedMinutesWeightSum = 0n;
+  for (const mw of resolvedMinutesWeights) {
+    if (mw.weight < 0n) {
+      throw new RangeError(`NEGATIVE_WEIGHT:${mw.id}`);
+    }
+    workedMinutesWeightSum += mw.weight;
+  }
+
   const actualDirectLaborCents =
     input.actualBeforeSweep.P1_BWP + input.actualBeforeSweep.P2_MOTIVATION;
   const plannedBwpPlusMotivationCents =
@@ -1412,38 +1950,71 @@ export function settleProjectEopAndSweep(
   let drawCents = 0n;
 
   if (conditionMet) {
-    const statusOk =
-      input.approvalStatus === undefined || input.approvalStatus === 'APPROVED';
-    const approved = input.approvedByDirector === true && statusOk;
+    const isExplicitRejection =
+      input.approvedByDirector === false ||
+      input.approvalStatus === 'REJECTED' ||
+      input.directorApproval?.status === 'REJECTED';
 
-    if (input.approvalStatus === 'PENDING_APPROVAL') {
-      throw new Error('EOP_DIRECTOR_APPROVAL_REQUIRED');
-    }
-    if (approved) {
-      if ((input.reason ?? '').trim().length < 3) {
+    if (isExplicitRejection) {
+      const rejectReason = (input.directorApproval?.reason ?? input.reason ?? '').trim();
+      if (rejectReason.length < 3) {
         throw new Error('EOP_DIRECTOR_REASON_REQUIRED');
       }
-      poolCents = floorBps(remainingBufferCents, input.rules.eop_crew_share_bps);
-      wagesCents =
-        (poolCents * 10000n) / BigInt(10000 + input.rules.employer_burden_bps);
-      burdenCents = floorBps(wagesCents, input.rules.employer_burden_bps);
-      drawCents = wagesCents + burdenCents;
-    } else if (input.approvedByDirector === false) {
-      if ((input.reason ?? '').trim().length < 3) {
-        throw new Error('EOP_DIRECTOR_REASON_REQUIRED');
+      const rejectRole = input.directorApproval?.actorRole ?? input.approvedByRole;
+      if (rejectRole !== undefined && rejectRole !== 'DIRECTOR') {
+        throw new Error('DIRECTOR_APPROVAL_REQUIRED: EOP_DIRECTOR_APPROVAL_REQUIRED');
       }
     } else {
-      throw new Error('EOP_DIRECTOR_APPROVAL_REQUIRED');
+      assertDirectorApproval(
+        resolveDirectorApprovalMeta({
+          directorApproval: input.directorApproval,
+          status: input.approvalStatus,
+          actorRole: input.approvedByRole,
+          reason: input.reason,
+          approvedFlag: input.approvedByDirector,
+        }),
+        'EOP_DIRECTOR_APPROVAL_REQUIRED',
+      );
+
+      if (
+        input.crewPieceworkWeights.length === 0 &&
+        resolvedMinutesWeights.length === 0
+      ) {
+        throw new Error('EOP_CREW_WEIGHTS_REQUIRED');
+      }
+
+      if (pieceworkWeightSum > 0n || workedMinutesWeightSum > 0n) {
+        poolCents = floorBps(remainingBufferCents, input.rules.eop_crew_share_bps);
+        wagesCents =
+          (poolCents * 10000n) / BigInt(10000 + input.rules.employer_burden_bps);
+        burdenCents = floorBps(wagesCents, input.rules.employer_burden_bps);
+        drawCents = wagesCents + burdenCents;
+      }
     }
   }
 
-  const crewSharesByEmployee =
-    input.crewPieceworkWeights.length > 0
-      ? allocateLargestRemainder(wagesCents, input.crewPieceworkWeights)
-      : new Map<string, bigint>();
-
-  if (wagesCents > 0n && input.crewPieceworkWeights.length === 0) {
-    throw new Error('EOP_CREW_WEIGHTS_REQUIRED');
+  let crewSharesByEmployee: ReadonlyMap<string, bigint>;
+  if (wagesCents > 0n && pieceworkWeightSum > 0n) {
+    crewSharesByEmployee = allocateLargestRemainder(
+      wagesCents,
+      input.crewPieceworkWeights,
+    );
+  } else if (wagesCents > 0n && workedMinutesWeightSum > 0n) {
+    crewSharesByEmployee = allocateLargestRemainder(
+      wagesCents,
+      resolvedMinutesWeights,
+    );
+  } else {
+    const zeroMap = new Map<string, bigint>();
+    for (const item of input.crewPieceworkWeights) {
+      zeroMap.set(item.id, 0n);
+    }
+    for (const mw of resolvedMinutesWeights) {
+      if (!zeroMap.has(mw.id)) {
+        zeroMap.set(mw.id, 0n);
+      }
+    }
+    crewSharesByEmployee = zeroMap;
   }
 
   const sweptToMarginCents = remainingBufferCents - drawCents;
@@ -1555,15 +2126,16 @@ export interface ProjectMyPayCardInput {
   readonly payrollRunId: string;
   readonly payrollStatus: PayrollRunStatus;
   readonly fieldSessionMode: FieldSessionMode;
-  readonly viewerEmployeeId?: string | undefined;
+  readonly viewerEmployeeId: string;
   readonly slip: FieldEmployeeMonthlyPayrollResult;
 }
 
 /**
  * Projects `payslip_self` for `Мои начисления / My Pay` (`00 §1.2, §1.3`, `03 §11.6`, `[INV-04]`, `[INV-09]`):
- * - Permitted strictly in `BYOD_PERSONAL_PWA` on `LOCKED` or `PAID` payroll runs (returns `null` otherwise);
+ * - Permitted strictly in `BYOD_PERSONAL_PWA` on `LOCKED` or `PAID` payroll runs for the authenticated `viewerEmployeeId === slip.employeeId` (returns `null` otherwise);
  * - Curtain masked by default (`•••• €`);
- * - Uses strictly the 5 canonical polite plain-language compensation lines (`0` punitive terms).
+ * - Uses strictly the 5 canonical polite plain-language compensation lines (`0` punitive terms),
+ *   aligned with SQL `payslip_self` so `guaranteedHourlyPayCents + approvedBonusToPayCents - reworkCostDeductedFromBonusCents === slip.payableCents`.
  */
 // @invariant [INV-04], [INV-05], [INV-09]
 export function projectMyPayCard(
@@ -1576,7 +2148,8 @@ export function projectMyPayCard(
     return null;
   }
   if (
-    input.viewerEmployeeId !== undefined &&
+    typeof input.viewerEmployeeId !== 'string' ||
+    input.viewerEmployeeId.trim().length === 0 ||
     input.viewerEmployeeId !== input.slip.employeeId
   ) {
     return null;
@@ -1585,8 +2158,11 @@ export function projectMyPayCard(
   const { slip } = input;
   const guaranteedHourlyPayCents = slip.baseWorkedCents;
   const stageBonusWaitingSignoffCents =
-    slip.heldExcessCents + slip.zeroDefectHeldCents + slip.netDeferredCreditHeldCents;
-  const approvedBonusToPayCents = slip.grossBeforeDebtCents - slip.baseWorkedCents;
+    slip.heldExcessCents +
+    (slip.zeroDefectHeldCents ?? 0n) +
+    (slip.netDeferredCreditHeldCents ?? 0n);
+  const approvedBonusToPayCents =
+    slip.grossBeforeDebtCents + slip.reworkDeductCents - slip.baseWorkedCents;
   const reworkCostDeductedFromBonusCents =
     slip.reworkDeductCents + slip.debtRecoveryCents;
   const reworkBalanceCarriedMax50PctCents =

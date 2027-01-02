@@ -115,17 +115,22 @@ export type ProjectStandDownStatus = z.infer<typeof ProjectStandDownStatusSchema
 export const NonEmptyStringSchema = z.string().trim().min(1);
 
 // @invariant [INV-01]
-// Strict integer cent codec: accepts bigint, safe integer number (from PostgreSQL jsonb),
-// or base-10 integer string ("135000", "-450"); rejects float, NaN, Infinity, null, undefined, empty string.
+// Safe JS integer schema: rejects floats, NaN, Infinity, and integers outside [MIN_SAFE_INTEGER, MAX_SAFE_INTEGER].
+export const SafeIntSchema = z.number().int().safe();
+
+// @invariant [INV-01]
+// Strict integer cent codec: accepts bigint, safe integer number (from PostgreSQL jsonb, excluding -0),
+// or canonical base-10 integer string ("0", "135000", "-450"); rejects "-0", leading zeros, "+100", floats, NaN, Infinity.
 export const CentsBigIntSchema: z.ZodType<bigint, z.ZodTypeDef, unknown> = z
   .unknown()
   .superRefine((val, ctx) => {
     if (typeof val === 'bigint') return;
-    if (typeof val === 'number' && Number.isSafeInteger(val)) return;
-    if (typeof val === 'string' && /^-?\d+$/.test(val)) return;
+    if (typeof val === 'number' && Number.isSafeInteger(val) && !Object.is(val, -0)) return;
+    if (typeof val === 'string' && /^(?:0|-?[1-9]\d*)$/.test(val)) return;
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      message: 'Expected integer bigint, safe integer number, or base-10 integer string for *_cents',
+      message:
+        'Expected integer bigint, safe integer number (not -0), or canonical base-10 integer string for *_cents',
     });
   })
   .transform((val): bigint => {
@@ -142,4 +147,4 @@ export const PositiveCentsBigIntSchema = CentsBigIntSchema.refine((v) => v > 0n,
   message: 'Expected positive *_cents > 0n',
 });
 
-export const Bps0To10000Schema = z.number().int().min(0).max(10000);
+export const Bps0To10000Schema = SafeIntSchema.min(0).max(10000);

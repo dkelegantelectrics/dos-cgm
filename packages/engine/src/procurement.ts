@@ -38,13 +38,17 @@ export interface SplitContext {
 }
 
 export type SplitViolationCode =
+  | 'SPLIT_EMPTY'
   | 'SPLIT_SUM_MISMATCH'
   | 'SPLIT_SIGN_MISMATCH'
   | 'SPLIT_ZERO_AMOUNT'
   | 'SPLIT_NO_GAP'
   | 'PROJECT_REQUIRED'
   | 'PROJECT_FORBIDDEN_ON_EXPENSE'
+  | 'ORIGIN_PROJECT_FORBIDDEN'
   | 'EXPENSE_CATEGORY_REQUIRED'
+  | 'EXPENSE_CATEGORY_FORBIDDEN'
+  | 'ROUGHIN_BASKET_FORBIDDEN'
   | 'DUPLICATE_TARGET'
   | 'CLIENT_SUPPLIED_NOT_ALLOCATABLE'
   | 'CREDIT_EXCEEDS_ORIGINAL';
@@ -66,6 +70,20 @@ export function validateSplitAllocation(
   ctx: SplitContext,
 ): SplitViolation[] {
   const violations: SplitViolation[] = [];
+  if (splits.length === 0) {
+    violations.push({
+      code: 'SPLIT_EMPTY',
+      detail: 'splits must not be empty',
+    });
+    return violations;
+  }
+
+  for (const rawSplit of splits) {
+    if (!Number.isSafeInteger(rawSplit.splitNo)) {
+      throw new RangeError(`INVALID_SPLIT_NO:${String(rawSplit.splitNo)}`);
+    }
+  }
+
   const lineSign = line.costBasisCents < 0n ? -1n : 1n;
   const sorted = [...splits].sort((a, b) => a.splitNo - b.splitNo);
   let sum = 0n;
@@ -94,8 +112,14 @@ export function validateSplitAllocation(
       });
     }
 
+    const hasProjectId = s.projectId !== null && s.projectId.trim().length > 0;
+    const hasOriginProjectId =
+      s.originProjectId !== undefined &&
+      s.originProjectId !== null &&
+      s.originProjectId.trim().length > 0;
+
     if (s.kind === 'PROJECT_MATERIAL') {
-      if (!s.projectId) {
+      if (!hasProjectId) {
         violations.push({
           code: 'PROJECT_REQUIRED',
           splitNo: s.splitNo,
@@ -103,12 +127,26 @@ export function validateSplitAllocation(
         });
       } else if (
         line.skuCode !== null &&
-        ctx.clientSuppliedByProject.get(s.projectId)?.has(line.skuCode) === true
+        ctx.clientSuppliedByProject.get(s.projectId!)?.has(line.skuCode) === true
       ) {
         violations.push({
           code: 'CLIENT_SUPPLIED_NOT_ALLOCATABLE',
           splitNo: s.splitNo,
           detail: line.skuCode,
+        });
+      }
+      if (s.originProjectId !== undefined && s.originProjectId !== null) {
+        violations.push({
+          code: 'ORIGIN_PROJECT_FORBIDDEN',
+          splitNo: s.splitNo,
+          detail: 'origin_project_id forbidden on PROJECT_MATERIAL',
+        });
+      }
+      if (s.expenseCategory !== null) {
+        violations.push({
+          code: 'EXPENSE_CATEGORY_FORBIDDEN',
+          splitNo: s.splitNo,
+          detail: 'expense_category forbidden on PROJECT_MATERIAL',
         });
       }
       if (line.correctsLineId !== null && s.projectId !== null) {
@@ -123,11 +161,25 @@ export function validateSplitAllocation(
           detail: 'use originProjectId for WARRANTY_DLP',
         });
       }
-      if (!s.originProjectId) {
+      if (!hasOriginProjectId) {
         violations.push({
           code: 'PROJECT_REQUIRED',
           splitNo: s.splitNo,
           detail: 'origin_project_id missing on WARRANTY_DLP',
+        });
+      }
+      if (s.expenseCategory !== null) {
+        violations.push({
+          code: 'EXPENSE_CATEGORY_FORBIDDEN',
+          splitNo: s.splitNo,
+          detail: 'expense_category forbidden on WARRANTY_DLP',
+        });
+      }
+      if (s.isRoughinBasket === true) {
+        violations.push({
+          code: 'ROUGHIN_BASKET_FORBIDDEN',
+          splitNo: s.splitNo,
+          detail: 'isRoughinBasket forbidden on WARRANTY_DLP',
         });
       }
     } else {
@@ -138,11 +190,25 @@ export function validateSplitAllocation(
           detail: 'expense has project_id',
         });
       }
+      if (s.originProjectId !== undefined && s.originProjectId !== null) {
+        violations.push({
+          code: 'ORIGIN_PROJECT_FORBIDDEN',
+          splitNo: s.splitNo,
+          detail: 'origin_project_id forbidden on COMPANY_EXPENSE',
+        });
+      }
       if (s.expenseCategory === null) {
         violations.push({
           code: 'EXPENSE_CATEGORY_REQUIRED',
           splitNo: s.splitNo,
           detail: 'category missing',
+        });
+      }
+      if (s.isRoughinBasket === true) {
+        violations.push({
+          code: 'ROUGHIN_BASKET_FORBIDDEN',
+          splitNo: s.splitNo,
+          detail: 'isRoughinBasket forbidden on COMPANY_EXPENSE',
         });
       }
     }
@@ -352,10 +418,25 @@ export function evaluateRoughinBasketBenchmark(
   if (input.graphExpectedRoughinCents <= 0n) {
     throw new RangeError('ROUGHIN_GRAPH_EXPECTED_MUST_BE_POSITIVE');
   }
+  if (
+    !Number.isSafeInteger(input.rules.roughin_basket_drift_threshold_bps) ||
+    input.rules.roughin_basket_drift_threshold_bps < 0
+  ) {
+    throw new RangeError('INVALID_ROUGHIN_DRIFT_THRESHOLD_BPS');
+  }
+  if (
+    input.comparatorRatioBps !== undefined &&
+    input.comparatorRatioBps !== null &&
+    (!Number.isSafeInteger(input.comparatorRatioBps) || input.comparatorRatioBps <= 0)
+  ) {
+    throw new RangeError('INVALID_COMPARATOR_RATIO_BPS');
+  }
 
-  const roughinBasketRatioBps = Number(
-    (input.actualSparkreceiptRoughinCents * 10000n) / input.graphExpectedRoughinCents,
-  );
+  const rawRatio =
+    (input.actualSparkreceiptRoughinCents * 10000n) / input.graphExpectedRoughinCents;
+  const maxSafeBig = BigInt(Number.MAX_SAFE_INTEGER);
+  const roughinBasketRatioBps =
+    rawRatio > maxSafeBig ? Number.MAX_SAFE_INTEGER : Number(rawRatio);
   const baselineComparatorBps = input.comparatorRatioBps ?? 10000;
   const signedDiff = roughinBasketRatioBps - baselineComparatorBps;
   const deviationBps = signedDiff < 0 ? -signedDiff : signedDiff;

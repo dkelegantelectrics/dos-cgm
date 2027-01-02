@@ -65,6 +65,14 @@ function createPropertyRules(params: {
       bom_conduit_waste_factor_bps: 10500,
       coil_length_mm: 100000,
     },
+    solver_thresholds: {
+      phase_imbalance_limit_bps: 1500,
+      tray_underutilized_bps: 1500,
+      tray_fill_limit_bps: 5000,
+      long_run_mm: 25000,
+      enclosure_spare_bps: 2000,
+      enclosure_dissipation_limit_mw: 45000,
+    },
     norms_masking_default: true,
     fresh_gallery_window_minutes: 15,
     handover_inspection_window_minutes: 30,
@@ -85,6 +93,7 @@ function createPropertyRules(params: {
       STANDARD_CY_19: 1900,
       REDUCED_CY_5: 500,
     },
+    billing_milestones_bps: [4000, 4000, 2000],
     price_drift_threshold_bps: 500,
     roughin_basket_drift_threshold_bps: 1000,
     pip_shift_output_floor_bps: 7000,
@@ -189,6 +198,11 @@ describe('Payroll Generative Conservation & Base Protection Laws (fast-check, nu
               PRJ_ORIGIN: originSettled ? 'SETTLED' : 'NOT_ELIGIBLE',
             },
             isOffboarding,
+            debtApproval: {
+              status: 'APPROVED',
+              actorRole: 'DIRECTOR',
+              reason: 'Approved generative debt recovery and offboarding write-off',
+            },
           });
 
           expect(slip.baseWorkedCents).toBe(slip.baseShadowCents + slip.baseLiveCents);
@@ -488,6 +502,7 @@ describe('Payroll Generative Conservation & Base Protection Laws (fast-check, nu
             crewPieceworkWeights: crewWeights,
             rules,
             approvedByDirector: true,
+            approvedByRole: 'DIRECTOR',
             approvalStatus: 'APPROVED',
             reason: 'Automated closing sweep verification',
           });

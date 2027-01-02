@@ -13,6 +13,11 @@ import {
   type SignalSeverity,
 } from '@dos-cgm/snapshots';
 import { floorBps, roundHalfUpPos } from './math.js';
+import {
+  assertDirectorApproval,
+  resolveDirectorApprovalMeta,
+  type DirectorApprovalMeta,
+} from './rules.js';
 
 export const POCKET_KEYS = [
   'P0_MATERIALS',
@@ -434,11 +439,20 @@ export function buildProjectBudgetFromSnapshot(
     discountCents += adj.amount_cents;
   }
 
+  const preDiscountMarginCents = pockets.P7_MARGIN;
   if (discountCents > 0n) {
     pockets = {
       ...pockets,
       P7_MARGIN: pockets.P7_MARGIN - discountCents,
     };
+    if (discountCents > preDiscountMarginCents || pockets.P7_MARGIN < 0n) {
+      blocksQuoteFreeze = true;
+      signals.push({
+        code: 'DISCOUNT_EXCEEDS_PROJECT_MARGIN',
+        severity: 'HARD_BLOCK',
+        detail: `DIRECTOR_DISCOUNT ${discountCents.toString()} cents exceeds pre-discount P7_MARGIN ${preDiscountMarginCents.toString()} cents (resulting P7_MARGIN=${pockets.P7_MARGIN.toString()} cents)`,
+      });
+    }
   }
 
   const netRevenueCents = grossLinesCents - discountCents;
@@ -521,8 +535,10 @@ export interface CalibrationGrantInput {
   readonly stage: InstallationStage;
   readonly grantNormMinutesTenths: number;
   readonly amountCents: bigint;
-  readonly approvedByDirector: boolean;
+  readonly approvedByDirector?: boolean | undefined;
+  readonly approvedByRole?: EmployeeRole | undefined;
   readonly approvalStatus?: ApprovalStatus | undefined;
+  readonly directorApproval?: DirectorApprovalMeta | undefined;
   readonly reason: string;
 }
 
@@ -535,10 +551,16 @@ export function applyCalibrationGrant(
   budgetState: ProjectBudgetState,
   grant: CalibrationGrantInput,
 ): ProjectBudgetState {
-  const statusOk = grant.approvalStatus === undefined || grant.approvalStatus === 'APPROVED';
-  if (!grant.approvedByDirector || !statusOk || grant.reason.trim().length < 3) {
-    throw new Error('CALIBRATION_GRANT_DIRECTOR_APPROVAL_REQUIRED');
-  }
+  assertDirectorApproval(
+    resolveDirectorApprovalMeta({
+      directorApproval: grant.directorApproval,
+      status: grant.approvalStatus,
+      actorRole: grant.approvedByRole,
+      reason: grant.reason,
+      approvedFlag: grant.approvedByDirector,
+    }),
+    'CALIBRATION_GRANT_DIRECTOR_APPROVAL_REQUIRED',
+  );
   if (
     !Number.isSafeInteger(grant.grantNormMinutesTenths) ||
     grant.grantNormMinutesTenths <= 0
