@@ -674,6 +674,36 @@ language sql stable security definer set search_path = '' as $$
   )
 $$;
 
+create or replace function auth_guard.project_blocks_new_work(
+  p_project_id uuid,
+  p_org_id uuid,
+  p_at timestamptz default now()
+) returns boolean
+language plpgsql stable security definer set search_path = '' as $$
+declare
+  v_status text;
+  v_until timestamptz;
+begin
+  if p_project_id is null or p_org_id is null then
+    return true;
+  end if;
+  select p.stand_down_status::text, p.stand_down_override_until
+    into v_status, v_until
+    from public.projects p
+   where p.id = p_project_id
+     and p.organization_id = p_org_id;
+  if not found then
+    return true;
+  end if;
+  if v_status = 'STAND_DOWN_ACTIVE' then
+    return true;
+  end if;
+  if v_status = 'STAND_DOWN_OVERRIDDEN' and (v_until is null or v_until <= coalesce(p_at, now())) then
+    return true;
+  end if;
+  return false;
+end $$;
+
 create or replace function auth_guard.enforce_same_tenant_fk() returns trigger
 language plpgsql security definer set search_path = '' as $$
 declare
@@ -1008,8 +1038,20 @@ begin
        and coalesce(current_setting('dos.reinstate', true), '') <> 'on' then
       raise exception 'KillSwitchMonotonic: access_revoked_before may only increase' using errcode = 'P0001';
     end if;
-    if new.role is distinct from old.role and nullif(btrim(coalesce(current_setting('dos.change_reason', true), '')), '') is null then
+    if new.role is distinct from old.role and length(btrim(coalesce(pg_catalog.current_setting('dos.change_reason', true), ''))) < 3 then
       raise exception 'ReasonRequired: role change' using errcode = 'P0001';
+    end if;
+    if new.trust_level is distinct from old.trust_level then
+      if (
+           auth.role() = 'authenticated'
+           or coalesce(pg_catalog.current_setting('role', true), '') = 'authenticated'
+         )
+         and not auth_guard.has_perm('hr.roster.write') then
+        raise exception 'PermissionDenied: trust_level change requires hr.roster.write' using errcode = '42501';
+      end if;
+      if length(btrim(coalesce(pg_catalog.current_setting('dos.change_reason', true), ''))) < 3 then
+        raise exception 'ReasonRequired: trust_level change' using errcode = 'P0001';
+      end if;
     end if;
     if old.role = 'DIRECTOR' and old.employment_status = 'ACTIVE'
        and (new.role <> 'DIRECTOR' or new.employment_status <> 'ACTIVE' or new.access_revoked_before = 'infinity')
@@ -1038,24 +1080,52 @@ end $$;
 
 create or replace function hr.audit_row() returns trigger language plpgsql security definer set search_path = '' as $$
 declare
-  v_old jsonb := case when tg_op = 'INSERT' then null else to_jsonb(old) - 'updated_at' - 'row_version' end;
-  v_new jsonb := to_jsonb(new) - 'updated_at' - 'row_version';
-  v_reason text := coalesce(nullif(btrim(current_setting('dos.change_reason', true)), ''),
-                            nullif(btrim(v_new ->> 'reason'), ''), nullif(btrim(v_new ->> 'decision_reason'), ''));
+  v_old jsonb := case when tg_op = 'INSERT' then null else pg_catalog.to_jsonb(old) - 'updated_at' - 'row_version' end;
+  v_new jsonb := pg_catalog.to_jsonb(new) - 'updated_at' - 'row_version';
+  v_reason text := coalesce(
+    nullif(btrim(pg_catalog.current_setting('dos.change_reason', true)), ''),
+    nullif(btrim(v_new ->> 'reason'), ''),
+    nullif(btrim(v_new ->> 'decision_reason'), '')
+  );
+  v_is_auth_client boolean := (
+    auth.role() = 'authenticated'
+    or coalesce(pg_catalog.current_setting('role', true), '') = 'authenticated'
+    or session_user = 'authenticated'
+  );
+  v_is_system_engine boolean := (
+    not v_is_auth_client
+    and coalesce(pg_catalog.current_setting('dos.system_engine', true), '') = 'on'
+  );
+  v_entry_source text := case when v_is_system_engine then 'SYSTEM_ENGINE' else 'HUMAN_ACTION' end;
+  v_approval_status public.approval_status;
 begin
   if tg_op = 'UPDATE' and v_old = v_new then return new; end if;
-  if v_reason is null then
-    if tg_argv[0] = 'strict' then raise exception 'ReasonRequired: % on %', tg_op, tg_table_name using errcode = 'P0001'; end if;
-    v_reason := 'SYSTEM: ' || tg_op || ' ' || tg_table_name;
+  if v_reason is null or length(v_reason) < 3 then
+    if tg_argv[0] = 'strict' then
+      raise exception 'ReasonRequired: % on %', tg_op, tg_table_name using errcode = 'P0001';
+    end if;
+    v_reason := case
+      when v_is_system_engine then 'SYSTEM: ' || tg_op || ' ' || tg_table_name
+      else 'AUTO: ' || tg_op || ' ' || tg_table_name
+    end;
   end if;
-  insert into public.hr_audit_log (organization_id, actor_employee_id, action, subject_table, subject_id, subject_employee_id,
-                                   entry_source, approval_status, reason, before_state, after_state)
-  values (new.organization_id, auth.uid(), tg_op || ':' || tg_table_name, tg_table_name, new.id,
-          case when tg_table_name = 'employees' then new.id else (v_new ->> 'employee_id')::uuid end,
-          case when v_reason like 'SYSTEM:%' then 'SYSTEM_ENGINE' else 'HUMAN_ACTION' end,
-          case when v_reason like 'SYSTEM:%' then null
-               when v_new::text like '%"PENDING_APPROVAL"%' then 'PENDING_APPROVAL' else 'APPROVED' end::public.approval_status,
-          v_reason, v_old, v_new);
+  if v_is_system_engine then
+    v_approval_status := null;
+  elsif (v_new ->> 'approval_status') in ('PENDING_APPROVAL', 'APPROVED', 'REJECTED') then
+    v_approval_status := (v_new ->> 'approval_status')::public.approval_status;
+  elsif (v_new ->> 'status') in ('PENDING_APPROVAL', 'APPROVED', 'REJECTED') then
+    v_approval_status := (v_new ->> 'status')::public.approval_status;
+  else
+    v_approval_status := 'APPROVED'::public.approval_status;
+  end if;
+  insert into public.hr_audit_log (
+    organization_id, actor_employee_id, action, subject_table, subject_id, subject_employee_id,
+    entry_source, approval_status, reason, before_state, after_state
+  ) values (
+    new.organization_id, auth.uid(), tg_op || ':' || tg_table_name, tg_table_name, new.id,
+    case when tg_table_name = 'employees' then new.id else (v_new ->> 'employee_id')::uuid end,
+    v_entry_source, v_approval_status, v_reason, v_old, v_new
+  );
   return new;
 end $$;
 
@@ -1085,14 +1155,28 @@ begin
   end if;
   if new.approval_status = 'APPROVED' and (tg_op = 'INSERT' or old.approval_status = 'PENDING_APPROVAL') then
     select * into v_prev from public.employee_comp_profiles p
-     where p.employee_id = new.employee_id and p.approval_status = 'APPROVED' and p.effective_to is null and p.id <> new.id
-     order by p.effective_from desc limit 1;
+     where p.employee_id = new.employee_id
+       and p.organization_id = new.organization_id
+       and p.approval_status = 'APPROVED'
+       and p.id <> new.id
+     order by p.effective_from desc, p.created_at desc
+     limit 1;
     if found then
-      if v_prev.base_daily_rate_cents is not null and new.base_daily_rate_cents < v_prev.base_daily_rate_cents
-         and new.employee_consent_ref is null then
-        raise exception 'ConsentRequired: base_daily_rate_cents cannot decrease without employee consent' using errcode = 'P0001';
+      if (
+           (v_prev.base_daily_rate_cents is not null and new.base_daily_rate_cents < v_prev.base_daily_rate_cents)
+           or (v_prev.hourly_rate_cents is not null and new.hourly_rate_cents < v_prev.hourly_rate_cents)
+           or (v_prev.monthly_fixed_cents is not null and new.monthly_fixed_cents < v_prev.monthly_fixed_cents)
+         )
+         and length(btrim(coalesce(new.employee_consent_ref, ''))) < 3 then
+        raise exception 'ConsentRequired: statutory rate cannot decrease without employee_consent_ref >= 3 chars (35(I)/2007)' using errcode = 'P0001';
       end if;
-      update public.employee_comp_profiles set effective_to = new.effective_from - 1 where id = v_prev.id;
+      update public.employee_comp_profiles
+         set effective_to = new.effective_from - 1
+       where employee_id = new.employee_id
+         and organization_id = new.organization_id
+         and approval_status = 'APPROVED'
+         and effective_to is null
+         and id <> new.id;
     end if;
   end if;
   return new;
@@ -1146,16 +1230,53 @@ begin
   return new;
 end $$;
 
-create or replace function hr.attendance_guard() returns trigger language plpgsql as $$
+create or replace function hr.attendance_guard() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_is_auth_client boolean := (
+    auth.role() = 'authenticated'
+    or coalesce(pg_catalog.current_setting('role', true), '') = 'authenticated'
+  );
 begin
-  if tg_op = 'UPDATE' and old.status <> 'ON_SHIFT'
-     and (new.started_at, new.ended_at, new.break_minutes) is distinct from (old.started_at, old.ended_at, old.break_minutes) then
-    raise exception 'ShiftClosed: use the correction workflow' using errcode = 'P0001';
+  if tg_op = 'INSERT' then
+    if new.project_id is not null
+       and auth_guard.project_blocks_new_work(new.project_id, new.organization_id, now()) then
+      raise exception 'STAND_DOWN_ACTIVE: new shift clock-in blocked' using errcode = 'P0001';
+    end if;
+    return new;
   end if;
-  if tg_op = 'UPDATE' and old.correction_status = 'PENDING_APPROVAL' and new.correction_status = 'APPROVED' then
-    new.started_at := coalesce(new.corrected_started_at, new.started_at);
-    new.ended_at := coalesce(new.corrected_ended_at, new.ended_at);
-    new.decided_by := auth.uid(); new.decided_at := now();
+
+  if tg_op = 'UPDATE' then
+    if old.correction_status = 'PENDING_APPROVAL' and new.correction_status = 'APPROVED' then
+      if v_is_auth_client and not auth_guard.has_perm('hr.attendance.write') then
+        raise exception 'PermissionDenied: attendance correction approval requires hr.attendance.write' using errcode = '42501';
+      end if;
+      if (new.employee_id, new.organization_id, new.client_uuid, new.project_id, new.start_lat_e6, new.start_lon_e6)
+         is distinct from (old.employee_id, old.organization_id, old.client_uuid, old.project_id, old.start_lat_e6, old.start_lon_e6) then
+        raise exception 'ShiftStartImmutable: shift identity/GPS start fields are immutable' using errcode = 'P0001';
+      end if;
+      new.started_at := coalesce(new.corrected_started_at, new.started_at);
+      new.ended_at := coalesce(new.corrected_ended_at, new.ended_at);
+      new.decided_by := coalesce(new.decided_by, auth.uid());
+      new.decided_at := coalesce(new.decided_at, now());
+      return new;
+    end if;
+
+    if new.correction_status = 'APPROVED' and old.correction_status is distinct from 'APPROVED' then
+      raise exception 'IllegalTransition: attendance correction requires PENDING_APPROVAL -> APPROVED' using errcode = 'P0001';
+    end if;
+
+    if old.status = 'ON_SHIFT' then
+      if (new.started_at, new.employee_id, new.organization_id, new.client_uuid, new.project_id, new.start_lat_e6, new.start_lon_e6)
+         is distinct from (old.started_at, old.employee_id, old.organization_id, old.client_uuid, old.project_id, old.start_lat_e6, old.start_lon_e6) then
+        raise exception 'ShiftStartImmutable: shift start fields cannot be modified while ON_SHIFT' using errcode = 'P0001';
+      end if;
+    else
+      if (new.started_at, new.ended_at, new.break_minutes, new.employee_id, new.organization_id, new.client_uuid, new.project_id, new.start_lat_e6, new.start_lon_e6)
+         is distinct from (old.started_at, old.ended_at, old.break_minutes, old.employee_id, old.organization_id, old.client_uuid, old.project_id, old.start_lat_e6, old.start_lon_e6) then
+        raise exception 'ShiftClosed: use the correction workflow' using errcode = 'P0001';
+      end if;
+    end if;
   end if;
   return new;
 end $$;
@@ -1217,8 +1338,8 @@ create trigger trg_employees_guard before insert or update on employees for each
 create trigger trg_employees_grade_history after insert or update of role on employees for each row execute function hr.employees_grade_history();
 create trigger trg_employees_audit_ins after insert on employees for each row execute function hr.audit_row('plain');
 create trigger trg_employees_audit_upd after update on employees for each row
-  when ((old.role, old.employment_status, old.access_revoked_before, old.paired_lead_id)
-        is distinct from (new.role, new.employment_status, new.access_revoked_before, new.paired_lead_id))
+  when ((old.role, old.employment_status, old.access_revoked_before, old.paired_lead_id, old.trust_level, old.login_enabled)
+        is distinct from (new.role, new.employment_status, new.access_revoked_before, new.paired_lead_id, new.trust_level, new.login_enabled))
   execute function hr.audit_row('strict');
 create trigger trg_employee_comp_profiles_guard before insert or update on employee_comp_profiles for each row execute function hr.comp_profile_guard();
 create trigger trg_employee_comp_profiles_audit after insert or update on employee_comp_profiles for each row execute function hr.audit_row('strict');
@@ -1230,7 +1351,7 @@ create trigger trg_pip_plans_audit_ins after insert on pip_plans for each row ex
 create trigger trg_pip_plans_audit_upd after update on pip_plans for each row execute function hr.audit_row('strict');
 create trigger trg_employee_offboardings_audit after insert or update on employee_offboardings for each row execute function hr.audit_row('strict');
 create trigger trg_employee_licenses_audit after insert or update on employee_licenses for each row execute function hr.audit_row('plain');
-create trigger trg_attendance_shifts_guard before update on attendance_shifts for each row execute function hr.attendance_guard();
+create trigger trg_attendance_shifts_guard before insert or update on attendance_shifts for each row execute function hr.attendance_guard();
 create trigger trg_00_asset_assignments_tenant_fk before insert or update on asset_assignments for each row execute function auth_guard.enforce_same_tenant_fk('asset_id', 'assets');
 create trigger trg_asset_assignments_sync before insert or update on asset_assignments for each row execute function hr.asset_assignment_sync();
 create trigger trg_00_instrument_calibrations_tenant_fk before insert or update on instrument_calibrations for each row execute function auth_guard.enforce_same_tenant_fk('instrument_id', 'test_instruments');
@@ -1249,6 +1370,13 @@ do $$ declare t text; begin
   foreach t in array array['employee_grade_history','stage_admission_rules','employer_burden_components','role_permissions',
       'instrument_calibrations','node5_snapshots','hr_audit_log'] loop
     execute format('create trigger trg_%s_immutable before update or delete on public.%I for each row execute function public.reject_mutation()', t, t);
+  end loop;
+  -- @invariant [INV-03] [INV-05]: запрет физического DELETE на операционных таблицах Node 5 (RT-S1-008)
+  foreach t in array array['organizations','employees','employee_comp_profiles','attendance_shifts',
+      'performance_escalations','pip_plans','employee_offboardings','employee_licenses',
+      'assets','asset_assignments','vehicles','test_instruments'] loop
+    execute format('create trigger trg_%s_no_delete before delete on public.%I for each row execute function public.reject_mutation()', t, t);
+    execute format('create trigger trg_%s_no_delete_stmt before delete on public.%I for each statement execute function public.fn_forbid_mutation()', t, t);
   end loop;
 end $$;
 
@@ -2305,7 +2433,9 @@ create table quote_versions (
   row_version bigint not null default 1,
   unique (quote_id, version_no),
   check ((status = 'DRAFT' and frozen_at is null) or (status <> 'DRAFT' and frozen_at is not null)),
-  check (status = 'DRAFT' or (graph_solve_id is not null and snapshot_hash is not null and frozen_by is not null))
+  check (status = 'DRAFT' or (graph_solve_id is not null and snapshot_hash is not null and frozen_by is not null)),
+  check (negative_contribution_override_reason is null or length(btrim(negative_contribution_override_reason)) >= 3),
+  check (negative_contribution_override_by is null or length(btrim(coalesce(negative_contribution_override_reason, ''))) >= 3)
 );
 -- одновременно существует не более одного черновика на смету; предыдущая SENT-версия получает SUPERSEDED
 -- в trg_quote_versions_sign_on_approval при отправке v(N+1)
@@ -2489,20 +2619,69 @@ create table node1_snapshots (
 create unique index uq_node1_snapshots_current on node1_snapshots (quote_version_id, kind)
   where supersedes_snapshot_id is null;
 
--- @invariant [INV-03]
+-- @invariant [INV-03] [INV-06]
 create or replace function public.fn_quote_versions_approve_gate() returns trigger
-language plpgsql set search_path = '' as $$
-declare s public.solve_status;
+language plpgsql security definer set search_path = '' as $$
+declare
+  s public.solve_status;
+  v_is_auth_client boolean := (
+    auth.role() = 'authenticated'
+    or coalesce(pg_catalog.current_setting('role', true), '') = 'authenticated'
+  );
 begin
+  if new.graph_solve_id is not null then
+    if not exists (
+      select 1
+        from public.quotes q
+        join public.graph_solves gs
+          on gs.id = new.graph_solve_id
+         and gs.organization_id = new.organization_id
+         and gs.project_id = q.project_id
+       where q.id = new.quote_id
+         and q.organization_id = new.organization_id
+    ) then
+      raise exception 'QuoteGraphSolveMismatch: graph_solve_id % does not belong to quote project', new.graph_solve_id
+        using errcode = 'P0001';
+    end if;
+  end if;
+
+  if v_is_auth_client then
+    if tg_op = 'INSERT' then
+      if (new.negative_contribution_override_by is not null or new.negative_contribution_override_reason is not null)
+         and not auth_guard.has_perm('quote.approve') then
+        raise exception 'PermissionDenied: negative_contribution_override requires quote.approve'
+          using errcode = '42501';
+      end if;
+    elsif tg_op = 'UPDATE' then
+      if (
+           new.negative_contribution_override_by is distinct from old.negative_contribution_override_by
+           or new.negative_contribution_override_reason is distinct from old.negative_contribution_override_reason
+         )
+         and not auth_guard.has_perm('quote.approve') then
+        raise exception 'PermissionDenied: negative_contribution_override requires quote.approve'
+          using errcode = '42501';
+      end if;
+      if old.has_negative_line_contribution
+         and not new.has_negative_line_contribution
+         and not auth_guard.has_perm('quote.price.write') then
+        raise exception 'PermissionDenied: clearing has_negative_line_contribution requires quote.price.write'
+          using errcode = '42501';
+      end if;
+    end if;
+  end if;
+
   -- Historical Freeze: выход из DRAFT (DRAFT -> SENT или DRAFT -> APPROVED)
-  if old.status = 'DRAFT' and new.status in ('SENT','APPROVED') then
-    select status into s from public.graph_solves where id = new.graph_solve_id;
+  if tg_op = 'UPDATE' and old.status = 'DRAFT' and new.status in ('SENT','APPROVED') then
+    select status into s
+      from public.graph_solves
+     where id = new.graph_solve_id
+       and organization_id = new.organization_id;
     if s is null or s = 'BLOCKED' then
       raise exception 'QuoteFreezeBlocked: graph_solves.status must be OK or WARN' using errcode = 'P0001';
     end if;
     if new.has_negative_line_contribution
        and (new.negative_contribution_override_by is null
-            or coalesce(length(btrim(new.negative_contribution_override_reason)), 0) = 0
+            or coalesce(length(btrim(new.negative_contribution_override_reason)), 0) < 3
             or not auth_guard.has_perm('quote.approve')) then
       raise exception 'NEGATIVE_LINE_CONTRIBUTION: mandatory pockets 1..5 exceed client line price (HARD_BLOCK requires repricing or explicit DIRECTOR override with reason)' using errcode = 'P0001';
     end if;
@@ -2510,7 +2689,7 @@ begin
   end if;
   return new;
 end $$;
-create trigger trg_quote_versions_approve_gate before update on quote_versions
+create trigger trg_quote_versions_approve_gate before insert or update on quote_versions
   for each row execute function public.fn_quote_versions_approve_gate();
 
 create or replace function public.fn_quote_versions_immutable() returns trigger
@@ -2535,24 +2714,71 @@ end $$;
 create trigger trg_quote_versions_immutable before update or delete on quote_versions
   for each row execute function public.fn_quote_versions_immutable();
 
--- Дочерние таблицы утверждённой версии не изменяются
+-- Дочерние таблицы утверждённой версии не изменяются (RT-S1-007: OLD + NEW + запрет смены родителя)
 create or replace function public.fn_guard_version_child() returns trigger
 language plpgsql set search_path = '' as $$
-declare v_id uuid := (case when tg_op = 'DELETE' then to_jsonb(old) else to_jsonb(new) end ->> 'quote_version_id')::uuid;
+declare
+  v_old_id uuid;
+  v_new_id uuid;
 begin
-  if exists (select 1 from public.quote_versions where id = v_id and status <> 'DRAFT') then
-    raise exception 'HistoricalFreezeError: % belongs to a frozen quote version', tg_table_name using errcode = 'P0001';
+  if tg_op in ('UPDATE', 'DELETE') then
+    v_old_id := (pg_catalog.to_jsonb(old) ->> 'quote_version_id')::uuid;
+  end if;
+  if tg_op in ('INSERT', 'UPDATE') then
+    v_new_id := (pg_catalog.to_jsonb(new) ->> 'quote_version_id')::uuid;
+  end if;
+  if tg_op = 'UPDATE' and v_new_id is distinct from v_old_id then
+    raise exception 'HistoricalFreezeError: %.quote_version_id parent key is immutable', tg_table_name
+      using errcode = 'P0001';
+  end if;
+  if tg_op in ('UPDATE', 'DELETE')
+     and not exists (select 1 from public.quote_versions where id = v_old_id and status = 'DRAFT') then
+    raise exception 'HistoricalFreezeError: % belongs to a frozen quote version', tg_table_name
+      using errcode = 'P0001';
+  end if;
+  if tg_op in ('INSERT', 'UPDATE')
+     and not exists (select 1 from public.quote_versions where id = v_new_id and status = 'DRAFT') then
+    raise exception 'HistoricalFreezeError: % belongs to a frozen quote version', tg_table_name
+      using errcode = 'P0001';
   end if;
   if tg_op = 'DELETE' then return old; end if;
   return new;
 end $$;
 create or replace function public.fn_guard_line_child() returns trigger
 language plpgsql set search_path = '' as $$
-declare l_id uuid := (case when tg_op = 'DELETE' then to_jsonb(old) else to_jsonb(new) end ->> 'quote_line_id')::uuid;
+declare
+  v_old_id uuid;
+  v_new_id uuid;
 begin
-  if exists (select 1 from public.quote_lines l join public.quote_versions v on v.id = l.quote_version_id
-             where l.id = l_id and v.status <> 'DRAFT') then
-    raise exception 'HistoricalFreezeError: % belongs to a frozen quote version', tg_table_name using errcode = 'P0001';
+  if tg_op in ('UPDATE', 'DELETE') then
+    v_old_id := (pg_catalog.to_jsonb(old) ->> 'quote_line_id')::uuid;
+  end if;
+  if tg_op in ('INSERT', 'UPDATE') then
+    v_new_id := (pg_catalog.to_jsonb(new) ->> 'quote_line_id')::uuid;
+  end if;
+  if tg_op = 'UPDATE' and v_new_id is distinct from v_old_id then
+    raise exception 'HistoricalFreezeError: %.quote_line_id parent key is immutable', tg_table_name
+      using errcode = 'P0001';
+  end if;
+  if tg_op in ('UPDATE', 'DELETE')
+     and not exists (
+       select 1
+         from public.quote_lines l
+         join public.quote_versions v on v.id = l.quote_version_id
+        where l.id = v_old_id and v.status = 'DRAFT'
+     ) then
+    raise exception 'HistoricalFreezeError: % belongs to a frozen quote version', tg_table_name
+      using errcode = 'P0001';
+  end if;
+  if tg_op in ('INSERT', 'UPDATE')
+     and not exists (
+       select 1
+         from public.quote_lines l
+         join public.quote_versions v on v.id = l.quote_version_id
+        where l.id = v_new_id and v.status = 'DRAFT'
+     ) then
+    raise exception 'HistoricalFreezeError: % belongs to a frozen quote version', tg_table_name
+      using errcode = 'P0001';
   end if;
   if tg_op = 'DELETE' then return old; end if;
   return new;
@@ -2561,7 +2787,7 @@ create trigger trg_quote_lines_frozen_parent before insert or update or delete o
   for each row execute function public.fn_guard_version_child();
 create trigger trg_quote_adjustments_frozen_parent before insert or update or delete on quote_adjustments
   for each row execute function public.fn_guard_version_child();
-create trigger trg_quote_version_totals_frozen_parent before update or delete on quote_version_totals
+create trigger trg_quote_version_totals_frozen_parent before insert or update or delete on quote_version_totals
   for each row execute function public.fn_guard_version_child();
 create trigger trg_quote_line_prices_frozen_parent before insert or update or delete on quote_line_prices
   for each row execute function public.fn_guard_line_child();
@@ -2719,11 +2945,14 @@ begin
                        where q.project_id = new.project_id and v.status = 'DRAFT') then
       raise exception 'ReinstateForbidden: node % requires DIRECTOR, DRAFT quote and zero started field tasks', old.id using errcode = 'P0001';
     end if;
+    perform pg_catalog.set_config('dos.plan_node_cancel_cascade', 'on', true);
     update public.conduit_wires set cancellation_status = 'ACTIVE', conductor_disposition = 'ACTIVE_CONDUCTOR'
      where owner_node_id = new.id;
+    perform pg_catalog.set_config('dos.plan_node_cancel_cascade', 'off', true);
     return new;
   end if;
   -- ACTIVE -> CANCELLED_PRE_START | ABANDONED_IN_PLACE
+  perform pg_catalog.set_config('dos.plan_node_cancel_cascade', 'on', true);
   update public.conduit_wires w
      set cancellation_status = new.cancellation_status,
          conductor_disposition = case
@@ -2731,10 +2960,96 @@ begin
            else 'RETAINED_DEAD_ISOLATED' end::public.conductor_disposition
     from public.conduit_edges e
    where e.id = w.conduit_edge_id and w.owner_node_id = new.id;
+  perform pg_catalog.set_config('dos.plan_node_cancel_cascade', 'off', true);
   return new;
 end $$;
 create trigger trg_plan_nodes_cancellation before update of cancellation_status on plan_nodes
   for each row execute function public.fn_plan_nodes_cancellation();
+
+-- @invariant [INV-03]: заморозка 15 таблиц графа трасс после выхода проекта из OPEN (RT-S1-023b)
+create or replace function public.fn_guard_project_open_graph() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_old_json jsonb;
+  v_new_json jsonb;
+  v_proj_id uuid;
+  v_signing text;
+  v_allow_as_built boolean;
+begin
+  if tg_op in ('UPDATE', 'DELETE') then
+    v_old_json := pg_catalog.to_jsonb(old);
+  end if;
+  if tg_op in ('INSERT', 'UPDATE') then
+    v_new_json := pg_catalog.to_jsonb(new);
+  end if;
+  if tg_op = 'UPDATE' and (v_new_json ->> 'project_id')::uuid is distinct from (v_old_json ->> 'project_id')::uuid then
+    raise exception 'HistoricalFreezeError: %.project_id parent key is immutable', tg_table_name
+      using errcode = 'P0001';
+  end if;
+
+  v_proj_id := (case when tg_op = 'DELETE' then v_old_json else v_new_json end ->> 'project_id')::uuid;
+  select p.signing_status::text into v_signing from public.projects p where p.id = v_proj_id;
+
+  if v_signing is distinct from 'OPEN' then
+    v_allow_as_built := (
+      coalesce(pg_catalog.current_setting('dos.allow_signed_as_built', true), '') = 'on'
+      and (
+        (
+          coalesce(pg_catalog.current_setting('role', true), '') <> 'authenticated'
+          and auth.role() <> 'authenticated'
+        )
+        or auth_guard.has_perm('quote.approve')
+      )
+    );
+    if not v_allow_as_built then
+      if tg_op = 'UPDATE' and v_signing = 'SIGNED' then
+        if tg_table_name = 'plan_nodes'
+           and (v_new_json - 'cancellation_status' - 'z_band' - 'row_version' - 'updated_at')
+             = (v_old_json - 'cancellation_status' - 'z_band' - 'row_version' - 'updated_at') then
+          return new;
+        elsif tg_table_name = 'conduit_wires'
+           and coalesce(pg_catalog.current_setting('dos.plan_node_cancel_cascade', true), '') = 'on'
+           and (v_new_json - 'cancellation_status' - 'conductor_disposition' - 'row_version' - 'updated_at')
+             = (v_old_json - 'cancellation_status' - 'conductor_disposition' - 'row_version' - 'updated_at') then
+          return new;
+        elsif tg_table_name = 'openings'
+           and (v_new_json - 'status' - 'z_band' - 'row_version' - 'updated_at')
+             = (v_old_json - 'status' - 'z_band' - 'row_version' - 'updated_at') then
+          return new;
+        elsif tg_table_name = 'conduit_edges'
+           and (v_new_json - 'pull_status' - 'row_version' - 'updated_at')
+             = (v_old_json - 'pull_status' - 'row_version' - 'updated_at') then
+          return new;
+        elsif tg_table_name = 'staircase_units'
+           and (v_new_json - 'steps_flex_pulled' - 'steps_strip_installed' - 'row_version' - 'updated_at')
+             = (v_old_json - 'steps_flex_pulled' - 'steps_strip_installed' - 'row_version' - 'updated_at') then
+          return new;
+        end if;
+      end if;
+      raise exception 'HistoricalFreezeError: project route graph % is frozen (signing_status=%)',
+        tg_table_name, coalesce(v_signing, 'UNKNOWN')
+        using errcode = 'P0001';
+    end if;
+  end if;
+
+  if tg_op = 'DELETE' then return old; end if;
+  return new;
+end $$;
+
+do $$
+declare t text;
+begin
+  foreach t in array array[
+    'floors','rooms','plan_nodes','conduit_edges','conduit_wires','risers','openings',
+    'trays','tray_drop_nodes','distribution_boards','db_ways','led_drivers',
+    'led_strip_zones','staircase_units','bus_segments'
+  ] loop
+    execute format(
+      'create trigger trg_00_%s_open_graph_guard before insert or update or delete on public.%I for each row execute function public.fn_guard_project_open_graph()',
+      t, t
+    );
+  end loop;
+end $$;
 
 -- row_version на всех изменяемых таблицах
 do $$
@@ -3440,9 +3755,15 @@ create or replace function node2.tg_checklist_templates_guard() returns trigger
 language plpgsql set search_path = '' as $$
 declare n integer; k text;
 begin
+  if tg_op = 'DELETE' then
+    if old.status in ('ACTIVE','RETIRED') then
+      raise exception using errcode = 'P0001', message = 'HistoricalFreezeError: checklist_templates active/retired version is immutable';
+    end if;
+    return old;
+  end if;
   if tg_op = 'UPDATE' and old.status in ('ACTIVE','RETIRED') then
     if new.status = 'RETIRED' and old.status = 'ACTIVE' and
-       (to_jsonb(new) - 'status' - 'updated_at' - 'row_version') = (to_jsonb(old) - 'status' - 'updated_at' - 'row_version') then
+       (pg_catalog.to_jsonb(new) - 'status' - 'updated_at' - 'row_version') = (pg_catalog.to_jsonb(old) - 'status' - 'updated_at' - 'row_version') then
       return new;
     end if;
     raise exception using errcode = 'P0001', message = 'HistoricalFreezeError: checklist_templates active version is immutable';
@@ -3456,17 +3777,27 @@ begin
   end if;
   return new;
 end $$;
-create trigger trg_checklist_templates_immutable before update on checklist_templates
+create trigger trg_checklist_templates_immutable before update or delete on checklist_templates
   for each row execute function node2.tg_checklist_templates_guard();
 
 create or replace function node2.tg_template_items_guard() returns trigger
 language plpgsql set search_path = '' as $$
-declare s text; t uuid;
+declare s text;
 begin
-  t := case when tg_op = 'DELETE' then old.template_id else new.template_id end;
-  select status into s from public.checklist_templates where id = t;
-  if s is distinct from 'DRAFT' then
-    raise exception using errcode = 'P0001', message = 'HistoricalFreezeError: checklist_template_items of a non-draft template are immutable';
+  if tg_op = 'UPDATE' and new.template_id is distinct from old.template_id then
+    raise exception using errcode = 'P0001', message = 'HistoricalFreezeError: checklist_template_items.template_id parent key is immutable';
+  end if;
+  if tg_op in ('UPDATE', 'DELETE') then
+    select status into s from public.checklist_templates where id = old.template_id;
+    if s is distinct from 'DRAFT' then
+      raise exception using errcode = 'P0001', message = 'HistoricalFreezeError: checklist_template_items of a non-draft template are immutable';
+    end if;
+  end if;
+  if tg_op in ('INSERT', 'UPDATE') then
+    select status into s from public.checklist_templates where id = new.template_id;
+    if s is distinct from 'DRAFT' then
+      raise exception using errcode = 'P0001', message = 'HistoricalFreezeError: checklist_template_items of a non-draft template are immutable';
+    end if;
   end if;
   if tg_op = 'DELETE' then return old; end if;
   return new;
@@ -3560,11 +3891,14 @@ create table task_crew_splits (
 );
 
 create or replace function node2.tg_crew_split_sum() returns trigger
-language plpgsql set search_path = '' as $$
+language plpgsql security definer set search_path = '' as $$
 declare s bigint;
 begin
   select coalesce(sum(contribution_factor_bps), 0) into s
-    from public.task_crew_splits where task_id = new.task_id and split_set_version = new.split_set_version;
+    from public.task_crew_splits
+   where organization_id = new.organization_id
+     and task_id = new.task_id
+     and split_set_version = new.split_set_version;
   if s <> 10000 then
     raise exception using errcode = 'P0001', message = 'CREW_SPLIT_INVALID: sum of contribution_factor_bps must be 10000';
   end if;
@@ -3675,15 +4009,28 @@ create table milestone_run_tasks (
   unique (run_id, task_id)
 );
 
--- спецпункты: не более 2 на запуск; закрытый запуск неизменяем
+-- спецпункты: не более 2 на запуск; закрытый запуск неизменяем (RT-S1-007: OLD + NEW + запрет смены run_id)
 create or replace function node2.tg_checklist_items_rules() returns trigger
 language plpgsql set search_path = '' as $$
-declare locked timestamptz; n integer; r uuid;
+declare
+  locked timestamptz;
+  v_st text;
+  n integer;
 begin
-  r := case when tg_op = 'DELETE' then old.run_id else new.run_id end;
-  select locked_at into locked from public.task_checklist_runs where id = r;
-  if locked is not null then
-    raise exception using errcode = 'P0001', message = 'HistoricalFreezeError: checklist run is locked';
+  if tg_op = 'UPDATE' and new.run_id is distinct from old.run_id then
+    raise exception using errcode = 'P0001', message = 'HistoricalFreezeError: task_checklist_items.run_id parent key is immutable';
+  end if;
+  if tg_op in ('UPDATE', 'DELETE') then
+    select locked_at, status into locked, v_st from public.task_checklist_runs where id = old.run_id;
+    if not found or locked is not null or v_st in ('PASSED', 'FAILED') then
+      raise exception using errcode = 'P0001', message = 'HistoricalFreezeError: checklist run is locked';
+    end if;
+  end if;
+  if tg_op in ('INSERT', 'UPDATE') then
+    select locked_at, status into locked, v_st from public.task_checklist_runs where id = new.run_id;
+    if not found or locked is not null or v_st in ('PASSED', 'FAILED') then
+      raise exception using errcode = 'P0001', message = 'HistoricalFreezeError: checklist run is locked';
+    end if;
   end if;
   if tg_op in ('INSERT','UPDATE') and new.origin <> 'TEMPLATE' then
     select count(*) into n from public.task_checklist_items
@@ -3758,7 +4105,93 @@ create index tma_task_idx on task_media_assets (task_id, purpose, state);
 create trigger trg_task_media_assets_frozen_cols before update on task_media_assets
   for each row execute function node2.tg_frozen_columns(
     'sha256_checksum','captured_at_device','captured_by','gps_lat_e7','gps_lon_e7','gps_captured','capture_source',
-    'client_media_id','purpose','media_type','shift_id');
+    'capture_freshness_status','client_media_id','purpose','media_type','shift_id');
+
+-- @invariant [INV-06] [INV-09]: проверка живой смены ON_SHIFT для GPS и серверный HARD_BLOCK LATE_GALLERY_UPLOAD на PONR (RT-S1-010)
+create or replace function node2.tg_task_media_assets_guard() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_fresh_window integer;
+  v_task_id uuid;
+  v_is_ponr boolean := false;
+begin
+  if new.gps_captured or new.shift_id is not null then
+    if new.shift_id is null or not exists (
+      select 1
+        from public.attendance_shifts s
+       where s.id = new.shift_id
+         and s.organization_id = new.organization_id
+         and s.employee_id = new.captured_by
+         and s.status = 'ON_SHIFT'
+         and s.started_at <= new.captured_at_device
+         and (s.ended_at is null or s.ended_at >= new.captured_at_device)
+    ) then
+      raise exception using errcode = 'P0001',
+        message = 'GPS_REQUIRES_LIVE_ON_SHIFT: live ON_SHIFT attendance_shifts row required (tma_gps_on_shift)';
+    end if;
+  end if;
+
+  if tg_op = 'INSERT' then
+    select s.fresh_gallery_window_minutes
+      into v_fresh_window
+      from public.field_runtime_settings s
+     where s.organization_id = new.organization_id;
+    if v_fresh_window is null then
+      raise exception using errcode = 'P0001',
+        message = 'RULES_PARAMETER_MISSING: field_runtime_settings.fresh_gallery_window_minutes';
+    end if;
+
+    if new.capture_freshness_status = 'LATE_GALLERY_UPLOAD'
+       or (
+         new.exif_datetime_original is not null
+         and new.exif_datetime_original < (new.captured_at_device - pg_catalog.make_interval(mins => v_fresh_window))
+       )
+       or (
+         new.capture_source = 'FRESH_ON_SHIFT_GALLERY'
+         and new.exif_datetime_original is null
+       ) then
+      new.capture_freshness_status := 'LATE_GALLERY_UPLOAD';
+      if new.geofence_status = 'VERIFIED' then
+        new.geofence_status := 'NO_EXIF';
+      end if;
+    end if;
+
+    v_task_id := coalesce(
+      new.task_id,
+      (
+        select r.task_id
+          from public.task_checklist_items ci
+          join public.task_checklist_runs r on r.id = ci.run_id
+         where ci.id = new.checklist_item_id
+           and ci.organization_id = new.organization_id
+      )
+    );
+    v_is_ponr := (new.purpose = 'MILESTONE_EVIDENCE') or coalesce(
+      (
+        select ft.is_point_of_no_return
+          from public.field_tasks ft
+         where ft.id = v_task_id
+           and ft.organization_id = new.organization_id
+      ),
+      false
+    );
+
+    if v_is_ponr and new.capture_freshness_status = 'LATE_GALLERY_UPLOAD' then
+      if not (
+        coalesce(pg_catalog.current_setting('node2.supervisor_late_media_override', true), '') = 'on'
+        and auth_guard.has_perm('qa.verdict.write')
+        and length(btrim(coalesce(pg_catalog.current_setting('dos.change_reason', true), ''))) >= 3
+      ) then
+        raise exception using errcode = 'P0001',
+          message = 'LATE_GALLERY_UPLOAD_BLOCKED_ON_PONR: late gallery upload is blocked on point of no return';
+      end if;
+    end if;
+  end if;
+
+  return new;
+end $$;
+create trigger trg_00_task_media_assets_guard before insert or update on public.task_media_assets
+  for each row execute function node2.tg_task_media_assets_guard();
 
 -- append-only  @invariant [INV-03] [INV-06]
 create table qa_verdicts (
@@ -3794,8 +4227,9 @@ create trigger trg_qa_verdicts_immutable before update or delete on qa_verdicts
   for each row execute function node2.tg_immutable();
 
 -- APPROVED по фото невозможен, пока обязательные медиа не достигли R2_COMPLETE (DEFERRED_MEDIA_PENDING)
+-- и на задачах is_point_of_no_return = true при LATE_GALLERY_UPLOAD без причины оверрайда >= 3 символов
 create or replace function node2.tg_qa_verdicts_media_gate() returns trigger
-language plpgsql set search_path = '' as $$
+language plpgsql security definer set search_path = '' as $$
 begin
   if new.verdict = 'APPROVED' and new.review_basis = 'PHOTO_REVIEW' and exists (
        select 1 from public.task_media_assets m
@@ -3803,6 +4237,31 @@ begin
          and m.purpose in ('DOD_EVIDENCE','MILESTONE_EVIDENCE','AS_BUILT','REWORK_AFTER','INSTRUMENT_VIDEO')
          and m.state in ('REGISTERED','UPLOADING','UPLOAD_RETRY','QUARANTINED')) then
     raise exception using errcode = 'P0001', message = 'MEDIA_MISSING: DEFERRED_MEDIA_PENDING';
+  end if;
+  if new.verdict = 'APPROVED'
+     and exists (
+       select 1 from public.field_tasks ft
+        where ft.id = new.task_id
+          and ft.organization_id = new.organization_id
+          and ft.is_point_of_no_return = true
+     )
+     and exists (
+       select 1 from public.task_media_assets m
+        where m.organization_id = new.organization_id
+          and m.capture_freshness_status = 'LATE_GALLERY_UPLOAD'
+          and (
+            m.task_id = new.task_id
+            or m.checklist_item_id in (
+              select ci.id
+                from public.task_checklist_items ci
+                join public.task_checklist_runs r on r.id = ci.run_id
+               where r.task_id = new.task_id
+            )
+          )
+     )
+     and length(btrim(coalesce(new.reason_text, ''))) < 3 then
+    raise exception using errcode = 'P0001',
+      message = 'LATE_GALLERY_UPLOAD_BLOCKED_ON_PONR: override reason_text >= 3 chars required on PONR approval';
   end if;
   return new;
 end $$;
@@ -4224,6 +4683,7 @@ create table daily_time_entries (
   confirmed_at timestamptz,
   corrects_entry_id uuid references daily_time_entries(id),
   period_key text not null check (period_key ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'),
+  period_frozen boolean not null default false,
   frozen_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
@@ -4239,8 +4699,10 @@ create or replace function node2.tg_daily_time_entries_rules() returns trigger
 language plpgsql set search_path = '' as $$
 declare s integer;
 begin
-  if tg_op = 'UPDATE' and old.frozen_at is not null and coalesce(current_setting('node2.freeze', true), '') <> 'on' then
-    raise exception using errcode = 'P0001', message = 'HistoricalFreezeError: PERIOD_FROZEN';
+  if new.frozen_at is not null and not new.period_frozen then
+    new.period_frozen := true;
+  elsif new.period_frozen and new.frozen_at is null then
+    new.frozen_at := now();
   end if;
   select coalesce(sum(e.worked_minutes), 0) into s from public.daily_time_entries e
     where e.employee_id = new.employee_id and e.work_date = new.work_date and e.id <> new.id
@@ -4253,6 +4715,38 @@ begin
 end $$;
 create trigger trg_daily_time_entries_frozen before insert or update on daily_time_entries
   for each row execute function node2.tg_daily_time_entries_rules();
+
+create or replace function node2.tg_daily_time_entries_freeze() returns trigger
+language plpgsql set search_path = '' as $$
+begin
+  if tg_op = 'DELETE' then
+    raise exception using errcode = 'P0001',
+      message = 'HistoricalFreezeError: daily_time_entries is immutable (DELETE)';
+  end if;
+  if old.period_frozen or old.frozen_at is not null then
+    raise exception using errcode = 'P0001',
+      message = 'HistoricalFreezeError: period is frozen';
+  end if;
+  if new.period_frozen and new.frozen_at is null then
+    new.frozen_at := now();
+  elsif new.frozen_at is not null and not new.period_frozen then
+    new.period_frozen := true;
+  end if;
+  if old.state = 'CONFIRMED' then
+    if not new.period_frozen
+       or (pg_catalog.to_jsonb(new) - 'period_frozen' - 'frozen_at' - 'updated_at' - 'row_version')
+          is distinct from
+          (pg_catalog.to_jsonb(old) - 'period_frozen' - 'frozen_at' - 'updated_at' - 'row_version') then
+      raise exception using errcode = 'P0001',
+        message = 'HistoricalFreezeError: confirmed time entry is immutable; insert a correcting row';
+    end if;
+  end if;
+  return new;
+end $$;
+create trigger trg_00_daily_time_entries_freeze before update or delete on public.daily_time_entries
+  for each row execute function node2.tg_daily_time_entries_freeze();
+create trigger trg_00_daily_time_entries_no_delete_stmt before delete on public.daily_time_entries
+  for each statement execute function public.fn_forbid_mutation();
 
 -- @invariant [INV-02]  журнал идемпотентности Envelope v1
 create table offline_mutation_log (
@@ -4469,9 +4963,41 @@ language sql immutable parallel safe set search_path = '' as $$
 $$;
 
 create or replace function node2.canonical_json(p_val jsonb) returns text
-language sql immutable parallel safe set search_path = '' as $$
-  select coalesce(p_val, '{}'::jsonb)::text
-$$;
+language plpgsql immutable parallel safe set search_path = '' as $$
+declare
+  v_type text;
+  v_out text;
+begin
+  if p_val is null then
+    return '{}';
+  end if;
+  v_type := pg_catalog.jsonb_typeof(p_val);
+  if v_type = 'object' then
+    select '{' || coalesce(
+      pg_catalog.string_agg(
+        pg_catalog.to_json(e.k)::text || ':' || node2.canonical_json(e.v),
+        ',' order by e.k collate "C" asc
+      ),
+      ''
+    ) || '}'
+      into v_out
+      from pg_catalog.jsonb_each(p_val) as e(k, v);
+    return v_out;
+  elsif v_type = 'array' then
+    select '[' || coalesce(
+      pg_catalog.string_agg(
+        node2.canonical_json(a.v),
+        ',' order by a.ord asc
+      ),
+      ''
+    ) || ']'
+      into v_out
+      from pg_catalog.jsonb_array_elements(p_val) with ordinality as a(v, ord);
+    return v_out;
+  else
+    return p_val::text;
+  end if;
+end $$;
 
 create or replace function node2.map_reject_code(p_sqlstate text, p_sqlerrm text) returns text
 language sql immutable parallel safe set search_path = '' as $$
@@ -4535,11 +5061,42 @@ declare
   v_entity uuid := (p_m ->> 'entity_id')::uuid;
   v_base bigint := (p_m ->> 'base_row_version')::bigint;
   v_pay jsonb := p_m -> 'payload';
+  v_pay_project uuid := nullif(v_pay ->> 'project_id', '')::uuid;
+  v_pay_task uuid := nullif(v_pay ->> 'task_id', '')::uuid;
+  v_pay_ci uuid := nullif(v_pay ->> 'checklist_item_id', '')::uuid;
   v_task public.field_tasks%rowtype;
-  v_proj_sd public.project_stand_down_status;
+  v_existing_dte public.daily_time_entries%rowtype;
+  v_dte_state text;
   v_emp_trust public.employee_trust_level;
   v_new_ver bigint;
 begin
+  -- Универсальная изоляция ссылок project_id / task_id / checklist_item_id внутри тенанта p_org (RT-S1-005)
+  if v_pay ? 'project_id' and v_pay_project is not null then
+    if not exists (
+      select 1 from public.projects p where p.id = v_pay_project and p.organization_id = p_org
+    ) then
+      raise exception using errcode = '42501', message = 'CrossTenantEntityForbidden: project_id';
+    end if;
+  end if;
+  if v_pay ? 'task_id' and v_pay_task is not null then
+    if not exists (
+      select 1
+        from public.field_tasks ft
+       where ft.id = v_pay_task
+         and ft.organization_id = p_org
+         and (v_pay_project is null or ft.project_id = v_pay_project)
+    ) then
+      raise exception using errcode = '42501', message = 'CrossTenantEntityForbidden: task_id';
+    end if;
+  end if;
+  if v_pay ? 'checklist_item_id' and v_pay_ci is not null then
+    if not exists (
+      select 1 from public.task_checklist_items ci where ci.id = v_pay_ci and ci.organization_id = p_org
+    ) then
+      raise exception using errcode = '42501', message = 'CrossTenantEntityForbidden: checklist_item_id';
+    end if;
+  end if;
+
   if v_kind = 'TASK_START' then
     select * into v_task from public.field_tasks where id = v_entity and organization_id = p_org for update;
     if not found then
@@ -4549,8 +5106,7 @@ begin
                     where ta.task_id = v_task.id and ta.employee_id = p_emp and ta.released_at is null) then
       raise exception using errcode = 'P0001', message = 'NOT_ASSIGNED';
     end if;
-    select p.stand_down_status into v_proj_sd from public.projects p where p.id = v_task.project_id;
-    if v_proj_sd = 'STAND_DOWN_ACTIVE' then
+    if auth_guard.project_blocks_new_work(v_task.project_id, p_org, now()) then
       raise exception using errcode = 'P0001', message = 'STAND_DOWN_ACTIVE';
     end if;
     if v_task.norm_maturity_status = 'SHADOW_RUN' then
@@ -4601,39 +5157,73 @@ begin
     return jsonb_build_object('status', 'APPLIED', 'entity_id', v_entity, 'server_row_version', v_new_ver, 'post_flags', '[]'::jsonb);
 
   elsif v_kind = 'TIME_ENTRY_SET' then
+    if v_pay_project is null then
+      raise exception using errcode = '42501', message = 'CrossTenantEntityForbidden: project_id is required';
+    end if;
+    v_dte_state := coalesce(v_pay ->> 'state', 'DRAFT');
+    if v_dte_state not in ('DRAFT', 'SUBMITTED') then
+      raise exception using errcode = 'P0001', message = 'INVALID_TIME_ENTRY_STATE: client may only submit DRAFT or SUBMITTED';
+    end if;
+
+    select * into v_existing_dte from public.daily_time_entries where id = v_entity for update;
+    if found then
+      if v_existing_dte.organization_id <> p_org or v_existing_dte.employee_id <> p_emp then
+        raise exception using errcode = '42501',
+          message = 'TIME_ENTRY_FROZEN_OR_FORBIDDEN: cross-tenant or other-employee time entry';
+      elsif v_existing_dte.period_frozen or v_existing_dte.frozen_at is not null then
+        raise exception using errcode = 'P0001',
+          message = 'HistoricalFreezeError: TIME_ENTRY_FROZEN_OR_FORBIDDEN (period is frozen)';
+      elsif v_existing_dte.state not in ('DRAFT', 'SUBMITTED') then
+        raise exception using errcode = 'P0001',
+          message = 'TIME_ENTRY_FROZEN_OR_FORBIDDEN: HistoricalFreezeError confirmed time entry is immutable';
+      end if;
+    end if;
+
     insert into public.daily_time_entries (
       id, organization_id, employee_id, work_date, project_id, task_id,
       worked_minutes, blocked_wait_minutes, state, entered_by, period_key
     ) values (
-      v_entity, p_org, p_emp, (v_pay ->> 'work_date')::date, (v_pay ->> 'project_id')::uuid, (v_pay ->> 'task_id')::uuid,
+      v_entity, p_org, p_emp, (v_pay ->> 'work_date')::date, v_pay_project, v_pay_task,
       (v_pay ->> 'worked_minutes')::int, coalesce((v_pay ->> 'blocked_wait_minutes')::int, 0),
-      coalesce(v_pay ->> 'state', 'DRAFT'), p_emp, v_pay ->> 'period_key'
+      v_dte_state, p_emp, v_pay ->> 'period_key'
     )
     on conflict (id) do update
        set worked_minutes = excluded.worked_minutes,
            blocked_wait_minutes = excluded.blocked_wait_minutes,
            state = excluded.state
+     where public.daily_time_entries.organization_id = p_org
+       and public.daily_time_entries.employee_id = p_emp
+       and public.daily_time_entries.state in ('DRAFT', 'SUBMITTED')
+       and not public.daily_time_entries.period_frozen
+       and public.daily_time_entries.frozen_at is null
     returning row_version into v_new_ver;
+
+    if not found then
+      raise exception using errcode = 'P0001',
+        message = 'TIME_ENTRY_FROZEN_OR_FORBIDDEN: conflict on frozen or unauthorized row';
+    end if;
     return jsonb_build_object('status', 'APPLIED', 'entity_id', v_entity, 'server_row_version', v_new_ver, 'post_flags', '[]'::jsonb);
 
   elsif v_kind = 'MEDIA_REGISTER' then
-    if coalesce((v_pay ->> 'gps_captured')::boolean, false)
-       and ((p_m ->> 'shift_id') is null or not auth_guard.is_on_shift(p_emp, p_eff)) then
-      raise exception using errcode = 'P0001', message = 'GPS_REQUIRES_ON_SHIFT';
+    if v_pay_project is null then
+      raise exception using errcode = '42501', message = 'CrossTenantEntityForbidden: project_id is required';
     end if;
     insert into public.task_media_assets (
-      id, organization_id, project_id, task_id, subject_type, subject_id, client_media_id,
+      id, organization_id, project_id, task_id, subject_type, subject_id, checklist_item_id, client_media_id,
       captured_by, shift_id, purpose, media_type, capture_source, capture_freshness_status,
       width_px, height_px, resolution_label, size_bytes, sha256_checksum, captured_at_device,
+      exif_datetime_original, exif_present,
       gps_captured, gps_lat_e7, gps_lon_e7, geofence_status
     ) values (
-      v_entity, p_org, (v_pay ->> 'project_id')::uuid, (v_pay ->> 'task_id')::uuid,
-      v_pay ->> 'subject_type', (v_pay ->> 'subject_id')::uuid, (v_pay ->> 'client_media_id')::uuid,
-      p_emp, (p_m ->> 'shift_id')::uuid, v_pay ->> 'purpose', v_pay ->> 'media_type',
+      v_entity, p_org, v_pay_project, v_pay_task,
+      v_pay ->> 'subject_type', (v_pay ->> 'subject_id')::uuid, v_pay_ci, (v_pay ->> 'client_media_id')::uuid,
+      p_emp, nullif(p_m ->> 'shift_id', '')::uuid, v_pay ->> 'purpose', v_pay ->> 'media_type',
       coalesce(v_pay ->> 'capture_source', 'NATIVE_OS_CAMERA'),
       coalesce((v_pay ->> 'capture_freshness_status')::public.capture_freshness_status, 'CAPTURE_FRESH_VERIFIED'),
       (v_pay ->> 'width_px')::int, (v_pay ->> 'height_px')::int, v_pay ->> 'resolution_label',
       (v_pay ->> 'size_bytes')::bigint, v_pay ->> 'sha256_checksum', p_eff,
+      nullif(v_pay ->> 'exif_datetime_original', '')::timestamptz,
+      coalesce((v_pay ->> 'exif_present')::boolean, (v_pay ->> 'exif_datetime_original') is not null),
       coalesce((v_pay ->> 'gps_captured')::boolean, false),
       (v_pay ->> 'gps_lat_e7')::int, (v_pay ->> 'gps_lon_e7')::int,
       coalesce(v_pay ->> 'geofence_status', 'NO_EXIF')
@@ -4696,6 +5286,13 @@ create policy task_crew_splits_sel_eng on task_crew_splits for select to authent
   using (node2.row_ok(organization_id, 'field.read'));
 create policy task_crew_splits_sel_own on task_crew_splits for select to authenticated
   using (node2.row_ok(organization_id, 'field.read_own') and node2.is_assigned(task_id));
+create policy task_crew_splits_ins on task_crew_splits for insert to authenticated
+  with check (
+    (node2.row_ok(organization_id, 'field.lead.write') or node2.row_ok(organization_id, 'qa.dispatch.write'))
+    and proposed_by = auth.uid()
+  );
+create trigger trg_00_task_crew_splits_tenant_fk before insert or update on public.task_crew_splits
+  for each row execute function auth_guard.enforce_same_tenant_fk('task_id', 'field_tasks', 'employee_id', 'employees');
 
 -- ===== field_norm_values: маскирование норм (WORKER_VIEW и SHADOW_RUN) =====
 create policy field_norm_values_sel_eng on field_norm_values for select to authenticated
@@ -4721,6 +5318,10 @@ create policy checklist_template_items_ins on checklist_template_items for inser
 create policy checklist_template_items_upd on checklist_template_items for update to authenticated
   using (node2.row_ok(organization_id, 'qa.template.write'))
   with check (node2.row_ok(organization_id, 'qa.template.write'));
+create policy checklist_templates_del on checklist_templates for delete to authenticated
+  using (node2.row_ok(organization_id, 'qa.template.write'));
+create policy checklist_template_items_del on checklist_template_items for delete to authenticated
+  using (node2.row_ok(organization_id, 'qa.template.write'));
 
 -- ===== запуски и пункты чек-листов =====
 create policy task_checklist_runs_sel_eng on task_checklist_runs for select to authenticated
@@ -4733,6 +5334,22 @@ create policy task_checklist_items_sel_eng on task_checklist_items for select to
 create policy task_checklist_items_sel_own on task_checklist_items for select to authenticated
   using (node2.row_ok(organization_id, 'field.read_own')
          and exists (select 1 from task_checklist_runs r where r.id = run_id));   -- наследует видимость запуска (security_invoker)
+create policy task_checklist_runs_ins on task_checklist_runs for insert to authenticated
+  with check (node2.row_ok(organization_id, 'qa.milestone.write'));
+create policy task_checklist_runs_upd on task_checklist_runs for update to authenticated
+  using (node2.row_ok(organization_id, 'qa.milestone.write'))
+  with check (node2.row_ok(organization_id, 'qa.milestone.write'));
+create trigger trg_00_task_checklist_runs_tenant_fk before insert or update on public.task_checklist_runs
+  for each row execute function auth_guard.enforce_same_tenant_fk('project_id', 'projects', 'template_id', 'checklist_templates', 'task_id', 'field_tasks');
+create policy task_checklist_items_ins on task_checklist_items for insert to authenticated
+  with check (node2.row_ok(organization_id, 'qa.milestone.write'));
+create policy task_checklist_items_upd on task_checklist_items for update to authenticated
+  using (node2.row_ok(organization_id, 'qa.milestone.write'))
+  with check (node2.row_ok(organization_id, 'qa.milestone.write'));
+create policy task_checklist_items_del on task_checklist_items for delete to authenticated
+  using (node2.row_ok(organization_id, 'qa.milestone.write'));
+create trigger trg_00_task_checklist_items_tenant_fk before insert or update on public.task_checklist_items
+  for each row execute function auth_guard.enforce_same_tenant_fk('run_id', 'task_checklist_runs');
 create policy milestone_run_tasks_sel_eng on milestone_run_tasks for select to authenticated
   using (node2.row_ok(organization_id, 'field.read'));
 create policy milestone_run_tasks_sel_own on milestone_run_tasks for select to authenticated
@@ -4744,6 +5361,13 @@ create policy task_media_assets_sel_eng on task_media_assets for select to authe
 create policy task_media_assets_sel_own on task_media_assets for select to authenticated
   using (node2.row_ok(organization_id, 'field.read_own')
          and (captured_by = auth.uid() or (task_id is not null and node2.is_assigned(task_id))));
+create policy task_media_assets_ins on task_media_assets for insert to authenticated
+  with check (
+    (node2.row_ok(organization_id, 'field.sync') or node2.row_ok(organization_id, 'qa.verdict.write'))
+    and captured_by = auth.uid()
+  );
+create trigger trg_00_task_media_assets_tenant_fk before insert or update on public.task_media_assets
+  for each row execute function auth_guard.enforce_same_tenant_fk('project_id', 'projects', 'task_id', 'field_tasks', 'checklist_item_id', 'task_checklist_items');
 
 -- ===== вердикты QA =====
 create policy qa_verdicts_sel_eng on qa_verdicts for select to authenticated
@@ -4809,6 +5433,11 @@ create policy daily_time_entries_sel_eng on daily_time_entries for select to aut
   using (node2.row_ok(organization_id, 'field.read'));
 create policy daily_time_entries_sel_own on daily_time_entries for select to authenticated
   using (node2.row_ok(organization_id, 'field.read_own') and employee_id = auth.uid());
+create policy daily_time_entries_ins_qa on daily_time_entries for insert to authenticated
+  with check (node2.row_ok(organization_id, 'qa.verdict.write'));
+create policy daily_time_entries_upd_qa on daily_time_entries for update to authenticated
+  using (node2.row_ok(organization_id, 'qa.verdict.write'))
+  with check (node2.row_ok(organization_id, 'qa.verdict.write'));
 
 -- ===== журнал мутаций =====
 create policy offline_mutation_log_sel_eng on offline_mutation_log for select to authenticated
@@ -5178,7 +5807,9 @@ create table budget_transfers (                         -- CALIBRATION_GRANT и 
   decided_at       timestamptz,
   created_at       timestamptz not null default now(),
   check (from_pocket <> to_pocket),
-  check (to_pocket <> 'P2_MOTIVATION' or stage is not null)
+  check (to_pocket <> 'P2_MOTIVATION' or stage is not null),
+  check (length(btrim(reason)) >= 3),
+  check (status = 'PENDING_APPROVAL' or (decided_by is not null and length(btrim(coalesce(reason, ''))) >= 3))
 );
 
 create function public.fn_budget_balanced(p_budget uuid) returns boolean
@@ -5383,7 +6014,8 @@ create table rework_cost_entries (
   reason           text,
   created_at       timestamptz not null default now(),
   check (deducted_cents + debt_opened_cents = c_rework_cents or cause <> 'SELF_DEFECT'),
-  check (queue is null or cause = 'SELF_DEFECT')
+  check (queue is null or cause = 'SELF_DEFECT'),
+  check (status = 'PENDING_APPROVAL' or length(btrim(coalesce(reason, ''))) >= 3)
 );
 
 create table rework_advisor_scores (
@@ -5439,7 +6071,8 @@ create table itr_quality_bonuses (
   decided_by       uuid references employees(id),
   decided_at       timestamptz,
   reason           text,
-  unique (employee_id, period_key)
+  unique (employee_id, period_key),
+  check (status = 'PENDING_APPROVAL' or (decided_by is not null and length(btrim(coalesce(reason, ''))) >= 3))
 );
 
 create table eop_bonus_runs (
@@ -5461,7 +6094,8 @@ create table eop_bonus_runs (
   decided_at       timestamptz,
   reason           text,
   check (not condition_met or buffer_remaining_cents > 0),
-  check (wages_cents + burden_cents <= pool_cents)
+  check (wages_cents + burden_cents <= pool_cents),
+  check (status = 'PENDING_APPROVAL' or (decided_by is not null and length(btrim(coalesce(reason, ''))) >= 3))
 );
 
 -- @invariant [INV-06]
@@ -5472,7 +6106,7 @@ create table payroll_audit_log (
   entity_id        uuid not null,
   decision         approval_status not null,
   actor_id         uuid not null references employees(id),
-  reason           text not null,
+  reason           text not null check (length(btrim(reason)) >= 3),
   decided_at       timestamptz not null default now()
 );
 create trigger trg_payroll_audit_no_update before update or delete on payroll_audit_log
@@ -5494,20 +6128,209 @@ create table node3_snapshots (                           -- потребител
 create trigger trg_node3_snapshots_immutable before update or delete on public.node3_snapshots
   for each row execute function public.fn_forbid_mutation();
 
--- @invariant [INV-03]
-create function public.trg_payroll_locked_immutable() returns trigger
+-- @invariant [INV-03] [INV-06]: полная заморозка закрытых payroll_runs, дочерних таблиц ФОТ, CLOSED/SETTLED бюджетов и авто-аудит решений (RT-S1-006 / RT-S1-021)
+create or replace function public.fn_payroll_runs_immutable() returns trigger
 language plpgsql set search_path = '' as $$
-declare st public.payroll_status;
 begin
-  select status into st from public.payroll_runs
-   where id = coalesce(new.payroll_run_id, old.payroll_run_id);
-  if st in ('LOCKED','PAID') then
-    raise exception 'HistoricalFreezeError: payroll run is %', st;
+  if tg_op = 'DELETE' then
+    if old.status in ('APPROVED', 'LOCKED', 'PAID') or (old.mode = 'LIVE' and old.status <> 'OPEN') then
+      raise exception 'HistoricalFreezeError: payroll_runs % (% / %) cannot be deleted', old.id, old.mode, old.status
+        using errcode = 'P0001';
+    end if;
+    return old;
   end if;
-  return coalesce(new, old);
+  if old.status = 'PAID' then
+    raise exception 'HistoricalFreezeError: PAID payroll_runs % is immutable', old.id
+      using errcode = 'P0001';
+  end if;
+  if old.status = 'LOCKED' then
+    if new.status <> 'PAID'
+       or new.payout_date is null
+       or (pg_catalog.to_jsonb(new) - 'status' - 'payout_date' - 'row_version' - 'updated_at')
+          is distinct from
+          (pg_catalog.to_jsonb(old) - 'status' - 'payout_date' - 'row_version' - 'updated_at') then
+      raise exception 'HistoricalFreezeError: LOCKED payroll_runs % allows only LOCKED -> PAID payout_date transition', old.id
+        using errcode = 'P0001';
+    end if;
+  end if;
+  return new;
 end $$;
-create trigger trg_payroll_entries_immutable before update or delete on payroll_entries
-  for each row execute function trg_payroll_locked_immutable();
+create trigger trg_payroll_runs_immutable before update or delete on public.payroll_runs
+  for each row execute function public.fn_payroll_runs_immutable();
+
+create or replace function public.trg_payroll_locked_immutable() returns trigger
+language plpgsql set search_path = '' as $$
+declare
+  v_st public.payroll_status;
+begin
+  if tg_table_name = 'payroll_entries' then
+    if tg_op = 'UPDATE' and new.payroll_run_id is distinct from old.payroll_run_id then
+      raise exception 'HistoricalFreezeError: payroll_entries.payroll_run_id parent key is immutable'
+        using errcode = 'P0001';
+    end if;
+    if tg_op in ('UPDATE', 'DELETE') then
+      select status into v_st from public.payroll_runs where id = old.payroll_run_id;
+      if v_st is null or v_st in ('LOCKED', 'PAID') then
+        raise exception 'HistoricalFreezeError: payroll run is %', coalesce(v_st::text, 'MISSING')
+          using errcode = 'P0001';
+      end if;
+    end if;
+    if tg_op in ('INSERT', 'UPDATE') then
+      select status into v_st from public.payroll_runs where id = new.payroll_run_id;
+      if v_st is null or v_st in ('LOCKED', 'PAID') then
+        raise exception 'HistoricalFreezeError: payroll run is %', coalesce(v_st::text, 'MISSING')
+          using errcode = 'P0001';
+      end if;
+    end if;
+  elsif tg_table_name = 'payroll_entry_tasks' then
+    if tg_op = 'UPDATE' and new.payroll_entry_id is distinct from old.payroll_entry_id then
+      raise exception 'HistoricalFreezeError: payroll_entry_tasks.payroll_entry_id parent key is immutable'
+        using errcode = 'P0001';
+    end if;
+    if tg_op in ('UPDATE', 'DELETE') then
+      select r.status into v_st
+        from public.payroll_entries e
+        join public.payroll_runs r on r.id = e.payroll_run_id
+       where e.id = old.payroll_entry_id;
+      if v_st is null or v_st in ('LOCKED', 'PAID') then
+        raise exception 'HistoricalFreezeError: payroll run is %', coalesce(v_st::text, 'MISSING')
+          using errcode = 'P0001';
+      end if;
+    end if;
+    if tg_op in ('INSERT', 'UPDATE') then
+      select r.status into v_st
+        from public.payroll_entries e
+        join public.payroll_runs r on r.id = e.payroll_run_id
+       where e.id = new.payroll_entry_id;
+      if v_st is null or v_st in ('LOCKED', 'PAID') then
+        raise exception 'HistoricalFreezeError: payroll run is %', coalesce(v_st::text, 'MISSING')
+          using errcode = 'P0001';
+      end if;
+    end if;
+  end if;
+  if tg_op = 'DELETE' then return old; end if;
+  return new;
+end $$;
+create trigger trg_payroll_entries_immutable before insert or update or delete on public.payroll_entries
+  for each row execute function public.trg_payroll_locked_immutable();
+create trigger trg_payroll_entry_tasks_immutable before insert or update or delete on public.payroll_entry_tasks
+  for each row execute function public.trg_payroll_locked_immutable();
+
+create or replace function public.fn_project_budgets_immutable() returns trigger
+language plpgsql set search_path = '' as $$
+begin
+  if old.status = 'CLOSED' or old.eop_settlement_status = 'SETTLED' then
+    raise exception 'HistoricalFreezeError: project_budgets % is frozen (status=%, eop=%)',
+      old.id, old.status, old.eop_settlement_status
+      using errcode = 'P0001';
+  end if;
+  if tg_op = 'DELETE' then return old; end if;
+  return new;
+end $$;
+create trigger trg_project_budgets_immutable before update or delete on public.project_budgets
+  for each row execute function public.fn_project_budgets_immutable();
+
+create or replace function public.fn_guard_budget_child() returns trigger
+language plpgsql set search_path = '' as $$
+declare
+  v_old_id uuid;
+  v_new_id uuid;
+begin
+  if tg_op in ('UPDATE', 'DELETE') then
+    v_old_id := (pg_catalog.to_jsonb(old) ->> 'budget_id')::uuid;
+  end if;
+  if tg_op in ('INSERT', 'UPDATE') then
+    v_new_id := (pg_catalog.to_jsonb(new) ->> 'budget_id')::uuid;
+  end if;
+  if tg_op = 'UPDATE' and v_new_id is distinct from v_old_id then
+    raise exception 'HistoricalFreezeError: %.budget_id parent key is immutable', tg_table_name
+      using errcode = 'P0001';
+  end if;
+  if tg_op in ('UPDATE', 'DELETE')
+     and exists (
+       select 1 from public.project_budgets b
+        where b.id = v_old_id
+          and (b.status = 'CLOSED' or b.eop_settlement_status = 'SETTLED')
+     ) then
+    raise exception 'HistoricalFreezeError: % belongs to a CLOSED or SETTLED project_budgets row', tg_table_name
+      using errcode = 'P0001';
+  end if;
+  if tg_op in ('INSERT', 'UPDATE')
+     and exists (
+       select 1 from public.project_budgets b
+        where b.id = v_new_id
+          and (b.status = 'CLOSED' or b.eop_settlement_status = 'SETTLED')
+     ) then
+    raise exception 'HistoricalFreezeError: % belongs to a CLOSED or SETTLED project_budgets row', tg_table_name
+      using errcode = 'P0001';
+  end if;
+  if tg_op = 'DELETE' then return old; end if;
+  return new;
+end $$;
+create trigger trg_budget_pockets_frozen_parent before insert or update or delete on public.budget_pockets
+  for each row execute function public.fn_guard_budget_child();
+create trigger trg_budget_line_allocations_frozen_parent before insert or update or delete on public.budget_line_allocations
+  for each row execute function public.fn_guard_budget_child();
+create trigger trg_budget_transfers_frozen_parent before insert or update or delete on public.budget_transfers
+  for each row execute function public.fn_guard_budget_child();
+
+create or replace function public.fn_n3_log_approval_decision() returns trigger
+language plpgsql security definer set search_path = '' as $$
+declare
+  v_new_json jsonb := pg_catalog.to_jsonb(new);
+  v_actor uuid;
+  v_is_auth_client boolean := (
+    auth.role() = 'authenticated'
+    or coalesce(pg_catalog.current_setting('role', true), '') = 'authenticated'
+  );
+begin
+  if new.status in ('APPROVED', 'REJECTED')
+     and (tg_op = 'INSERT' or old.status is distinct from new.status) then
+    v_actor := coalesce(nullif(v_new_json ->> 'decided_by', '')::uuid, auth.uid());
+    if v_actor is null and not v_is_auth_client then
+      select e.id into v_actor
+        from public.employees e
+       where e.organization_id = new.organization_id
+         and e.role = 'DIRECTOR'
+         and e.employment_status = 'ACTIVE'
+       order by e.created_at asc
+       limit 1;
+    end if;
+    if v_actor is null then
+      raise exception 'ApprovalActorRequired: actor_id required for % decision', tg_table_name
+        using errcode = 'P0001';
+    end if;
+    if not exists (
+      select 1 from public.employees e where e.id = v_actor and e.organization_id = new.organization_id
+    ) then
+      raise exception 'CrossTenantActorForbidden: actor_id % not in organization', v_actor
+        using errcode = '42501';
+    end if;
+    insert into public.payroll_audit_log (
+      organization_id, entity_type, entity_id, decision, actor_id, reason, decided_at
+    ) values (
+      new.organization_id,
+      tg_table_name,
+      new.id,
+      new.status,
+      v_actor,
+      btrim(new.reason),
+      coalesce(nullif(v_new_json ->> 'decided_at', '')::timestamptz, now())
+    );
+  end if;
+  return new;
+end $$;
+
+do $$
+declare t text;
+begin
+  foreach t in array array['rework_cost_entries', 'itr_quality_bonuses', 'eop_bonus_runs', 'budget_transfers'] loop
+    execute format(
+      'create trigger trg_%s_audit_decision after insert or update on public.%I for each row execute function public.fn_n3_log_approval_decision()',
+      t, t
+    );
+  end loop;
+end $$;
 
 -- @invariant [INV-02]
 do $$
@@ -5623,8 +6446,19 @@ create policy node3_snapshots_accountant_read on node3_snapshots for select to a
 create view payslip_self with (security_invoker = false, security_barrier = true) as
   select e.payroll_run_id, r.period_key, e.employee_id, e.worked_minutes,
          e.base_worked_cents as guaranteed_hourly_pay_cents,                  -- Оплата за отработанные часы (гарантированная база)
-         e.held_excess_cents as stage_bonus_waiting_signoff_cents,            -- Бонус за объём — ждёт приёмки этапа (HELD)
-         (e.gross_before_debt_cents - e.base_worked_cents) as approved_bonus_to_pay_cents, -- Одобренный бонус к выплате (AVAILABLE)
+         greatest(
+           e.held_excess_cents,
+           coalesce((
+             select sum(lt.amount_cents)::bigint
+               from public.ledger_transactions lt
+              where lt.organization_id = e.organization_id
+                and lt.employee_id = e.employee_id
+                and lt.period_key = r.period_key
+                and lt.bucket = 'HELD'
+                and lt.status = 'APPROVED'
+           ), 0::bigint)
+         ) as stage_bonus_waiting_signoff_cents,                              -- Бонус за объём — ждёт приёмки этапа (HELD)
+         (e.gross_before_debt_cents + e.rework_deduct_cents - e.base_worked_cents) as approved_bonus_to_pay_cents, -- Одобренный бонус к выплате (валовый до вычета переделки)
          (e.rework_deduct_cents + e.debt_recovery_cents) as rework_cost_deducted_from_bonus_cents, -- Стоимость переделки по акту (из бонуса)
          coalesce((
            select abs(sum(lt.amount_cents))::bigint
@@ -6189,16 +7023,106 @@ begin
   return new;
 end $$;
 
--- Строки-потомки редактируются только пока родитель в разрешённом статусе (argv: родитель, колонка FK, статусы)
+-- Строки-потомки редактируются только пока родитель в разрешённом статусе (argv: родитель, колонка FK, статусы; RT-S1-007)
 create or replace function public.n4_lines_parent_guard() returns trigger language plpgsql
-set search_path = public, pg_temp as $$
-declare v_row jsonb; v_status text;
+set search_path = '' as $$
+declare
+  v_old jsonb;
+  v_new jsonb;
+  v_allowed text[] := pg_catalog.string_to_array(tg_argv[2], ',');
+  v_status text;
 begin
-  if tg_op = 'DELETE' then v_row := to_jsonb(old); else v_row := to_jsonb(new); end if;
-  execute format('select status::text from public.%I where id = $1', tg_argv[0]) into v_status using (v_row ->> tg_argv[1])::uuid;
-  if v_status is null or v_status <> all (string_to_array(tg_argv[2], ',')) then
-    raise exception 'HistoricalFreezeError: parent % is % (editable only in %)', tg_argv[0], v_status, tg_argv[2] using errcode = 'P0001';
+  if tg_op in ('UPDATE', 'DELETE') then
+    v_old := pg_catalog.to_jsonb(old);
   end if;
+  if tg_op in ('INSERT', 'UPDATE') then
+    v_new := pg_catalog.to_jsonb(new);
+  end if;
+  if tg_op = 'UPDATE' then
+    if (v_new ->> tg_argv[1])::uuid is distinct from (v_old ->> tg_argv[1])::uuid then
+      raise exception 'HistoricalFreezeError: %.% parent key is immutable', tg_table_name, tg_argv[1]
+        using errcode = 'P0001';
+    end if;
+    if tg_table_name = 'purchase_allocations'
+       and (v_new ->> 'purchase_invoice_line_id')::uuid is distinct from (v_old ->> 'purchase_invoice_line_id')::uuid then
+      raise exception 'HistoricalFreezeError: purchase_allocations.purchase_invoice_line_id parent key is immutable'
+        using errcode = 'P0001';
+    end if;
+  end if;
+  if tg_table_name = 'purchase_allocations' and tg_op in ('INSERT', 'UPDATE') then
+    if not exists (
+      select 1 from public.purchase_invoice_lines l
+       where l.id = (v_new ->> 'purchase_invoice_line_id')::uuid
+         and l.purchase_invoice_id = (v_new ->> 'purchase_invoice_id')::uuid
+         and l.organization_id = (v_new ->> 'organization_id')::uuid
+    ) then
+      raise exception 'HistoricalFreezeError: purchase_allocations line does not belong to purchase_invoice_id'
+        using errcode = 'P0001';
+    end if;
+  end if;
+  if tg_op in ('UPDATE', 'DELETE') then
+    execute pg_catalog.format('select status::text from public.%I where id = $1', tg_argv[0])
+      into v_status using (v_old ->> tg_argv[1])::uuid;
+    if v_status is null or v_status <> all (v_allowed) then
+      raise exception 'HistoricalFreezeError: parent % is % (editable only in %)', tg_argv[0], v_status, tg_argv[2]
+        using errcode = 'P0001';
+    end if;
+  end if;
+  if tg_op in ('INSERT', 'UPDATE') then
+    execute pg_catalog.format('select status::text from public.%I where id = $1', tg_argv[0])
+      into v_status using (v_new ->> tg_argv[1])::uuid;
+    if v_status is null or v_status <> all (v_allowed) then
+      raise exception 'HistoricalFreezeError: parent % is % (editable only in %)', tg_argv[0], v_status, tg_argv[2]
+        using errcode = 'P0001';
+    end if;
+  end if;
+  if tg_op = 'DELETE' then return old; end if;
+  return new;
+end $$;
+
+create or replace function public.fn_guard_billing_milestone() returns trigger
+language plpgsql set search_path = '' as $$
+declare
+  v_plan_status text;
+begin
+  if tg_op = 'UPDATE' then
+    if new.plan_id is distinct from old.plan_id or new.project_id is distinct from old.project_id then
+      raise exception 'HistoricalFreezeError: billing_milestones parent key is immutable'
+        using errcode = 'P0001';
+    end if;
+  end if;
+
+  if tg_op in ('UPDATE', 'DELETE') then
+    select status::text into v_plan_status from public.billing_plans where id = old.plan_id;
+    if v_plan_status is distinct from 'ACTIVE' then
+      raise exception 'HistoricalFreezeError: parent billing_plans is %', coalesce(v_plan_status, 'MISSING')
+        using errcode = 'P0001';
+    end if;
+    if exists (
+      select 1 from public.sales_invoices si
+       where si.milestone_id = old.id
+         and si.status not in ('DRAFT', 'DISCARDED')
+    ) then
+      if tg_op = 'DELETE'
+         or old.status <> 'ELIGIBLE'
+         or new.status <> 'INVOICED'
+         or (pg_catalog.to_jsonb(new) - 'status' - 'row_version')
+            is distinct from
+            (pg_catalog.to_jsonb(old) - 'status' - 'row_version') then
+        raise exception 'HistoricalFreezeError: billing_milestones % is linked to an ISSUED sales invoice', old.id
+          using errcode = 'P0001';
+      end if;
+    end if;
+  end if;
+
+  if tg_op in ('INSERT', 'UPDATE') then
+    select status::text into v_plan_status from public.billing_plans where id = new.plan_id;
+    if v_plan_status is distinct from 'ACTIVE' then
+      raise exception 'HistoricalFreezeError: parent billing_plans is %', coalesce(v_plan_status, 'MISSING')
+        using errcode = 'P0001';
+    end if;
+  end if;
+
   if tg_op = 'DELETE' then return old; end if;
   return new;
 end $$;
@@ -6396,6 +7320,8 @@ create trigger trg_price_drift_alerts_immutable before update or delete on publi
   for each row execute function public.n4_freeze_columns('status,resolved_by,resolved_at,resolution_reason,director_notified_at,row_version');
 create trigger trg_billing_plans_immutable before update or delete on public.billing_plans
   for each row execute function public.n4_freeze_columns('status,row_version');
+create trigger trg_billing_milestones_parent_guard before insert or update or delete on public.billing_milestones
+  for each row execute function public.fn_guard_billing_milestone();
 create trigger trg_billing_milestones_immutable before update or delete on public.billing_milestones
   for each row when (old.status in ('INVOICED','WAIVED','SUPERSEDED')) execute function public.n4_freeze_columns('');
 create trigger trg_sales_invoices_immutable before update or delete on public.sales_invoices

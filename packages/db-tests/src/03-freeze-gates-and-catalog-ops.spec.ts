@@ -99,8 +99,8 @@ describe('03 — Freeze Gates, Signing Lock FSM, Block A Catalog Ops & Cross-Nod
       ),
     ).rejects.toThrow(/NEGATIVE_LINE_CONTRIBUTION/);
 
-    // Clear negative contribution flag; EE cannot approve quote
-    await h.asUser(USERS.estimator, (db) =>
+    // Clear negative contribution flag (requires DIRECTOR quote.price.write per RT-S1-021); EE cannot approve quote
+    await h.asUser(USERS.director, (db) =>
       db.query(
         'UPDATE public.quote_versions SET has_negative_line_contribution = false WHERE id = $1',
         [IDS.QV_CLASSIC_V1],

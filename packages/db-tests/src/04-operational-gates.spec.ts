@@ -68,9 +68,9 @@ describe('04 — Operational Gates: Stage Admission, Crew Splits, Pre-Cover Rope
   });
 
   it('enforces deferred trg_task_crew_splits_sum (4000 + 5000 fails on SET CONSTRAINTS ALL IMMEDIATE; 6000 + 4000 = 10000 passes)', async () => {
-    // Invalid sum 4000 + 5000 = 9000 fails when deferred constraint flushes
+    // Invalid sum 4000 + 5000 = 9000 fails when deferred constraint flushes under SET LOCAL ROLE authenticated
     await expect(
-      h.asAdmin(async (db) => {
+      h.asUser(USERS.ae, async (db) => {
         await db.query(
           `INSERT INTO public.task_crew_splits
             (organization_id, task_id, split_set_version, employee_id, contribution_factor_bps, proposed_by)
@@ -83,8 +83,8 @@ describe('04 — Operational Gates: Stage Admission, Crew Splits, Pre-Cover Rope
       }),
     ).rejects.toThrow(/CREW_SPLIT_INVALID/);
 
-    // Valid sum 6000 + 4000 = 10000 passes cleanly
-    await h.asAdmin(async (db) => {
+    // Valid sum 6000 + 4000 = 10000 passes cleanly under SET LOCAL ROLE authenticated
+    await h.asUser(USERS.ae, async (db) => {
       await db.query(
         `INSERT INTO public.task_crew_splits
           (organization_id, task_id, split_set_version, employee_id, contribution_factor_bps, proposed_by)
@@ -113,7 +113,7 @@ describe('04 — Operational Gates: Stage Admission, Crew Splits, Pre-Cover Rope
 
     // Passing milestone with draw_rope_left_in_place = false fails CHECK tcr_precover_conduit_gate
     await expect(
-      h.asAdmin((db) =>
+      h.asUser(USERS.supervisor, (db) =>
         db.query(
           `INSERT INTO public.task_checklist_runs
             (id, organization_id, run_kind, project_id, stage, template_id, template_key, template_version, gate_code,
@@ -128,7 +128,7 @@ describe('04 — Operational Gates: Stage Admission, Crew Splits, Pre-Cover Rope
     ).rejects.toThrow(/tcr_precover_conduit_gate/);
 
     // Succeeds when bore_passability_verified, draw_rope_left_in_place, end_caps_sealed & pre_cover_verified_at are all satisfied
-    await h.asAdmin((db) =>
+    await h.asUser(USERS.supervisor, (db) =>
       db.query(
         `INSERT INTO public.task_checklist_runs
           (id, organization_id, run_kind, project_id, stage, template_id, template_key, template_version, gate_code,
@@ -145,7 +145,7 @@ describe('04 — Operational Gates: Stage Admission, Crew Splits, Pre-Cover Rope
   it('enforces task_media_assets 1280x720..2560 resolution bounds & ON_SHIFT GPS rule, and executes rpc_v1_sync_field_mutations cleanly in PGlite', async () => {
     // 1. Resolution below 1280x720 fails tma_photo_min_floor
     await expect(
-      h.asAdmin((db) =>
+      h.asUser(USERS.eStd, (db) =>
         db.query(
           `INSERT INTO public.task_media_assets
             (organization_id, project_id, task_id, subject_type, subject_id, client_media_id, captured_by,
@@ -159,7 +159,7 @@ describe('04 — Operational Gates: Stage Admission, Crew Splits, Pre-Cover Rope
 
     // Resolution above 2560 long edge fails tma_photo_min_floor
     await expect(
-      h.asAdmin((db) =>
+      h.asUser(USERS.eStd, (db) =>
         db.query(
           `INSERT INTO public.task_media_assets
             (organization_id, project_id, task_id, subject_type, subject_id, client_media_id, captured_by,
@@ -171,9 +171,9 @@ describe('04 — Operational Gates: Stage Admission, Crew Splits, Pre-Cover Rope
       ),
     ).rejects.toThrow(/tma_photo_min_floor/);
 
-    // GPS without active shift_id fails tma_gps_on_shift
+    // GPS without active shift_id fails tma_gps_on_shift / GPS_REQUIRES_LIVE_ON_SHIFT
     await expect(
-      h.asAdmin((db) =>
+      h.asUser(USERS.eStd, (db) =>
         db.query(
           `INSERT INTO public.task_media_assets
             (organization_id, project_id, task_id, subject_type, subject_id, client_media_id, captured_by, shift_id,

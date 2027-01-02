@@ -434,7 +434,7 @@ insert into public.payroll_runs (
   '01941f00-0000-7000-8000-000000000001',
   '2026-11',
   'LIVE',
-  'LOCKED',
+  'APPROVED',
   '01941f00-0000-7000-8000-000000000301',
   '2026-12-03T18:00:00Z',
   '01941f00-0000-7000-8000-000000000101',
@@ -689,6 +689,11 @@ insert into public.payroll_entry_tasks (
   40000,
   10000
 );
+
+-- Lock baseline 2026-11 LIVE payroll run after seeding entries and task breakdowns
+update public.payroll_runs
+   set status = 'LOCKED'
+ where id = '01941f00-0000-7000-8000-000000000810';
 
 insert into public.rework_cost_entries (
   id, organization_id, project_id, rework_id, cause, queue,
@@ -957,4 +962,241 @@ insert into public.accounting_export_batches (
   5700,
   35700,
   '01941f00-0000-7000-8000-000000000102'
+);
+
+-- =============================================================================
+-- RT-S1-033b Non-Vacuous 22/22 Append-Only Coverage: Seed remaining 8 tables
+-- =============================================================================
+
+insert into public.floor_calibrations (
+  id, organization_id, project_id, floor_id,
+  point_a_x_px, point_a_y_px, point_b_x_px, point_b_y_px,
+  measured_distance_mm, px_per_meter_micros, calibrated_by
+) values (
+  '01941f00-0000-7000-8000-000000000611',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000601',
+  '01941f00-0000-7000-8000-000000000610',
+  0, 0, 500, 0, 5000, 100000000,
+  '01941f00-0000-7000-8000-000000000105'
+);
+
+insert into public.resource_claims (
+  id, organization_id, project_id, solve_id, claim_id, claim_kind, tab,
+  owner_entity_id, floor_id, ordinal, payload, claim_hash
+) values (
+  '01941f00-0000-7000-8000-000000000622',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000601',
+  '01941f00-0000-7000-8000-000000000620',
+  'CLM-01941F00000070008000000001',
+  'BOX_VOLUME_CLAIM',
+  'SOCKETS_DEDICATED_POWER',
+  '01941f00-0000-7000-8000-000000000610',
+  '01941f00-0000-7000-8000-000000000610',
+  0,
+  '{"claim_kind":"BOX_VOLUME_CLAIM","gangs":1}'::jsonb,
+  repeat('1', 64)
+);
+
+-- Standalone signed project + approved quote version for non-vacuous node1_snapshots & node4_snapshots
+insert into public.projects (
+  id, organization_id, project_group_id, code, name, client_display_name, rules_version_id, length_formula, created_by
+) values (
+  '01941f00-0000-7000-8000-000000000609',
+  '01941f00-0000-7000-8000-000000000001',
+  null,
+  'PRJ-PAFOS-SIGNED-SEED',
+  'Pafos Villa Signed Seed',
+  'Elena Nicolaou',
+  '01941f00-0000-7000-8000-000000000301',
+  '{"engFactorBps":10500,"cableWasteBps":11200,"conduitWasteBps":11000}'::jsonb,
+  '01941f00-0000-7000-8000-000000000101'
+);
+
+insert into public.graph_solves (
+  id, organization_id, project_id, input_hash, output_hash, solver_version, rules_version_id, status, alerts, outputs, created_by
+) values (
+  '01941f00-0000-7000-8000-000000000629',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000609',
+  repeat('2', 64),
+  repeat('3', 64),
+  '1.0.0',
+  '01941f00-0000-7000-8000-000000000301',
+  'OK',
+  '[]'::jsonb,
+  '{"bom":[]}'::jsonb,
+  '01941f00-0000-7000-8000-000000000105'
+);
+
+insert into public.quotes (id, organization_id, project_id) values (
+  '01941f00-0000-7000-8000-000000000639',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000609'
+);
+
+insert into public.quote_versions (
+  id, organization_id, quote_id, version_no, status, rules_version_id, graph_solve_id, snapshot_hash, created_by
+) values (
+  '01941f00-0000-7000-8000-000000000649',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000639',
+  1,
+  'DRAFT',
+  '01941f00-0000-7000-8000-000000000301',
+  '01941f00-0000-7000-8000-000000000629',
+  repeat('4', 64),
+  '01941f00-0000-7000-8000-000000000101'
+);
+
+select set_config(
+  'request.jwt.claims',
+  '{"sub":"01941f00-0000-7000-8000-000000000101","organization_id":"01941f00-0000-7000-8000-000000000001","role":"authenticated","iat":1800000000,"app_metadata":{"employee_role":"DIRECTOR"}}',
+  false
+);
+update public.quote_versions
+   set status = 'APPROVED',
+       frozen_by = '01941f00-0000-7000-8000-000000000101'
+ where id = '01941f00-0000-7000-8000-000000000649';
+select set_config('request.jwt.claims', '', false);
+
+insert into public.node1_snapshots (
+  id, organization_id, project_id, quote_version_id, kind, snapshot_schema_version, rules_version_id, payload, payload_hash
+) values (
+  '01941f00-0000-7000-8000-000000000659',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000609',
+  '01941f00-0000-7000-8000-000000000649',
+  'TASK_PROJECTION',
+  1,
+  '01941f00-0000-7000-8000-000000000301',
+  '{"tasks":[]}'::jsonb,
+  repeat('5', 64)
+);
+
+insert into public.qa_verdicts (
+  id, organization_id, task_id, verdict, reviewer_employee_id, reviewer_role,
+  review_basis, photo_quality_score, inspection_due_at, reason_text
+) values (
+  '01941f00-0000-7000-8000-000000000724',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000721',
+  'NEED_INSPECTION',
+  '01941f00-0000-7000-8000-000000000104',
+  'SUPERVISOR',
+  'PHOTO_REVIEW',
+  2,
+  now() + interval '4 hours',
+  'Scheduled routine Stage 1 spot verification'
+);
+
+insert into public.rework_orders (
+  id, organization_id, project_id, task_id, queue, cause_code,
+  fault_employee_id, assignee_employee_id, failed_checklist_item_key,
+  defect_qty_milli, piece_minutes_eligible, discovery_context, state, created_by
+) values (
+  '01941f00-0000-7000-8000-000000000899',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000601',
+  '01941f00-0000-7000-8000-000000000721',
+  'SELF_REWORK',
+  'WORKMANSHIP_DEFECT',
+  '01941f00-0000-7000-8000-000000000107',
+  '01941f00-0000-7000-8000-000000000107',
+  'BOX_LEVEL_ALIGNMENT',
+  1000,
+  false,
+  'DAILY_REVIEW',
+  'ASSIGNED',
+  '01941f00-0000-7000-8000-000000000104'
+);
+
+insert into public.rework_advisor_panels (
+  id, organization_id, rework_id, rules_version_id, panel
+) values (
+  '01941f00-0000-7000-8000-000000000725',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000899',
+  '01941f00-0000-7000-8000-000000000301',
+  '{"candidates":[{"rank":1,"queue":"SELF_REWORK","selectable":true}]}'::jsonb
+);
+
+insert into public.node3_snapshots (
+  id, organization_id, contract, direction, snapshot_schema_version, rules_version_id, payload_hash, payload
+) values (
+  '01941f00-0000-7000-8000-000000000821',
+  '01941f00-0000-7000-8000-000000000001',
+  'CTR-06',
+  'OUT',
+  1,
+  '01941f00-0000-7000-8000-000000000301',
+  repeat('6', 64),
+  '{"period_key":"2026-10","items":[]}'::jsonb
+);
+
+insert into public.node4_snapshots (
+  id, organization_id, contract_id, direction, snapshot_schema_version, rules_version_id, project_id, payload_hash, payload
+) values (
+  '01941f00-0000-7000-8000-000000000925',
+  '01941f00-0000-7000-8000-000000000001',
+  'CTR-03',
+  'INBOUND',
+  1,
+  '01941f00-0000-7000-8000-000000000301',
+  '01941f00-0000-7000-8000-000000000609',
+  repeat('8', 64),
+  '{"milestones":[]}'::jsonb
+);
+
+insert into public.assets (
+  id, organization_id, asset_tag, asset_kind, serial_number, asset_status
+) values (
+  '01941f00-0000-7000-8000-000000000430',
+  '01941f00-0000-7000-8000-000000000001',
+  'DK-MFT-SEED-01',
+  'TEST_INSTRUMENT',
+  'SN-MFT-SEED-0430',
+  'AVAILABLE'
+);
+
+insert into public.test_instruments (
+  id, organization_id, asset_id, asset_kind, instrument_type, calibration_required,
+  calibration_interval_months, calibration_due_date, instrument_status
+) values (
+  '01941f00-0000-7000-8000-000000000431',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000430',
+  'TEST_INSTRUMENT',
+  'MULTIFUNCTION_INSTALLATION_TESTER',
+  true,
+  12,
+  '2030-12-31',
+  'ACTIVE'
+);
+
+insert into public.instrument_calibrations (
+  id, organization_id, instrument_id, calibrated_on, next_due_date,
+  result, certificate_number, calibration_lab, recorded_by
+) values (
+  '01941f00-0000-7000-8000-000000000432',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000431',
+  '2026-01-15',
+  '2027-01-15',
+  'PASS',
+  'CAL-CY-2026-0432',
+  'Cyprus Metrology Lab',
+  '01941f00-0000-7000-8000-000000000101'
+);
+
+insert into public.node5_snapshots (
+  id, organization_id, rules_version_id, trigger_reason, payload_hash, payload
+) values (
+  '01941f00-0000-7000-8000-000000000433',
+  '01941f00-0000-7000-8000-000000000001',
+  '01941f00-0000-7000-8000-000000000301',
+  'SCHEDULED',
+  repeat('9', 64),
+  '{"employees":[{"employee_id":"01941f00-0000-7000-8000-000000000107","role":"E","comp_profile_ref":{"pay_mode":"PIECEWORK_WITH_BASE_FLOOR","base_daily_rate_cents":10000}}]}'::jsonb
 );
