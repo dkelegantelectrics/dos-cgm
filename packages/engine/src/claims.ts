@@ -122,9 +122,10 @@ export const CsaX10Schema: z.ZodType<CsaX10> = z.union([
 ]);
 
 const UuidSchema = z.string().uuid();
-const MmSchema = z.number().int().nonnegative();
-const MaSchema = z.number().int().nonnegative();
-const BpsClaimSchema = z.number().int().min(0).max(100000);
+const SafeIntClaimSchema = z.number().int().safe();
+const MmSchema = SafeIntClaimSchema.nonnegative();
+const MaSchema = SafeIntClaimSchema.nonnegative();
+const BpsClaimSchema = SafeIntClaimSchema.min(0).max(100000);
 
 const ClaimBaseSchema = z.object({
   schema_version: z.literal(1),
@@ -132,7 +133,7 @@ const ClaimBaseSchema = z.object({
   tab: DomainTabKeySchema,
   owner_entity_id: UuidSchema,
   floor_id: UuidSchema,
-  ordinal: z.number().int().min(0),
+  ordinal: SafeIntClaimSchema.min(0),
   cancellation_status: CancellationStatusSchema.default('ACTIVE'),
 });
 
@@ -140,33 +141,33 @@ const ClaimBaseSchema = z.object({
 export const BoxVolumeClaimSchema = ClaimBaseSchema.extend({
   claim_kind: z.literal('BOX_VOLUME_CLAIM'),
   box_id: UuidSchema,
-  gangs: z.number().int().min(1).max(6),
+  gangs: SafeIntClaimSchema.min(1).max(6),
   base_shell_mm: z.literal(38),
   modular_insert_mm: z.literal(10),
   mechanisms: z.array(
     z.object({
       mechanism_key: z.string().trim().min(1),
-      volume_mm3: z.number().int().positive(),
+      volume_mm3: SafeIntClaimSchema.positive(),
     }),
   ),
   devices: z.array(
     z.object({
       device_key: z.string().trim().min(1),
-      volume_mm3: z.number().int().positive(),
+      volume_mm3: SafeIntClaimSchema.positive(),
     }),
   ),
   conductors: z.array(
     z.object({
       csa_x10: CsaX10Schema,
-      count: z.number().int().positive(),
+      count: SafeIntClaimSchema.positive(),
     }),
   ),
-  transit_wago_count: z.number().int().min(0),
+  transit_wago_count: SafeIntClaimSchema.min(0),
   embedded_smart_module: z
     .enum(['SHELLY_PLUS_2PM', 'SHELLY_PLUS_1PM', 'SHELLY_DIMMER_2'])
     .optional(),
   has_dimmer_mechanism: z.boolean(),
-  entries_required: z.number().int().min(0),
+  entries_required: SafeIntClaimSchema.min(0),
   wall_type: z.enum(['MASONRY', 'DRYWALL']),
   z_top_mm: MmSchema,
 });
@@ -199,7 +200,7 @@ export const DbCircuitClaimSchema = ClaimBaseSchema.extend({
   db_id: UuidSchema,
   db_way_id: UuidSchema.nullable(),
   donor_node_id: UuidSchema.nullable(),
-  watts: z.number().int().nonnegative(),
+  watts: SafeIntClaimSchema.nonnegative(),
   diversity_bps: BpsClaimSchema.default(10000),
   phase_hint: z.enum(['L1', 'L2', 'L3', '3P']).nullable(),
   phase_locked: z.boolean().default(false),
@@ -232,19 +233,22 @@ export const CableRunClaimSchema = ClaimBaseSchema.extend({
   load_kind: z.enum(['LIGHTING', 'POWER', 'DC_LED', 'SELV', 'BUS']),
   topology: z.enum(['RADIAL', 'RING_FINAL', 'DC_FEED', 'BUS_LINE']),
   design_current_ma: MaSchema,
-  protective_rating_a: z.number().int().nonnegative(),
+  protective_rating_a: SafeIntClaimSchema.nonnegative(),
   ref_method_hint: z.enum(['B', 'C', 'E']).nullable(),
   layer_hint: z.enum(['FLOOR_RED', 'CEILING_BLUE']).nullable(),
   external_tail_mm: MmSchema.default(0),
   riser_id: UuidSchema.nullable(),
   fan_group_id: UuidSchema.nullable(),
+  pull_status: z.enum(['PLANNED', 'PULLED', 'VERIFIED']).optional(),
+  locked_route_edge_ids: z.array(z.string().trim().min(1)).optional(),
+  bus_segment_key: z.string().trim().min(1).nullable().optional(),
   dc: z
     .object({
       strip_zone_id: UuidSchema,
       voltage_dc: z.union([z.literal(12), z.literal(24), z.literal(48)]),
       current_ma: MaSchema,
-      feed_index: z.number().int().min(0),
-      feed_points: z.number().int().min(1),
+      feed_index: SafeIntClaimSchema.min(0),
+      feed_points: SafeIntClaimSchema.min(1),
     })
     .nullable(),
 }).superRefine((c, ctx) => {
@@ -280,7 +284,7 @@ export const OpeningClaimSchema = ClaimBaseSchema.extend({
     'TRAY_PASSAGE',
     'EXTERIOR_SERVICE_SLEEVE',
   ]),
-  diameter_mm: z.number().int().positive(),
+  diameter_mm: SafeIntClaimSchema.positive(),
   z_center_mm: MmSchema,
   executed_by: z.enum(['BUILDER_BWIC', 'DK_INHOUSE']),
   host_material: z.enum(['REINFORCED_CONCRETE', 'MASONRY_BRICK', 'DRYWALL']),
@@ -311,8 +315,8 @@ export const EnclosureDinClaimSchema = ClaimBaseSchema.extend({
   claim_kind: z.literal('ENCLOSURE_DIN_CLAIM'),
   enclosure_node_id: UuidSchema,
   device_key: z.string().trim().min(1),
-  din_modules_tenths: z.number().int().positive(),
-  dissipation_mw: z.number().int().nonnegative(),
+  din_modules_tenths: SafeIntClaimSchema.positive(),
+  dissipation_mw: SafeIntClaimSchema.nonnegative(),
   voltage_band: z.enum(['BAND_I_ELV', 'BAND_II_LV']),
 });
 export type EnclosureDinClaim = z.infer<typeof EnclosureDinClaimSchema>;
@@ -326,7 +330,7 @@ export const BusDeviceClaimSchema = ClaimBaseSchema.extend({
   device_role: z.enum(['PSU', 'DEVICE', 'GATEWAY', 'DRIVER', 'ACTUATOR']),
   segment_key: z.string().trim().min(1),
   bus_current_ma: MaSchema,
-  manual_address: z.number().int().min(0).max(63).nullable(),
+  manual_address: SafeIntClaimSchema.min(0).max(63).nullable(),
   psu_rating_ma: MaSchema.nullable(),
 });
 export type BusDeviceClaim = z.infer<typeof BusDeviceClaimSchema>;
@@ -343,7 +347,7 @@ export type ResourceClaim = z.infer<typeof ResourceClaimSchema>;
 
 export interface ClaimIdSeed {
   readonly projectId: string;
-  readonly floorId: string;
+  readonly floorId?: string | undefined;
   readonly tab: DomainTabKey;
   readonly claimKind: ResourceClaimKind;
   readonly ownerEntityId: string;
@@ -360,7 +364,6 @@ export function computeClaimId(seed: ClaimIdSeed): string {
     throw new RangeError(`NEGATIVE_CLAIM_ORDINAL:${String(seed.ordinal)}`);
   }
   const canonical = canonicalJson({
-    f: seed.floorId,
     k: seed.claimKind,
     n: seed.ordinal,
     o: seed.ownerEntityId,

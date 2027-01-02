@@ -12,13 +12,80 @@
     { "id": "INV-09", "enforcedFromStage": "1A" }
   ],
   "contracts": [
-    { "id": "CTR-01", "enforcedFromStage": "1B" },
-    { "id": "CTR-02", "enforcedFromStage": "1B" },
-    { "id": "CTR-03", "enforcedFromStage": "1B" },
-    { "id": "CTR-04", "enforcedFromStage": "1B" },
-    { "id": "CTR-05", "enforcedFromStage": "1B" },
-    { "id": "CTR-06", "enforcedFromStage": "1B" },
-    { "id": "CTR-07", "enforcedFromStage": "1B" },
-    { "id": "CTR-08", "enforcedFromStage": "1B" }
+    {
+      "id": "CTR-01",
+      "enforcedFromStage": "1B",
+      "schemaFiles": ["packages/snapshots/src/contracts.ts"],
+      "producers": ["packages/engine/src/compile-bom.ts"],
+      "consumers": ["supabase/migrations/0001_initial_schema.sql", "packages/engine/src/solver.ts"]
+    },
+    {
+      "id": "CTR-02",
+      "enforcedFromStage": "1B",
+      "schemaFiles": ["packages/snapshots/src/contracts.ts"],
+      "producers": ["packages/engine/src/compile-bom.ts"],
+      "consumers": [
+        "packages/engine/src/pockets.ts",
+        "packages/engine/src/procurement.ts",
+        "packages/engine/src/payroll.ts"
+      ]
+    },
+    {
+      "id": "CTR-03",
+      "enforcedFromStage": "1B",
+      "schemaFiles": ["packages/snapshots/src/contracts.ts"],
+      "producers": ["packages/engine/src/compile-bom.ts"],
+      "consumers": ["packages/engine/src/procurement.ts"]
+    },
+    {
+      "id": "CTR-04",
+      "enforcedFromStage": "1B",
+      "schemaFiles": ["packages/snapshots/src/contracts.ts"],
+      "producers": ["supabase/migrations/0001_initial_schema.sql"],
+      "consumers": [
+        "packages/engine/src/payroll.ts",
+        "packages/engine/src/rework.ts",
+        "packages/engine/src/stand-down.ts",
+        "packages/engine/src/ledger.ts"
+      ]
+    },
+    {
+      "id": "CTR-05",
+      "enforcedFromStage": "1B",
+      "schemaFiles": ["packages/snapshots/src/contracts.ts"],
+      "producers": ["supabase/migrations/0001_initial_schema.sql"],
+      "consumers": ["packages/engine/src/stand-down.ts"]
+    },
+    {
+      "id": "CTR-06",
+      "enforcedFromStage": "1B",
+      "schemaFiles": ["packages/snapshots/src/contracts.ts"],
+      "producers": ["packages/engine/src/procurement.ts", "packages/engine/src/payroll.ts"],
+      "consumers": [
+        "packages/engine/src/pockets.ts",
+        "packages/engine/src/rework.ts",
+        "packages/engine/src/ledger.ts"
+      ]
+    },
+    {
+      "id": "CTR-07",
+      "enforcedFromStage": "1B",
+      "schemaFiles": ["packages/snapshots/src/contracts.ts"],
+      "producers": ["supabase/migrations/0001_initial_schema.sql"],
+      "consumers": ["packages/engine/src/payroll.ts"]
+    },
+    {
+      "id": "CTR-08",
+      "enforcedFromStage": "1B",
+      "schemaFiles": ["packages/snapshots/src/rules.ts", "packages/snapshots/src/contracts.ts"],
+      "producers": ["supabase/migrations/0001_initial_schema.sql", "packages/snapshots/src/rules.ts"],
+      "consumers": [
+        "packages/engine/src/pockets.ts",
+        "packages/engine/src/payroll.ts",
+        "packages/engine/src/solver.ts",
+        "packages/engine/src/compile-bom.ts",
+        "packages/engine/src/cy_bs7671.ts"
+      ]
+    }
   ]
 }

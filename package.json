@@ -5,14 +5,15 @@
   "description": "DOS:CGM — Company Global Management (DK Elegant Electrics Ltd, CY_BS7671 / EAC)",
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "apps/*"
   ],
   "scripts": {
     "typecheck": "tsc -b tsconfig.json",
     "lint:deterministic": "node scripts/verify-deterministic.mjs",
     "test:unit": "vitest run packages/engine",
     "test:snapshots": "vitest run packages/snapshots",
-    "test:sql": "vitest run packages/db-tests",
+    "test:sql": "node --input-type=module -e \"const t=Date.now(),{execSync}=await import('node:child_process');execSync('npx vitest run --project db-pglite',{stdio:'inherit'});const d=Date.now()-t;if(d>=15000){console.error('[SQL-TIMING-GATE FAIL] '+d+'ms >= 15000ms');process.exit(1)}\"",
     "verify:static": "bash scripts/verify-zero-legacy.sh && python3 scripts/verify-doc-schema-consistency.py && node scripts/verify-sql-static.mjs && bash scripts/arch-lint.sh",
     "verify": "tsc -b tsconfig.json && node scripts/verify-deterministic.mjs && bash scripts/verify-zero-legacy.sh && python3 scripts/verify-doc-schema-consistency.py && node scripts/verify-sql-static.mjs && bash scripts/arch-lint.sh && vitest run"
   },

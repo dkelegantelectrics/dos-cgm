@@ -1,7 +1,9 @@
 // @invariant [INV-01], [INV-03], [INV-04], [INV-06], [INV-07]
 // @contract [CTR-01], [CTR-08]
+// @contract-role [CTR-08] consumer
 import {
   INSTALLATION_STAGES,
+  canonicalJson,
   computeSnapshotPayloadHash,
   findZeroCentsViolations,
   parseRulesParameters,
@@ -15,32 +17,37 @@ import {
   CY_BS7671_MODULE_HASH,
   FILL_LIMIT_BPS,
   LED_FEED_LIMIT_MM,
-  LONG_RUN_MM,
   MAX_BENDS_90_WITHOUT_PULL_BOX,
   MODULE_VERSION,
-  SPARE_WAYS_BPS,
+  VD_LIMIT_BPS,
+  areaE4Mm2,
   assertSafeInt,
   bsColorForRole,
   cgFor,
   coils,
   collectorEntriesCapacity,
   computeBoxVolumeAndRings,
+  computeExplainCardId,
   computeLedStripCurrentMa,
   computeLedStripPowerMw,
   conduitFillLimitBps,
   conduitGeomForDiameter,
   divCeilInt,
   divFloorInt,
+  dropDcMv,
   encodeSha256CrockfordBase32_26,
   evaluateAcCircuitWithExplain,
   evaluateDcLedZoneWithExplain,
   lBomCableMm,
   lBomConduitMm,
   lEngMm,
+  limitMv,
+  pickDcCsa,
   selectLocalIsolator,
   tailLengthForEndMm,
   validateDaliSegment,
   validateKnxSegment,
+  voltageDropBps,
   wireGeomForCsa,
   type Bps10k,
   type BsColor,
@@ -54,7 +61,10 @@ import {
   type DaliSegmentDevice,
   type DaliSegmentEdge,
   type DaliSegmentVertex,
+  type EmbeddedSmartModule,
   type ExplainCalculationCard,
+  type ExplainStep,
+  type ExplainUpsizeHistoryEntry,
   type IsolatorType,
   type KnxSegmentDevice,
   type KnxSegmentEdge,
@@ -97,17 +107,6 @@ export interface SolverThresholds {
   readonly daliLegMaxMm: number;
   readonly daliTreeDepthMax: number;
 }
-
-export const DEFAULT_SOLVER_THRESHOLDS: SolverThresholds = Object.freeze({
-  phaseImbalanceLimitBps: 1500,
-  trayUnderutilizedBps: 1000,
-  trayFillLimitBps: FILL_LIMIT_BPS.TRAY_TRUNKING,
-  longRunMm: LONG_RUN_MM,
-  enclosureSpareBps: SPARE_WAYS_BPS,
-  defaultEnclosureDissipationLimitMw: 25000,
-  daliLegMaxMm: BUS_LIMITS.DALI.DEFAULT_LEG_MAX_MM,
-  daliTreeDepthMax: BUS_LIMITS.DALI.DEFAULT_TREE_DEPTH_MAX,
-});
 
 export interface FloorPlanSpec {
   readonly id: string;
@@ -161,6 +160,7 @@ export interface TraySpec {
   readonly polylinePx?: readonly PlanPointPx[] | undefined;
   readonly bends90Count?: number | undefined;
   readonly isMainRun?: boolean | undefined;
+  readonly pullStatus?: CarrierPullStatus | undefined;
   readonly cancellationStatus?: CancellationStatus | undefined;
   readonly frozen?: boolean | undefined;
   readonly drops?: readonly TrayDropSpec[] | undefined;
@@ -183,6 +183,14 @@ export interface RiserSpec {
   readonly passThroughFloorIds?: readonly string[] | undefined;
   readonly intermediatePorts?: readonly RiserIntermediatePortSpec[] | undefined;
   readonly pullStatus?: CarrierPullStatus | undefined;
+  readonly carrierKind?: 'CONDUIT' | 'SLEEVE' | 'TRAY' | undefined;
+  readonly diameterMm?: number | undefined;
+  readonly material?: ConduitMaterial | undefined;
+  readonly parallelCount?: number | undefined;
+  readonly widthMm?: number | undefined;
+  readonly heightMm?: number | undefined;
+  readonly containmentAssemblyCode?: string | null | undefined;
+  readonly maxFillBps?: number | undefined;
   readonly cancellationStatus?: CancellationStatus | undefined;
   readonly frozen?: boolean | undefined;
 }
@@ -418,6 +426,8 @@ export interface SolvedBoxSummary {
   readonly boxId: string;
   readonly claimId: string;
   readonly floorId: string;
+  readonly roomId?: string | null | undefined;
+  readonly zTopMm?: number | null | undefined;
   readonly gangs: number;
   readonly ringsAdded: 0 | 1 | 2 | null;
   readonly effectiveDepthMm: 48 | 58 | 68 | null;
@@ -481,7 +491,8 @@ export interface SolvedIsolatorSummary {
     | 'AUTO_ADDED'
     | 'EXISTING_NODE'
     | 'EXEMPT_PERM_LIVE_GANG'
-    | 'MISSING_PERM_LIVE_GANG';
+    | 'MISSING_PERM_LIVE_GANG'
+    | 'ENGINEER_REQUIRED';
   readonly isolatorType: IsolatorType | null;
   readonly skuCode: string | null;
 }
@@ -868,6 +879,11 @@ interface InternalCarrierEdge {
   readonly frozen: boolean;
   readonly riserId: string | null;
   readonly passThroughFloorIds: readonly string[];
+  readonly riserCarrierKind?: 'CONDUIT' | 'SLEEVE' | 'TRAY' | null | undefined;
+  readonly riserSleeveDiameterMm?: number | null | undefined;
+  readonly riserWidthMm?: number | null | undefined;
+  readonly riserHeightMm?: number | null | undefined;
+  readonly riserMaxFillBps?: number | null | undefined;
 }
 
 interface AdjacencyEntry {
@@ -889,7 +905,7 @@ function carrierAcceptsRun(
   run: CableRunClaim,
   forbiddenEdges: ReadonlySet<string> | undefined,
 ): boolean {
-  if (edge.frozen) return false;
+  if (edge.frozen && run.cancellation_status === 'ACTIVE') return false;
   if (forbiddenEdges?.has(edge.id) === true) return false;
   if (
     run.layer_hint !== null &&
@@ -1011,20 +1027,17 @@ function routeRunWithWaypoints(
 ): readonly string[] | null {
   const waypoints = [run.from_node_id, ...run.via_node_ids, run.to_node_id];
   const compositeEdges: string[] = [];
-  const visitedPriorVertices = new Set<string>();
 
   for (let i = 0; i < waypoints.length - 1; i += 1) {
     const u = waypoints[i]!;
     const v = waypoints[i + 1]!;
-    visitedPriorVertices.delete(u);
-    const seg = runDijkstraSegment(adj, u, v, run, forbiddenEdges, visitedPriorVertices);
+    // Isolate simple-path vertex blocking strictly within each individual waypoint leg
+    const legBlockedVertices = new Set<string>();
+    const seg = runDijkstraSegment(adj, u, v, run, forbiddenEdges, legBlockedVertices);
     if (seg === null) {
       return null;
     }
     compositeEdges.push(...seg.edgeIds);
-    for (const vx of seg.vertices) {
-      visitedPriorVertices.add(vx);
-    }
   }
 
   return compositeEdges;
@@ -1040,7 +1053,6 @@ function resolveConduitCarrierSku(
   diameterMm: ConduitDiameterMm,
   assembly: SolverContainmentAssemblyRef | undefined,
   declaredDiameterMm: ConduitDiameterMm,
-  catalogSkus: ReadonlySet<string>,
 ): string {
   if (
     assembly?.carrier_sku_code !== null &&
@@ -1050,13 +1062,39 @@ function resolveConduitCarrierSku(
     return assembly.carrier_sku_code;
   }
   if (material === 'RIGID_PVC') {
-    const rigidCandidate = `CONDUIT_RIGID_PVC_D${String(diameterMm)}`;
-    if (catalogSkus.has(rigidCandidate) || catalogSkus.size === 0) {
-      return rigidCandidate;
-    }
+    return `CONDUIT_RIGID_PVC_D${String(diameterMm)}`;
   }
   const colorKey = layer === 'FLOOR_RED' ? 'RED' : 'BLUE';
   return `CONDUIT_FLEX_${colorKey}_D${String(diameterMm)}`;
+}
+
+function resolveWireCoilColorKey(
+  role: WireRole,
+  tagCode: string,
+  condIndex: number,
+): string {
+  if (role !== 'LED_DC_FEED') {
+    return bsColorForRole(role);
+  }
+  const normalized = tagCode.trim().toUpperCase();
+  if (normalized.includes('+')) {
+    return 'DC_RED_POS';
+  }
+  if (/-(?:T\d+|V)?$/.test(normalized) || normalized === '-V' || normalized === 'GND') {
+    return 'DC_BLACK_NEG';
+  }
+  const chMatch = normalized.match(/(?:^|[-_])(CW|WW|R|G|B)(?:T\d+)?$/);
+  if (chMatch !== null) {
+    return `DC_CH_${chMatch[1]!}`;
+  }
+  return condIndex % 2 === 0 ? 'DC_RED_POS' : 'DC_BLACK_NEG';
+}
+
+function resolveAbandonedRunPullStatus(
+  run: CableRunClaim,
+  edge: InternalCarrierEdge,
+): CarrierPullStatus {
+  return run.pull_status ?? edge.pullStatus;
 }
 
 function resolveCableSkuForRun(
@@ -1295,9 +1333,27 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
   // S0: Validate RulesParameters ([CTR-08] Anti-Anchoring) and canonicalize all input collections
   const rules = parseRulesParameters(input.rules);
   const thresholds: SolverThresholds = {
-    ...DEFAULT_SOLVER_THRESHOLDS,
+    phaseImbalanceLimitBps: rules.solver_thresholds.phase_imbalance_limit_bps,
+    trayUnderutilizedBps: rules.solver_thresholds.tray_underutilized_bps,
+    trayFillLimitBps: rules.solver_thresholds.tray_fill_limit_bps,
+    longRunMm: rules.solver_thresholds.long_run_mm,
+    enclosureSpareBps: rules.solver_thresholds.enclosure_spare_bps,
+    defaultEnclosureDissipationLimitMw: rules.solver_thresholds.enclosure_dissipation_limit_mw,
+    daliLegMaxMm: BUS_LIMITS.DALI.DEFAULT_LEG_MAX_MM,
+    daliTreeDepthMax: BUS_LIMITS.DALI.DEFAULT_TREE_DEPTH_MAX,
     ...(input.solverThresholds ?? {}),
   };
+  assertSafeInt(thresholds.phaseImbalanceLimitBps, 'thresholds.phaseImbalanceLimitBps');
+  assertSafeInt(thresholds.trayUnderutilizedBps, 'thresholds.trayUnderutilizedBps');
+  assertSafeInt(thresholds.trayFillLimitBps, 'thresholds.trayFillLimitBps');
+  assertSafeInt(thresholds.longRunMm, 'thresholds.longRunMm');
+  assertSafeInt(thresholds.enclosureSpareBps, 'thresholds.enclosureSpareBps');
+  assertSafeInt(
+    thresholds.defaultEnclosureDissipationLimitMw,
+    'thresholds.defaultEnclosureDissipationLimitMw',
+  );
+  assertSafeInt(thresholds.daliLegMaxMm, 'thresholds.daliLegMaxMm');
+  assertSafeInt(thresholds.daliTreeDepthMax, 'thresholds.daliTreeDepthMax');
 
   const sortedFloors = [...input.floors].sort((a, b) => {
     if (a.floorIndex !== b.floorIndex) return a.floorIndex - b.floorIndex;
@@ -1461,21 +1517,47 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
   const nodeById = new Map<string, SolverPlanNodeSpec>();
   const vertexFloorMap = new Map<string, string>();
   for (const pn of sortedPlanNodes) {
+    if (pn.zTopMm !== undefined) assertSafeInt(pn.zTopMm, `planNode.zTopMm(${pn.id})`);
+    if (pn.dinModulesCapacity !== undefined) {
+      assertSafeInt(pn.dinModulesCapacity, `planNode.dinModulesCapacity(${pn.id})`);
+    }
+    if (pn.dissipationLimitMw !== undefined) {
+      assertSafeInt(pn.dissipationLimitMw, `planNode.dissipationLimitMw(${pn.id})`);
+    }
     nodeById.set(pn.id, pn);
     vertexFloorMap.set(pn.id, pn.floorId);
   }
   for (const b of sortedBoards) {
+    assertSafeInt(b.dinModulesCapacity, `board.dinModulesCapacity(${b.id})`);
+    if (b.dissipationLimitMw !== undefined) {
+      assertSafeInt(b.dissipationLimitMw, `board.dissipationLimitMw(${b.id})`);
+    }
+    for (const w of b.ways) {
+      assertSafeInt(w.protectiveRatingA, `way.protectiveRatingA(${w.id})`);
+    }
     const bNodeId = b.nodeId ?? b.id;
     if (!vertexFloorMap.has(bNodeId)) {
       vertexFloorMap.set(bNodeId, b.floorId);
     }
   }
   for (const drv of sortedLedDrivers) {
+    assertSafeInt(drv.ratingW, `ledDriver.ratingW(${drv.id})`);
+    if (drv.headroomBps !== undefined) {
+      assertSafeInt(drv.headroomBps, `ledDriver.headroomBps(${drv.id})`);
+    }
     if (drv.nodeId !== undefined && !vertexFloorMap.has(drv.nodeId)) {
       vertexFloorMap.set(drv.nodeId, drv.floorId);
     }
   }
   for (const zn of sortedLedZones) {
+    assertSafeInt(zn.lengthMm, `ledZone.lengthMm(${zn.id})`);
+    assertSafeInt(zn.feedPointsCount, `ledZone.feedPointsCount(${zn.id})`);
+    if (zn.wattsPerMeterX10 !== undefined) {
+      assertSafeInt(zn.wattsPerMeterX10, `ledZone.wattsPerMeterX10(${zn.id})`);
+    }
+    if (zn.powerMw !== undefined) {
+      assertSafeInt(zn.powerMw, `ledZone.powerMw(${zn.id})`);
+    }
     if (zn.nodeId !== undefined && !vertexFloorMap.has(zn.nodeId)) {
       vertexFloorMap.set(zn.nodeId, zn.floorId);
     }
@@ -1603,7 +1685,7 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
       diameterLocked: true,
       declaredParallelCount: 1,
       pullBoxNodeId: null,
-      pullStatus: 'PLANNED',
+      pullStatus: tray.pullStatus ?? 'PLANNED',
       fixedCarrierClass: null,
       containmentAssemblyCode: tray.containmentAssemblyCode,
       isMainRun: tray.isMainRun ?? true,
@@ -1615,6 +1697,8 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     for (const drop of tray.drops ?? []) {
       registerVertex(drop.fromTrayNodeId, tray.floorId);
       registerVertex(drop.targetNodeId, tray.floorId);
+      const dropBends = drop.bends90Count ?? 1;
+      assertSafeInt(dropBends, `drop.bends90Count(${drop.id})`);
       const dropLayer = drop.layer ?? 'CEILING_BLUE';
       let dropLenMm: number;
       if (drop.lengthMm !== undefined) {
@@ -1638,7 +1722,7 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
         fromNodeId: drop.fromTrayNodeId,
         toNodeId: drop.targetNodeId,
         lengthMm: dropLenMm,
-        bends90Count: drop.bends90Count ?? 1,
+        bends90Count: dropBends,
         layerChangePenaltyMm: 0,
         layer: dropLayer,
         material: drop.material ?? 'FLEX_CORRUGATED',
@@ -1646,7 +1730,7 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
         diameterLocked: drop.diameterLocked ?? false,
         declaredParallelCount: 1,
         pullBoxNodeId: null,
-        pullStatus: drop.pullStatus ?? 'PLANNED',
+        pullStatus: drop.pullStatus ?? tray.pullStatus ?? 'PLANNED',
         fixedCarrierClass: null,
         containmentAssemblyCode: null,
         isMainRun: false,
@@ -1674,6 +1758,37 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     registerVertex(riser.toNodeId, riser.toFloorId);
 
     const isFrozen = (riser.frozen ?? false) || rStatus === 'ABANDONED_IN_PLACE';
+    const riserParallel = riser.parallelCount ?? 1;
+    assertSafeInt(riserParallel, `riser.parallelCount(${riser.id})`);
+    if (riserParallel <= 0) {
+      throw new RangeError(`INVALID_RISER_PARALLEL_COUNT:${riser.id}`);
+    }
+    if (riser.diameterMm !== undefined) {
+      assertSafeInt(riser.diameterMm, `riser.diameterMm(${riser.id})`);
+      if (riser.diameterMm <= 0) throw new RangeError(`INVALID_RISER_DIAMETER:${riser.id}`);
+    }
+    if (riser.widthMm !== undefined) {
+      assertSafeInt(riser.widthMm, `riser.widthMm(${riser.id})`);
+      if (riser.widthMm <= 0) throw new RangeError(`INVALID_RISER_WIDTH:${riser.id}`);
+    }
+    if (riser.heightMm !== undefined) {
+      assertSafeInt(riser.heightMm, `riser.heightMm(${riser.id})`);
+      if (riser.heightMm <= 0) throw new RangeError(`INVALID_RISER_HEIGHT:${riser.id}`);
+    }
+    if (riser.maxFillBps !== undefined) {
+      assertSafeInt(riser.maxFillBps, `riser.maxFillBps(${riser.id})`);
+    }
+    const isStandardConduitDiam =
+      riser.diameterMm === 16 ||
+      riser.diameterMm === 20 ||
+      riser.diameterMm === 25 ||
+      riser.diameterMm === 32;
+    const riserDeclaredDiam: ConduitDiameterMm | null =
+      riser.carrierKind === 'CONDUIT' && isStandardConduitDiam
+        ? (riser.diameterMm as ConduitDiameterMm)
+        : null;
+    const riserMat: ConduitMaterial | null =
+      riser.material ?? (riser.carrierKind === 'CONDUIT' ? 'RIGID_PVC' : null);
 
     if (riser.intermediatePorts !== undefined && riser.intermediatePorts.length > 0) {
       // Split shaft cleanly across intermediate ports so total vertical length sums to verticalLengthMm once
@@ -1714,18 +1829,23 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
           bends90Count: 0,
           layerChangePenaltyMm: 0,
           layer: null,
-          material: null,
-          declaredDiameterMm: null,
+          material: riserMat,
+          declaredDiameterMm: riserDeclaredDiam,
           diameterLocked: true,
-          declaredParallelCount: 1,
+          declaredParallelCount: riserParallel,
           pullBoxNodeId: null,
           pullStatus: riser.pullStatus ?? 'PLANNED',
           fixedCarrierClass: riser.cableClass,
-          containmentAssemblyCode: null,
+          containmentAssemblyCode: riser.containmentAssemblyCode ?? null,
           isMainRun: false,
           frozen: isFrozen,
           riserId: riser.id,
           passThroughFloorIds: betweenFloors,
+          riserCarrierKind: riser.carrierKind ?? null,
+          riserSleeveDiameterMm: riser.diameterMm ?? null,
+          riserWidthMm: riser.widthMm ?? null,
+          riserHeightMm: riser.heightMm ?? null,
+          riserMaxFillBps: riser.maxFillBps ?? null,
         });
       }
     } else {
@@ -1749,18 +1869,23 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
         bends90Count: 0,
         layerChangePenaltyMm: 0,
         layer: null,
-        material: null,
-        declaredDiameterMm: null,
+        material: riserMat,
+        declaredDiameterMm: riserDeclaredDiam,
         diameterLocked: true,
-        declaredParallelCount: 1,
+        declaredParallelCount: riserParallel,
         pullBoxNodeId: null,
         pullStatus: riser.pullStatus ?? 'PLANNED',
         fixedCarrierClass: riser.cableClass,
-        containmentAssemblyCode: null,
+        containmentAssemblyCode: riser.containmentAssemblyCode ?? null,
         isMainRun: false,
         frozen: isFrozen,
         riserId: riser.id,
         passThroughFloorIds,
+        riserCarrierKind: riser.carrierKind ?? null,
+        riserSleeveDiameterMm: riser.diameterMm ?? null,
+        riserWidthMm: riser.widthMm ?? null,
+        riserHeightMm: riser.heightMm ?? null,
+        riserMaxFillBps: riser.maxFillBps ?? null,
       });
     }
   }
@@ -1823,6 +1948,8 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
 
   // S1.4 & S2.1: Opening linkage (1:1 for WALL_HRV / WALL_RECUPERATOR / EXTRACTOR_FAN / WC_EXTRACTOR_FAN) & DK_INHOUSE checks
   for (const co of sortedCarrierOpenings) {
+    assertSafeInt(co.diameterMm, `carrierOpening.diameterMm(${co.id})`);
+    assertSafeInt(co.zCenterMm, `carrierOpening.zCenterMm(${co.id})`);
     if (co.executedBy === 'DK_INHOUSE') {
       if (co.diameterMm > 32) {
         pushAlert(
@@ -1917,13 +2044,24 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     const assignedZones = zonesByDriverId.get(drv.id) ?? [];
     if (assignedZones.length === 0) continue;
     let totalStripMw = 0n;
+    let missingZonePower = false;
     for (const zn of assignedZones) {
-      const zoneMw =
-        zn.powerMw !== undefined
-          ? assertSafeInt(zn.powerMw, `zone.powerMw(${zn.id})`)
-          : computeLedStripPowerMw(zn.lengthMm, zn.wattsPerMeterX10 ?? 144);
-      totalStripMw += BigInt(zoneMw);
+      if (zn.powerMw !== undefined) {
+        totalStripMw += BigInt(assertSafeInt(zn.powerMw, `zone.powerMw(${zn.id})`));
+      } else if (zn.wattsPerMeterX10 !== undefined) {
+        totalStripMw += BigInt(computeLedStripPowerMw(zn.lengthMm, zn.wattsPerMeterX10));
+      } else {
+        missingZonePower = true;
+        pushAlert(
+          'LED_STRIP_ZONE_MISSING',
+          'ERROR',
+          true,
+          zn.id,
+          `LED strip zone '${zn.id}' requires explicit powerMw or wattsPerMeterX10`,
+        );
+      }
     }
+    if (missingZonePower) continue;
     const reqHeadroomBps = Math.max(drv.headroomBps ?? 0, rules.headroom_bps);
     if (
       BigInt(drv.ratingW) * 10_000_000n <
@@ -1957,17 +2095,124 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     }
   }
 
+  // Merge multi-tab active BOX_VOLUME_CLAIMs by box_id before S2.5, S11, and S12 (RT-S1-017)
+  interface MergedBoxClaim {
+    readonly box_id: string;
+    readonly primary_claim_id: string;
+    readonly source_claim_ids: readonly string[];
+    readonly floor_id: string;
+    readonly tabs: ReadonlySet<string>;
+    readonly gangs: number;
+    readonly base_shell_mm: 38;
+    readonly modular_insert_mm: 10;
+    readonly mechanisms: BoxVolumeClaim['mechanisms'];
+    readonly devices: BoxVolumeClaim['devices'];
+    readonly conductors: BoxVolumeClaim['conductors'];
+    readonly transit_wago_count: number;
+    readonly embedded_smart_module?: EmbeddedSmartModule | undefined;
+    readonly has_dimmer_mechanism: boolean;
+    readonly entries_required: number;
+    readonly wall_type: 'MASONRY' | 'DRYWALL';
+    readonly z_top_mm: number;
+  }
+
+  const rawBoxClaimsByBoxId = new Map<string, BoxVolumeClaim[]>();
+  for (const bc of boxClaims) {
+    const list = rawBoxClaimsByBoxId.get(bc.box_id);
+    if (list !== undefined) {
+      list.push(bc);
+    } else {
+      rawBoxClaimsByBoxId.set(bc.box_id, [bc]);
+    }
+  }
+
+  const mergedBoxClaims: MergedBoxClaim[] = [];
+  const mergedBoxClaimByBoxId = new Map<string, MergedBoxClaim>();
+
+  for (const [boxId, claimsForBox] of [...rawBoxClaimsByBoxId.entries()].sort((a, b) =>
+    compareLex(a[0], b[0]),
+  )) {
+    const first = claimsForBox[0]!;
+    let maxGangs = first.gangs;
+    const mechanisms: BoxVolumeClaim['mechanisms'][number][] = [];
+    const devices: BoxVolumeClaim['devices'][number][] = [];
+    const conductors: BoxVolumeClaim['conductors'][number][] = [];
+    let transitWagoSum = 0;
+    let entriesRequiredSum = 0;
+    let hasDimmer = false;
+    let wallType: 'MASONRY' | 'DRYWALL' = 'MASONRY';
+    const tabs = new Set<string>();
+    const definedModules: EmbeddedSmartModule[] = [];
+
+    for (const c of claimsForBox) {
+      if (c.gangs > maxGangs) maxGangs = c.gangs;
+      mechanisms.push(...c.mechanisms);
+      devices.push(...c.devices);
+      conductors.push(...c.conductors);
+      transitWagoSum += c.transit_wago_count;
+      entriesRequiredSum += c.entries_required;
+      if (c.has_dimmer_mechanism) hasDimmer = true;
+      if (c.wall_type === 'DRYWALL') wallType = 'DRYWALL';
+      tabs.add(c.tab);
+      if (c.embedded_smart_module !== undefined) {
+        definedModules.push(c.embedded_smart_module);
+      }
+    }
+
+    const distinctModules = new Set<EmbeddedSmartModule>(definedModules);
+    if (
+      distinctModules.size > 1 ||
+      (definedModules.length > 1 && maxGangs < definedModules.length)
+    ) {
+      pushAlert(
+        'BOX_SMART_MODULE_CONFLICT',
+        'ERROR',
+        true,
+        boxId,
+        `Box '${boxId}' receives conflicting embedded smart module claims (${definedModules.join(', ')}) across tabs`,
+      );
+    }
+
+    const merged: MergedBoxClaim = {
+      box_id: boxId,
+      primary_claim_id: first.claim_id,
+      source_claim_ids: claimsForBox.map((c) => c.claim_id),
+      floor_id: first.floor_id,
+      tabs,
+      gangs: maxGangs,
+      base_shell_mm: 38,
+      modular_insert_mm: 10,
+      mechanisms,
+      devices,
+      conductors,
+      transit_wago_count: transitWagoSum,
+      ...(definedModules[0] !== undefined ? { embedded_smart_module: definedModules[0] } : {}),
+      has_dimmer_mechanism: hasDimmer,
+      entries_required: entriesRequiredSum,
+      wall_type: wallType,
+      z_top_mm: first.z_top_mm,
+    };
+    mergedBoxClaims.push(merged);
+    mergedBoxClaimByBoxId.set(boxId, merged);
+  }
+
   // S2.5: Staircase collector box entry capacity check
   for (const sc of sortedStairCollectors) {
+    assertSafeInt(sc.entriesRequired, `stairCollector.entriesRequired(${sc.id})`);
     let insufficient = false;
     if (sc.sidesMm !== undefined) {
+      for (const side of sc.sidesMm) {
+        assertSafeInt(side, `stairCollector.sidesMm(${sc.id})`);
+      }
       const cap = collectorEntriesCapacity(sc.sidesMm, rules.stair_collector_fill_headroom_bps);
       if (sc.entriesRequired > cap) {
         insufficient = true;
       }
     }
     if (sc.collectorAreaMm2 !== undefined) {
+      assertSafeInt(sc.collectorAreaMm2, `stairCollector.collectorAreaMm2(${sc.id})`);
       const entryArea = sc.entryAreaMm2 ?? 400;
+      assertSafeInt(entryArea, `stairCollector.entryAreaMm2(${sc.id})`);
       const reqArea = Number(
         (BigInt(sc.entriesRequired) *
           BigInt(entryArea) *
@@ -1990,8 +2235,8 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     }
   }
 
-  for (const bc of boxClaims) {
-    if (bc.tab === 'STAIRCASE_LIGHTING' && bc.entries_required > 0) {
+  for (const bc of mergedBoxClaims) {
+    if (bc.tabs.has('STAIRCASE_LIGHTING') && bc.entries_required > 0) {
       const sides: readonly [number, number, number, number] = [
         70 * bc.gangs,
         70,
@@ -2011,11 +2256,31 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     }
   }
 
-  // S3: Initial Shortest-Path Routing via Deterministic Dijkstra
+  // S3: Initial Shortest-Path Routing via Deterministic Dijkstra (honoring locked_route_edge_ids for ABANDONED_IN_PLACE)
   const routeByRunId = new Map<string, readonly string[]>();
   const forbiddenByRunId = new Map<string, Set<string>>();
 
   for (const run of cableRunClaims) {
+    if (
+      run.cancellation_status === 'ABANDONED_IN_PLACE' &&
+      run.locked_route_edge_ids !== undefined &&
+      run.locked_route_edge_ids.length > 0
+    ) {
+      const allKnown = run.locked_route_edge_ids.every((eId) => edgeById.has(eId));
+      if (!allKnown) {
+        pushAlert(
+          'ROUTE_NOT_FOUND',
+          'ERROR',
+          true,
+          run.run_id,
+          `Abandoned run '${run.run_id}' references unknown locked_route_edge_ids (${run.locked_route_edge_ids.join(', ')})`,
+        );
+      } else {
+        routeByRunId.set(run.run_id, [...run.locked_route_edge_ids]);
+      }
+      continue;
+    }
+
     const route = routeRunWithWaypoints(adjacency, run);
     if (route === null) {
       pushAlert(
@@ -2033,14 +2298,15 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
   // S5.1: Band I / Band II Segregation in Conduits with Rip-Up & Reroute (up to 3 iterations)
   const getRunsOnEdge = (targetEdgeId: string): CableRunClaim[] => {
     const matching: CableRunClaim[] = [];
+    const eObj = edgeById.get(targetEdgeId);
     for (const run of cableRunClaims) {
       const rRoute = routeByRunId.get(run.run_id);
       if (rRoute === undefined) continue;
-      // Ignore PURGED_UNPULLED runs (ABANDONED_IN_PLACE on PLANNED carrier)
-      const eObj = edgeById.get(targetEdgeId);
+      // Ignore PURGED_UNPULLED runs (ABANDONED_IN_PLACE with PLANNED pull status)
       if (
         run.cancellation_status === 'ABANDONED_IN_PLACE' &&
-        eObj?.pullStatus === 'PLANNED'
+        eObj !== undefined &&
+        resolveAbandonedRunPullStatus(run, eObj) === 'PLANNED'
       ) {
         continue;
       }
@@ -2150,10 +2416,11 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     const route = routeByRunId.get(run.run_id);
     if (route === undefined) continue;
 
-    for (const edgeId of route) {
+    for (const edgeId of new Set(route)) {
       const edge = edgeById.get(edgeId)!;
       if (run.cancellation_status === 'ABANDONED_IN_PLACE') {
-        if (edge.pullStatus === 'PLANNED') {
+        const effPull = resolveAbandonedRunPullStatus(run, edge);
+        if (effPull === 'PLANNED') {
           pushAlert(
             'ABANDONED_CONDUCTOR_PURGED',
             'INFO',
@@ -2167,7 +2434,7 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
             'WARN',
             false,
             `${run.run_id}:${edge.id}`,
-            `Abandoned run '${run.run_id}' on ${edge.pullStatus} carrier '${edge.id}' retained in fill (DEAD_ISOLATE_BOTH_ENDS) and excluded from Cg`,
+            `Abandoned run '${run.run_id}' on ${effPull} carrier '${edge.id}' retained in fill (DEAD_ISOLATE_BOTH_ENDS) and excluded from Cg`,
           );
         }
       }
@@ -2224,16 +2491,138 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
   }
 
   let finalEdgeOutcomes = new Map<string, EdgeSizingOutcome>();
-  let finalExplainCards = new Map<string, ExplainCalculationCard>();
-  let finalCircuitAlerts: SolverAlert[] = [];
+  const finalExplainCards = new Map<string, ExplainCalculationCard>();
+  const finalCircuitAlerts: SolverAlert[] = [];
+  const upsizeHistoryByRunId = new Map<string, ExplainUpsizeHistoryEntry[]>();
   let converged = false;
   let csaIterations = 0;
+
+  const evaluateClaimDcFeedWithExplain = (params: {
+    readonly run: CableRunClaim;
+    readonly rawLenMm: number;
+    readonly vDc: 12 | 24 | 48;
+    readonly totalCurrentMa: number;
+    readonly feedPoints: number;
+    readonly minCsa: CsaX10;
+    readonly declCsa: CsaX10;
+  }): { readonly pickedCsa: CsaX10 | null; readonly card: ExplainCalculationCard } => {
+    const vOutMv = params.vDc * 1000;
+    const feedCurrentMa =
+      params.feedPoints > 1
+        ? divCeilInt(params.totalCurrentMa, params.feedPoints)
+        : params.totalCurrentMa;
+    const computedLEngMm = lEngMm(params.rawLenMm, rules);
+    const rawPicked = pickDcCsa(vOutMv, feedCurrentMa, computedLEngMm);
+    const chosenCsa: CsaX10 | null =
+      rawPicked === null
+        ? null
+        : rawPicked.csa >= params.minCsa
+          ? rawPicked.csa
+          : params.minCsa <= 40
+            ? params.minCsa
+            : rawPicked.csa;
+    const evalCsa: CsaX10 = chosenCsa ?? 40;
+    const dropMv = dropDcMv(evalCsa, feedCurrentMa, computedLEngMm);
+    const hardLimitMv = limitMv(vOutMv, VD_LIMIT_BPS.DC_HARD);
+    const targetLimitMv = limitMv(vOutMv, VD_LIMIT_BPS.DC_TARGET);
+    const vdPass = dropMv <= hardLimitMv;
+    const steps: ExplainStep[] = [
+      {
+        ordinal: 1,
+        key: 'LENGTH_ENG',
+        title_key: 'explain.step.length_eng',
+        formula_tex: 'L_{\\text{eng,DC}}',
+        formula_string: `${String(computedLEngMm)}`,
+        inputs: [
+          {
+            name: 'l_raw_mm',
+            q: { value: params.rawLenMm, unit: 'mm', scale: 1000 },
+            source: 'PLAN',
+            claim_id: params.run.claim_id,
+          },
+        ],
+        table_refs: [],
+        result: { value: computedLEngMm, unit: 'mm', scale: 1000 },
+        verdict: 'INFO',
+      },
+      {
+        ordinal: 2,
+        key: 'DESIGN_CURRENT',
+        title_key: 'explain.step.design_current',
+        formula_tex: 'I_{\\text{feed}} = \\lceil I_{\\text{DC}} / N_{\\text{feed}} \\rceil',
+        formula_string: `ceil(${String(params.totalCurrentMa)}/${String(params.feedPoints)})`,
+        inputs: [
+          {
+            name: 'current_ma',
+            q: { value: params.totalCurrentMa, unit: 'mA', scale: 1000 },
+            source: 'PLAN',
+          },
+          {
+            name: 'feed_points',
+            q: { value: params.feedPoints, unit: 'count', scale: 1 },
+            source: 'PLAN',
+          },
+        ],
+        table_refs: [],
+        result: { value: feedCurrentMa, unit: 'mA', scale: 1000 },
+        verdict: 'INFO',
+      },
+      {
+        ordinal: 3,
+        key: 'VOLTAGE_DROP_DC',
+        title_key: 'explain.step.voltage_drop_dc',
+        formula_tex: '\\Delta V_{\\text{DC}}',
+        formula_string: `${String(dropMv)}<=${String(hardLimitMv)}`,
+        inputs: [
+          {
+            name: 'csa_x10',
+            q: { value: evalCsa, unit: 'csa_x10', scale: 10 },
+            source: 'DERIVED',
+          },
+          {
+            name: 'drop_bps',
+            q: { value: voltageDropBps(dropMv, vOutMv), unit: 'bps', scale: 10000 },
+            source: 'DERIVED',
+          },
+        ],
+        table_refs: [],
+        result: { value: dropMv, unit: 'mV', scale: 1000 },
+        limit: { value: hardLimitMv, unit: 'mV', scale: 1000 },
+        verdict: vdPass ? 'PASS' : 'FAIL',
+        ...(!vdPass ? { alert_key: 'VOLTAGE_DROP_DC_EXCEEDED' } : {}),
+      },
+    ];
+    const allInputs = steps.flatMap((s) => s.inputs);
+    const overall: 'PASS' | 'WARN' | 'FAIL' = !vdPass
+      ? 'FAIL'
+      : dropMv > targetLimitMv
+        ? 'WARN'
+        : 'PASS';
+    const card: ExplainCalculationCard = {
+      schema_version: 1,
+      card_id: computeExplainCardId(solveId, 'LED_STRIP_ZONE', params.run.run_id),
+      project_id: input.projectId,
+      solve_id: solveId,
+      rules_version_id: input.rulesVersionId,
+      module_version: MODULE_VERSION,
+      module_hash: CY_BS7671_MODULE_HASH,
+      subject: {
+        kind: 'LED_STRIP_ZONE',
+        id: params.run.run_id,
+        label: params.run.run_id,
+      },
+      input_snapshot_hash: computeSnapshotPayloadHash(allInputs),
+      steps,
+      overall,
+      declared_csa_x10: params.declCsa,
+      effective_csa_x10: evalCsa,
+    };
+    return { pickedCsa: vdPass ? evalCsa : null, card };
+  };
 
   for (let iter = 1; iter <= 4; iter += 1) {
     csaIterations = iter;
     const iterOutcomes = new Map<string, EdgeSizingOutcome>();
-    const iterExplain = new Map<string, ExplainCalculationCard>();
-    const iterCircuitAlerts: SolverAlert[] = [];
 
     // S6: Pack wires on every carrier edge using current effectiveRunCsa
     for (const edge of internalEdges) {
@@ -2245,7 +2634,8 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
         if (route === undefined || !route.includes(edge.id)) continue;
 
         const isAbandoned = run.cancellation_status === 'ABANDONED_IN_PLACE';
-        const isPurged = isAbandoned && edge.pullStatus === 'PLANNED';
+        const isPurged =
+          isAbandoned && resolveAbandonedRunPullStatus(run, edge) === 'PLANNED';
         if (isPurged) continue; // Excluded from mechanical fill and thermal Cg
 
         const runLiveCsa = effectiveRunCsa.get(run.run_id)!;
@@ -2402,7 +2792,128 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
         const heightMm = ca?.height_mm ?? 60;
         const trayLimit = ca?.max_fill_bps ?? thresholds.trayFillLimitBps;
         const crossSectionE4 = BigInt(widthMm) * BigInt(heightMm) * 10000n;
+        const isDivided = dividerRequiredEdges.has(edge.id);
 
+        if (isDivided) {
+          const halfCrossSectionE4 = crossSectionE4 / 2n;
+          let lvAreaE4 = 0n;
+          let elvAreaE4 = 0n;
+          let lvWireCount = 0;
+          let elvWireCount = 0;
+          const loadedSet = new Set<string>();
+          const wireSlotMap = new Map<number, number>();
+          const slotByRunId = new Map<string, number>();
+
+          for (const w of packCandidates) {
+            if (w.cableClass === 'LV_POWER') {
+              lvAreaE4 += BigInt(w.areaE4Mm2);
+              lvWireCount += 1;
+              wireSlotMap.set(w.wireIndex, 0);
+              slotByRunId.set(w.runId, 0);
+              if (w.inThermalCg) {
+                loadedSet.add(w.dbWayId ?? `RUN:${w.runId}`);
+              }
+            } else {
+              elvAreaE4 += BigInt(w.areaE4Mm2);
+              elvWireCount += 1;
+              wireSlotMap.set(w.wireIndex, 1);
+              slotByRunId.set(w.runId, 1);
+            }
+          }
+
+          const lvFillBps = Number((lvAreaE4 * 10000n) / halfCrossSectionE4);
+          const elvFillBps = Number((elvAreaE4 * 10000n) / halfCrossSectionE4);
+          const fBps = Math.max(lvFillBps, elvFillBps);
+          const overflow = fBps > trayLimit;
+          const totalFillBps = Number(((lvAreaE4 + elvAreaE4) * 10000n) / crossSectionE4);
+          const underutilized =
+            !overflow &&
+            edge.isMainRun &&
+            !edge.frozen &&
+            totalFillBps < thresholds.trayUnderutilizedBps;
+
+          iterOutcomes.set(edge.id, {
+            effectiveDiameterMm: null,
+            effectiveParallelCount: 1,
+            diameterUpsized: false,
+            parallelAdded: false,
+            fillExceeded: false,
+            trayOverflow: overflow,
+            trayUnderutilized: underutilized,
+            emptySpur: false,
+            maxFillBps: fBps,
+            fillLimitBps: trayLimit,
+            slots: [
+              {
+                slotIndex: 0,
+                cableClass: 'LV_POWER',
+                fillBps: lvFillBps,
+                cableFactorSum: 0,
+                loadedCircuitsCount: loadedSet.size,
+                wireCount: lvWireCount,
+              },
+              {
+                slotIndex: 1,
+                cableClass: 'SELV_ELV',
+                fillBps: elvFillBps,
+                cableFactorSum: 0,
+                loadedCircuitsCount: 0,
+                wireCount: elvWireCount,
+              },
+            ],
+            wireSlotMap,
+            slotByRunId,
+            slotLoadedCircuits: [loadedSet.size, 0],
+          });
+        } else {
+          let sumAreaE4 = 0n;
+          const loadedSet = new Set<string>();
+          const wireSlotMap = new Map<number, number>();
+          const slotByRunId = new Map<string, number>();
+          for (const w of packCandidates) {
+            sumAreaE4 += BigInt(w.areaE4Mm2);
+            wireSlotMap.set(w.wireIndex, 0);
+            slotByRunId.set(w.runId, 0);
+            if (w.inThermalCg) {
+              loadedSet.add(w.dbWayId ?? `RUN:${w.runId}`);
+            }
+          }
+          const fBps = Number((sumAreaE4 * 10000n) / crossSectionE4);
+          const overflow = fBps > trayLimit;
+          const underutilized =
+            !overflow &&
+            edge.isMainRun &&
+            !edge.frozen &&
+            fBps < thresholds.trayUnderutilizedBps;
+
+          iterOutcomes.set(edge.id, {
+            effectiveDiameterMm: null,
+            effectiveParallelCount: 1,
+            diameterUpsized: false,
+            parallelAdded: false,
+            fillExceeded: false,
+            trayOverflow: overflow,
+            trayUnderutilized: underutilized,
+            emptySpur: false,
+            maxFillBps: fBps,
+            fillLimitBps: trayLimit,
+            slots: [
+              {
+                slotIndex: 0,
+                cableClass: null,
+                fillBps: fBps,
+                cableFactorSum: 0,
+                loadedCircuitsCount: loadedSet.size,
+                wireCount: packCandidates.length,
+              },
+            ],
+            wireSlotMap,
+            slotByRunId,
+            slotLoadedCircuits: [loadedSet.size],
+          });
+        }
+      } else {
+        // RISER (supports CONDUIT, SLEEVE, and TRAY mechanical fill verification in S6)
         let sumAreaE4 = 0n;
         const loadedSet = new Set<string>();
         const wireSlotMap = new Map<number, number>();
@@ -2415,67 +2926,76 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
             loadedSet.add(w.dbWayId ?? `RUN:${w.runId}`);
           }
         }
-        const fBps = Number((sumAreaE4 * 10000n) / crossSectionE4);
-        const overflow = fBps > trayLimit;
-        const underutilized =
-          !overflow &&
-          edge.isMainRun &&
-          !edge.frozen &&
-          fBps < thresholds.trayUnderutilizedBps;
+
+        const ca =
+          edge.containmentAssemblyCode !== null
+            ? assemblyByCode.get(edge.containmentAssemblyCode)
+            : undefined;
+        const linkedRiserSleeve =
+          edge.riserSleeveDiameterMm ??
+          openingClaims.find(
+            (oc) =>
+              oc.kind === 'RISER_SLEEVE' &&
+              (oc.linked_node_id === edge.fromNodeId || oc.linked_node_id === edge.toNodeId),
+          )?.diameter_mm ??
+          sortedCarrierOpenings.find(
+            (co) =>
+              co.linkedEdgeId === edge.id ||
+              co.nodeId === edge.fromNodeId ||
+              co.nodeId === edge.toNodeId,
+          )?.diameterMm ??
+          null;
+
+        let fBps = 0;
+        let fillLimit = edge.riserMaxFillBps ?? 4500;
+        let fillExceeded = false;
+        let trayOverflow = false;
+
+        if (
+          edge.riserCarrierKind === 'TRAY' ||
+          ca !== undefined ||
+          (edge.riserWidthMm !== null &&
+            edge.riserWidthMm !== undefined &&
+            edge.riserHeightMm !== null &&
+            edge.riserHeightMm !== undefined)
+        ) {
+          const wMm = edge.riserWidthMm ?? ca?.width_mm ?? 200;
+          const hMm = edge.riserHeightMm ?? ca?.height_mm ?? 60;
+          fillLimit = edge.riserMaxFillBps ?? ca?.max_fill_bps ?? thresholds.trayFillLimitBps;
+          const crossE4 = BigInt(wMm) * BigInt(hMm) * 10000n * BigInt(edge.declaredParallelCount);
+          fBps = Number((sumAreaE4 * 10000n) / crossE4);
+          trayOverflow = fBps > fillLimit;
+        } else if (edge.riserCarrierKind === 'CONDUIT' && edge.declaredDiameterMm !== null) {
+          const geom = conduitGeomForDiameter(edge.declaredDiameterMm);
+          const mat = edge.material ?? 'RIGID_PVC';
+          const innerE4 = BigInt(geom.inner_area_e4mm2[mat]) * BigInt(edge.declaredParallelCount);
+          fillLimit = edge.riserMaxFillBps ?? conduitFillLimitBps(edge.lengthMm, 0);
+          fBps = Number((sumAreaE4 * 10000n) / innerE4);
+          fillExceeded = fBps > fillLimit;
+        } else if (linkedRiserSleeve !== null && linkedRiserSleeve > 0) {
+          const innerE4 =
+            BigInt(areaE4Mm2(linkedRiserSleeve * 100)) * BigInt(edge.declaredParallelCount);
+          fillLimit = edge.riserMaxFillBps ?? conduitFillLimitBps(edge.lengthMm, 0);
+          fBps = Number((sumAreaE4 * 10000n) / innerE4);
+          fillExceeded = fBps > fillLimit;
+        }
 
         iterOutcomes.set(edge.id, {
-          effectiveDiameterMm: null,
-          effectiveParallelCount: 1,
+          effectiveDiameterMm: edge.declaredDiameterMm,
+          effectiveParallelCount: edge.declaredParallelCount,
           diameterUpsized: false,
           parallelAdded: false,
-          fillExceeded: false,
-          trayOverflow: overflow,
-          trayUnderutilized: underutilized,
-          emptySpur: false,
-          maxFillBps: fBps,
-          fillLimitBps: trayLimit,
-          slots: [
-            {
-              slotIndex: 0,
-              cableClass: null,
-              fillBps: fBps,
-              cableFactorSum: 0,
-              loadedCircuitsCount: loadedSet.size,
-              wireCount: packCandidates.length,
-            },
-          ],
-          wireSlotMap,
-          slotByRunId,
-          slotLoadedCircuits: [loadedSet.size],
-        });
-      } else {
-        // RISER
-        const loadedSet = new Set<string>();
-        const wireSlotMap = new Map<number, number>();
-        const slotByRunId = new Map<string, number>();
-        for (const w of packCandidates) {
-          wireSlotMap.set(w.wireIndex, 0);
-          slotByRunId.set(w.runId, 0);
-          if (w.inThermalCg) {
-            loadedSet.add(w.dbWayId ?? `RUN:${w.runId}`);
-          }
-        }
-        iterOutcomes.set(edge.id, {
-          effectiveDiameterMm: null,
-          effectiveParallelCount: 1,
-          diameterUpsized: false,
-          parallelAdded: false,
-          fillExceeded: false,
-          trayOverflow: false,
+          fillExceeded,
+          trayOverflow,
           trayUnderutilized: false,
           emptySpur: false,
-          maxFillBps: 0,
-          fillLimitBps: 4500,
+          maxFillBps: fBps,
+          fillLimitBps: fillLimit,
           slots: [
             {
               slotIndex: 0,
               cableClass: edge.fixedCarrierClass,
-              fillBps: 0,
+              fillBps: fBps,
               cableFactorSum: 0,
               loadedCircuitsCount: loadedSet.size,
               wireCount: packCandidates.length,
@@ -2488,7 +3008,7 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
       }
     }
 
-    // S8..S10: Check Cg, Ca, Iz, and Voltage Drop across active runs
+    // S8..S10: Check Cg, Ca, Iz, and Voltage Drop across active runs (monotonic CSA growth)
     let anyCsaChangedThisIter = false;
 
     for (const run of cableRunClaims) {
@@ -2517,7 +3037,6 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
         }
         const cKind: CgCarrierKind = isTrayLike ? 'TRAY_TOUCHING' : 'ENCLOSED';
 
-        // Exact slot lookup for this run's conductors on the carrier
         const runSlotIdx = outcome.slotByRunId.get(run.run_id) ?? 0;
         const slotLoaded = outcome.slots[runSlotIdx]?.loadedCircuitsCount ?? 1;
         const runNLoaded = slotLoaded > 1 ? slotLoaded : 1;
@@ -2569,6 +3088,8 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
           design_current_ma: run.design_current_ma,
           protective_rating_a: run.protective_rating_a,
           declared_csa_x10: declCsa,
+          min_effective_csa_x10: curCsa,
+          upsize_history_seed: upsizeHistoryByRunId.get(run.run_id),
           ref_method: refMethod,
           thermal_zone: thermalZone,
           carrier_kind: worstCarrierKind,
@@ -2579,110 +3100,301 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
           length_config: rules,
         });
 
-        iterExplain.set(run.run_id, evalRes.card);
         const nextCsa = evalRes.effective_csa_x10 >= curCsa ? evalRes.effective_csa_x10 : curCsa;
+        if (evalRes.upsize_history.length > 0) {
+          upsizeHistoryByRunId.set(run.run_id, [...evalRes.upsize_history]);
+        }
         if (nextCsa > curCsa) {
           effectiveRunCsa.set(run.run_id, nextCsa);
           anyCsaChangedThisIter = true;
         }
-
-        for (const al of evalRes.alerts) {
-          if (al === 'CSA_UPSIZED') {
-            iterCircuitAlerts.push({
-              alert_key: 'CSA_UPSIZED',
-              severity: 'INFO',
-              blocking: false,
-              subject_id: run.run_id,
-              detail: `Circuit '${run.run_id}' upsized from ${String(declCsa / 10)} to ${String(nextCsa / 10)} mm2`,
-            });
-          } else if (al === 'CG_OUT_OF_TABLE') {
-            iterCircuitAlerts.push({
-              alert_key: 'CG_OUT_OF_TABLE',
-              severity: 'ERROR',
-              blocking: true,
-              subject_id: run.run_id,
-              detail: `Circuit '${run.run_id}' carrier grouping n=${String(worstNLoaded)} exceeds Cg table limit 20`,
-            });
-          } else if (al === 'CG_DERATING_FAIL') {
-            iterCircuitAlerts.push({
-              alert_key: 'CG_DERATING_FAIL',
-              severity: 'ERROR',
-              blocking: true,
-              subject_id: run.run_id,
-              detail: `Circuit '${run.run_id}' Iz=${String(evalRes.iz_ma)} mA < required ${String(evalRes.required_iz_ma)} mA even at max CSA`,
-            });
-          } else if (al === 'VOLTAGE_DROP_EXCEEDED') {
-            iterCircuitAlerts.push({
-              alert_key: 'VOLTAGE_DROP_EXCEEDED',
-              severity: 'ERROR',
-              blocking: true,
-              subject_id: run.run_id,
-              detail: `Circuit '${run.run_id}' AC voltage drop ${String(evalRes.drop_mv)} mV exceeds limit ${String(evalRes.limit_mv)} mV`,
-            });
-          }
-        }
       } else if (run.dc !== null || run.topology === 'DC_FEED') {
-        const vDc: 12 | 24 | 48 = run.dc?.voltage_dc ?? 24;
         const zoneSpec =
           run.dc !== null
             ? sortedLedZones.find((z) => z.id === run.dc!.strip_zone_id)
             : undefined;
-        const stripLenMm = zoneSpec?.lengthMm ?? 3000;
-        const wPerMX10 = zoneSpec?.wattsPerMeterX10 ?? 144;
-        const feedPts = run.dc?.feed_points ?? zoneSpec?.feedPointsCount ?? 1;
 
+        if (zoneSpec !== undefined && zoneSpec.wattsPerMeterX10 !== undefined) {
+          const feedPts = run.dc?.feed_points ?? zoneSpec.feedPointsCount;
+          const dcEval = evaluateDcLedZoneWithExplain({
+            project_id: input.projectId,
+            solve_id: solveId,
+            rules_version_id: input.rulesVersionId,
+            subject_id: run.run_id,
+            subject_label: run.run_id,
+            strip_length_mm: zoneSpec.lengthMm,
+            watts_per_meter_x10: zoneSpec.wattsPerMeterX10,
+            voltage_dc: run.dc?.voltage_dc ?? zoneSpec.voltageDc,
+            feed_points: feedPts,
+            l_raw_mm: rawLenMm,
+            headroom_bps: rules.headroom_bps,
+            length_config: rules,
+          });
+          if (dcEval.picked_csa !== null && dcEval.picked_csa.csa > curCsa) {
+            effectiveRunCsa.set(run.run_id, dcEval.picked_csa.csa);
+            anyCsaChangedThisIter = true;
+          }
+        } else if (zoneSpec !== undefined && zoneSpec.powerMw !== undefined) {
+          const vDc = run.dc?.voltage_dc ?? zoneSpec.voltageDc;
+          const feedPts = run.dc?.feed_points ?? zoneSpec.feedPointsCount;
+          const totalMa = computeLedStripCurrentMa(zoneSpec.powerMw, vDc * 1000);
+          const dcClaimEval = evaluateClaimDcFeedWithExplain({
+            run,
+            rawLenMm,
+            vDc,
+            totalCurrentMa: totalMa,
+            feedPoints: feedPts,
+            minCsa: curCsa,
+            declCsa,
+          });
+          if (dcClaimEval.pickedCsa !== null && dcClaimEval.pickedCsa > curCsa) {
+            effectiveRunCsa.set(run.run_id, dcClaimEval.pickedCsa);
+            anyCsaChangedThisIter = true;
+          }
+        } else if (run.dc !== null && run.dc.current_ma > 0) {
+          const dcClaimEval = evaluateClaimDcFeedWithExplain({
+            run,
+            rawLenMm,
+            vDc: run.dc.voltage_dc,
+            totalCurrentMa: run.dc.current_ma,
+            feedPoints: run.dc.feed_points,
+            minCsa: curCsa,
+            declCsa,
+          });
+          if (dcClaimEval.pickedCsa !== null && dcClaimEval.pickedCsa > curCsa) {
+            effectiveRunCsa.set(run.run_id, dcClaimEval.pickedCsa);
+            anyCsaChangedThisIter = true;
+          }
+        }
+      }
+    }
+
+    finalEdgeOutcomes = iterOutcomes;
+
+    if (!anyCsaChangedThisIter) {
+      converged = true;
+      break;
+    }
+  }
+
+  // Re-evaluate final ExplainCalculationCard & circuit alerts strictly on converged effectiveRunCsa and final slot nLoaded (RT-S1-017, RT-S1-031b)
+  for (const run of cableRunClaims) {
+    if (run.cancellation_status !== 'ACTIVE') continue;
+    const route = routeByRunId.get(run.run_id);
+    if (route === undefined) continue;
+
+    let carrierLenMm = 0;
+    let touchCeilingBlue = run.layer_hint === 'CEILING_BLUE';
+    let allTrayOrTrunking = route.length > 0;
+    let worstCarrierKind: CgCarrierKind = 'ENCLOSED';
+    let worstNLoaded = 1;
+    let minCgBps: Bps10k | null = 10000;
+
+    for (const edgeId of route) {
+      const edge = edgeById.get(edgeId)!;
+      const outcome = finalEdgeOutcomes.get(edgeId)!;
+      carrierLenMm += edge.lengthMm;
+
+      if (edge.layer === 'CEILING_BLUE') {
+        touchCeilingBlue = true;
+      }
+      const isTrayLike = edge.kind === 'TRAY' || edge.kind === 'TRUNKING';
+      if (!isTrayLike) {
+        allTrayOrTrunking = false;
+      }
+      const cKind: CgCarrierKind = isTrayLike ? 'TRAY_TOUCHING' : 'ENCLOSED';
+
+      const runSlotIdx = outcome.slotByRunId.get(run.run_id) ?? 0;
+      const slotLoaded = outcome.slots[runSlotIdx]?.loadedCircuitsCount ?? 1;
+      const runNLoaded = slotLoaded > 1 ? slotLoaded : 1;
+      if (cKind === 'ENCLOSED' && runNLoaded > 20) {
+        minCgBps = null;
+        worstCarrierKind = 'ENCLOSED';
+        worstNLoaded = runNLoaded;
+      } else if (minCgBps !== null) {
+        const candCg = cgFor(cKind, runNLoaded);
+        if (candCg === null) {
+          minCgBps = null;
+          worstCarrierKind = cKind;
+          worstNLoaded = runNLoaded;
+        } else if (candCg < minCgBps || (candCg === minCgBps && runNLoaded > worstNLoaded)) {
+          minCgBps = candCg;
+          worstCarrierKind = cKind;
+          worstNLoaded = runNLoaded;
+        }
+      }
+    }
+
+    const rawLenMm =
+      carrierLenMm +
+      tailLengthForEndMm(run.end_kinds.from, rules) +
+      tailLengthForEndMm(run.end_kinds.to, rules) +
+      run.external_tail_mm;
+
+    const convergedCsa = effectiveRunCsa.get(run.run_id)!;
+    const declCsa = declaredRunCsa.get(run.run_id)!;
+
+    if (
+      run.cable_class === 'LV_POWER' &&
+      (run.topology === 'RADIAL' || run.topology === 'RING_FINAL')
+    ) {
+      const thermalZone: CyprusThermalZone = touchCeilingBlue ? 'CEILING_BLUE' : 'FLOOR_RED';
+      const refMethod: RefMethod = run.ref_method_hint ?? (allTrayOrTrunking ? 'E' : 'B');
+      const acLoadKind: 'LIGHTING' | 'POWER' =
+        run.load_kind === 'LIGHTING' ? 'LIGHTING' : 'POWER';
+
+      const evalRes = evaluateAcCircuitWithExplain({
+        project_id: input.projectId,
+        solve_id: solveId,
+        rules_version_id: input.rulesVersionId,
+        subject_id: run.run_id,
+        subject_label: run.run_id,
+        claim_id: run.claim_id,
+        l_raw_mm: rawLenMm,
+        design_current_ma: run.design_current_ma,
+        protective_rating_a: run.protective_rating_a,
+        declared_csa_x10: declCsa,
+        min_effective_csa_x10: convergedCsa,
+        upsize_history_seed: upsizeHistoryByRunId.get(run.run_id),
+        ref_method: refMethod,
+        thermal_zone: thermalZone,
+        carrier_kind: worstCarrierKind,
+        loaded_circuits_in_carrier: worstNLoaded,
+        load_kind: acLoadKind,
+        topology: run.topology,
+        auto_upsize: false,
+        length_config: rules,
+      });
+
+      finalExplainCards.set(run.run_id, evalRes.card);
+
+      if (convergedCsa > declCsa) {
+        finalCircuitAlerts.push({
+          alert_key: 'CSA_UPSIZED',
+          severity: 'INFO',
+          blocking: false,
+          subject_id: run.run_id,
+          detail: `Circuit '${run.run_id}' upsized from ${String(declCsa / 10)} to ${String(convergedCsa / 10)} mm2`,
+        });
+      }
+      for (const al of evalRes.alerts) {
+        if (al === 'CG_OUT_OF_TABLE') {
+          finalCircuitAlerts.push({
+            alert_key: 'CG_OUT_OF_TABLE',
+            severity: 'ERROR',
+            blocking: true,
+            subject_id: run.run_id,
+            detail: `Circuit '${run.run_id}' carrier grouping n=${String(worstNLoaded)} exceeds Cg table limit 20`,
+          });
+        } else if (al === 'CG_DERATING_FAIL') {
+          finalCircuitAlerts.push({
+            alert_key: 'CG_DERATING_FAIL',
+            severity: 'ERROR',
+            blocking: true,
+            subject_id: run.run_id,
+            detail: `Circuit '${run.run_id}' Iz=${String(evalRes.iz_ma)} mA < required ${String(evalRes.required_iz_ma)} mA even at max CSA`,
+          });
+        } else if (al === 'VOLTAGE_DROP_EXCEEDED') {
+          finalCircuitAlerts.push({
+            alert_key: 'VOLTAGE_DROP_EXCEEDED',
+            severity: 'ERROR',
+            blocking: true,
+            subject_id: run.run_id,
+            detail: `Circuit '${run.run_id}' AC voltage drop ${String(evalRes.drop_mv)} mV exceeds limit ${String(evalRes.limit_mv)} mV`,
+          });
+        }
+      }
+    } else if (run.dc !== null || run.topology === 'DC_FEED') {
+      const zoneSpec =
+        run.dc !== null
+          ? sortedLedZones.find((z) => z.id === run.dc!.strip_zone_id)
+          : undefined;
+
+      if (zoneSpec !== undefined && zoneSpec.wattsPerMeterX10 !== undefined) {
+        const feedPts = run.dc?.feed_points ?? zoneSpec.feedPointsCount;
         const dcEval = evaluateDcLedZoneWithExplain({
           project_id: input.projectId,
           solve_id: solveId,
           rules_version_id: input.rulesVersionId,
           subject_id: run.run_id,
           subject_label: run.run_id,
-          strip_length_mm: stripLenMm,
-          watts_per_meter_x10: wPerMX10,
-          voltage_dc: vDc,
+          strip_length_mm: zoneSpec.lengthMm,
+          watts_per_meter_x10: zoneSpec.wattsPerMeterX10,
+          voltage_dc: run.dc?.voltage_dc ?? zoneSpec.voltageDc,
           feed_points: feedPts,
           l_raw_mm: rawLenMm,
           headroom_bps: rules.headroom_bps,
           length_config: rules,
         });
-
-        iterExplain.set(run.run_id, dcEval.card);
-
-        if (dcEval.picked_csa !== null) {
-          const pickedCsa = dcEval.picked_csa.csa;
-          const nextCsa = pickedCsa >= curCsa ? pickedCsa : curCsa;
-          if (nextCsa > curCsa) {
-            effectiveRunCsa.set(run.run_id, nextCsa);
-            anyCsaChangedThisIter = true;
-          }
-          if (nextCsa > declCsa) {
-            iterCircuitAlerts.push({
-              alert_key: 'CSA_UPSIZED',
-              severity: 'INFO',
-              blocking: false,
-              subject_id: run.run_id,
-              detail: `DC LED run '${run.run_id}' upsized to CSA_x10=${String(nextCsa)}`,
-            });
-          }
-        } else {
-          iterCircuitAlerts.push({
+        const cardWithCsa: ExplainCalculationCard = {
+          ...dcEval.card,
+          declared_csa_x10: declCsa,
+          effective_csa_x10: convergedCsa,
+        };
+        finalExplainCards.set(run.run_id, cardWithCsa);
+        if (dcEval.picked_csa === null) {
+          finalCircuitAlerts.push({
             alert_key: 'VOLTAGE_DROP_DC_EXCEEDED',
             severity: 'ERROR',
             blocking: true,
             subject_id: run.run_id,
             detail: `DC LED run '${run.run_id}' exceeds 400 bps hard DC voltage drop limit at 4.0 mm2`,
           });
+        } else if (convergedCsa > declCsa) {
+          finalCircuitAlerts.push({
+            alert_key: 'CSA_UPSIZED',
+            severity: 'INFO',
+            blocking: false,
+            subject_id: run.run_id,
+            detail: `DC LED run '${run.run_id}' upsized to CSA_x10=${String(convergedCsa)}`,
+          });
         }
+      } else if (
+        (zoneSpec !== undefined && zoneSpec.powerMw !== undefined) ||
+        (run.dc !== null && run.dc.current_ma > 0)
+      ) {
+        const vDc = run.dc?.voltage_dc ?? zoneSpec!.voltageDc;
+        const feedPts = run.dc?.feed_points ?? zoneSpec!.feedPointsCount;
+        const totalMa =
+          zoneSpec?.powerMw !== undefined
+            ? computeLedStripCurrentMa(zoneSpec.powerMw, vDc * 1000)
+            : run.dc!.current_ma;
+        const dcClaimEval = evaluateClaimDcFeedWithExplain({
+          run,
+          rawLenMm,
+          vDc,
+          totalCurrentMa: totalMa,
+          feedPoints: feedPts,
+          minCsa: convergedCsa,
+          declCsa,
+        });
+        finalExplainCards.set(run.run_id, dcClaimEval.card);
+        if (dcClaimEval.pickedCsa === null) {
+          finalCircuitAlerts.push({
+            alert_key: 'VOLTAGE_DROP_DC_EXCEEDED',
+            severity: 'ERROR',
+            blocking: true,
+            subject_id: run.run_id,
+            detail: `DC LED run '${run.run_id}' exceeds 400 bps hard DC voltage drop limit at 4.0 mm2`,
+          });
+        } else if (convergedCsa > declCsa) {
+          finalCircuitAlerts.push({
+            alert_key: 'CSA_UPSIZED',
+            severity: 'INFO',
+            blocking: false,
+            subject_id: run.run_id,
+            detail: `DC LED run '${run.run_id}' upsized to CSA_x10=${String(convergedCsa)}`,
+          });
+        }
+      } else {
+        finalCircuitAlerts.push({
+          alert_key: 'LED_STRIP_ZONE_MISSING',
+          severity: 'ERROR',
+          blocking: true,
+          subject_id: run.run_id,
+          detail: `DC LED run '${run.run_id}' lacks matching LedStripZoneSpec and positive dc.current_ma`,
+        });
       }
-    }
-
-    finalEdgeOutcomes = iterOutcomes;
-    finalExplainCards = iterExplain;
-    finalCircuitAlerts = iterCircuitAlerts;
-
-    if (!anyCsaChangedThisIter) {
-      converged = true;
-      break;
     }
   }
 
@@ -2800,7 +3512,8 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
       if (route === undefined || !route.includes(edge.id)) continue;
 
       const isAbandoned = run.cancellation_status === 'ABANDONED_IN_PLACE';
-      const isPurged = isAbandoned && edge.pullStatus === 'PLANNED';
+      const isPurged =
+        isAbandoned && resolveAbandonedRunPullStatus(run, edge) === 'PLANNED';
       const disposition: ConductorDisposition = !isAbandoned
         ? 'ACTIVE_CONDUCTOR'
         : isPurged
@@ -2882,6 +3595,30 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     };
   });
 
+  // Resolve DbCircuitClaim donor chains (DB_WAY + NODE_DONOR) before S12 and S14 (RT-S1-018)
+  const knownBoardWayIds = new Set<string>();
+  for (const b of sortedBoards) {
+    for (const w of b.ways) {
+      knownBoardWayIds.add(w.id);
+    }
+  }
+
+  const dbClaimsByNodeId = new Map<string, DbCircuitClaim[]>();
+  const registerDbClaimNode = (nodeId: string | null | undefined, claim: DbCircuitClaim): void => {
+    if (nodeId === undefined || nodeId === null || nodeId.length === 0) return;
+    const list = dbClaimsByNodeId.get(nodeId);
+    if (list !== undefined) {
+      if (!list.includes(claim)) list.push(claim);
+    } else {
+      dbClaimsByNodeId.set(nodeId, [claim]);
+    }
+  };
+  for (const dc of dbCircuitClaims) {
+    registerDbClaimNode(dc.owner_entity_id, dc);
+    registerDbClaimNode(dc.load_id, dc);
+    registerDbClaimNode(dc.local_isolator?.appliance_node_id, dc);
+  }
+
   // S12: RCBO Anti-Borrowed Neutral Verification (01 §11.5 S12)
   const boardAnchorNodeIds = new Set<string>(sortedBoards.map((b) => b.nodeId ?? b.id));
   const waysByNodeId = new Map<string, Set<string>>();
@@ -2908,7 +3645,6 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
         }
       }
     }
-    // Single cable run carrying conductors from > 1 distinct RCBO way (e.g. borrowed neutral / shutter donor mismatch)
     if (runWayIds.size > 1) {
       pushAlert(
         'RCBO_NEUTRAL_CONFLICT',
@@ -2920,16 +3656,93 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     }
   }
 
+  const resolveDonorWayForClaim = (
+    claim: DbCircuitClaim,
+    visitedClaimIds: Set<string>,
+    visitedNodeIds: Set<string>,
+  ): string | null => {
+    if (visitedClaimIds.has(claim.claim_id)) {
+      return null; // Cycle detected
+    }
+    visitedClaimIds.add(claim.claim_id);
+
+    if (claim.donor_kind === 'DB_WAY') {
+      return claim.db_way_id;
+    }
+
+    // NODE_DONOR
+    if (claim.db_way_id !== null) {
+      return claim.db_way_id;
+    }
+    const donorNode = claim.donor_node_id;
+    if (donorNode === null || visitedNodeIds.has(donorNode)) {
+      return null;
+    }
+    visitedNodeIds.add(donorNode);
+
+    const upstreamClaims = dbClaimsByNodeId.get(donorNode) ?? [];
+    const resolvedCandidates = new Set<string>();
+    for (const up of upstreamClaims) {
+      if (up.claim_id === claim.claim_id) continue;
+      const upWay = resolveDonorWayForClaim(
+        up,
+        new Set(visitedClaimIds),
+        new Set(visitedNodeIds),
+      );
+      if (upWay !== null) {
+        resolvedCandidates.add(upWay);
+      }
+    }
+    if (resolvedCandidates.size === 1) {
+      return [...resolvedCandidates][0]!;
+    }
+    if (resolvedCandidates.size > 1) {
+      return null;
+    }
+
+    const routedWaysAtDonor = waysByNodeId.get(donorNode);
+    if (routedWaysAtDonor !== undefined && routedWaysAtDonor.size === 1) {
+      return [...routedWaysAtDonor][0]!;
+    }
+    return null;
+  };
+
+  const resolvedWayByDbClaimId = new Map<string, string>();
+  for (const dc of dbCircuitClaims) {
+    const resolvedWayId = resolveDonorWayForClaim(dc, new Set(), new Set());
+    if (resolvedWayId === null || !knownBoardWayIds.has(resolvedWayId)) {
+      pushAlert(
+        'DB_DONOR_WAY_UNRESOLVED',
+        'ERROR',
+        true,
+        dc.claim_id,
+        `DbCircuitClaim '${dc.claim_id}' (${dc.donor_kind}) could not resolve to an existing distribution board way`,
+      );
+      continue;
+    }
+    resolvedWayByDbClaimId.set(dc.claim_id, resolvedWayId);
+    if (nodeById.has(dc.owner_entity_id) || mergedBoxClaimByBoxId.has(dc.owner_entity_id)) {
+      recordWayAtNode(dc.owner_entity_id, resolvedWayId);
+    }
+    if (nodeById.has(dc.load_id) || mergedBoxClaimByBoxId.has(dc.load_id)) {
+      recordWayAtNode(dc.load_id, resolvedWayId);
+    }
+    if (dc.local_isolator !== null) {
+      recordWayAtNode(dc.local_isolator.appliance_node_id, resolvedWayId);
+    }
+  }
+
   // S12.4: BLINDS_SHUTTERS owner entity donor mismatch across DbCircuitClaims
   const shutterWaysByOwner = new Map<string, Set<string>>();
   for (const dc of dbCircuitClaims) {
-    if (dc.tab === 'BLINDS_SHUTTERS' && dc.db_way_id !== null) {
+    const resolvedWay = resolvedWayByDbClaimId.get(dc.claim_id) ?? dc.db_way_id;
+    if (dc.tab === 'BLINDS_SHUTTERS' && resolvedWay !== null) {
       let s = shutterWaysByOwner.get(dc.owner_entity_id);
       if (s === undefined) {
         s = new Set<string>();
         shutterWaysByOwner.set(dc.owner_entity_id, s);
       }
-      s.add(dc.db_way_id);
+      s.add(resolvedWay);
     }
   }
   for (const [ownerId, waySet] of [...shutterWaysByOwner.entries()].sort((a, b) =>
@@ -2946,17 +3759,12 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     }
   }
 
-  const boxClaimByBoxId = new Map<string, BoxVolumeClaim>();
-  for (const bc of boxClaims) {
-    boxClaimByBoxId.set(bc.box_id, bc);
-  }
-
   for (const [nodeId, waySet] of [...waysByNodeId.entries()].sort((a, b) =>
     compareLex(a[0], b[0]),
   )) {
     if (waySet.size <= 1) continue;
     const pNode = nodeById.get(nodeId);
-    const bClaim = boxClaimByBoxId.get(nodeId);
+    const bClaim = mergedBoxClaimByBoxId.get(nodeId);
     const hasSharedNeutralDevice =
       pNode?.hasSharedNeutralDevice === true ||
       pNode?.kind === 'LED_DRIVER_UNIT' ||
@@ -2982,12 +3790,70 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     }
   }
 
-  // S11: Box Volumes & EXT_RING_10MM (38+10 -> 48 / 58 / 68 mm)
+  // Index incident routed mechanical-fill wires per vertex for S11 post-CSA_UPSIZE box volume calculation
+  const incidentWiresByVertex = new Map<string, ComputedWireItem[]>();
+  const pushIncidentWire = (vId: string, w: ComputedWireItem): void => {
+    const list = incidentWiresByVertex.get(vId);
+    if (list !== undefined) {
+      list.push(w);
+    } else {
+      incidentWiresByVertex.set(vId, [w]);
+    }
+  };
+  for (const w of computedWires) {
+    if (!w.inMechanicalFill) continue;
+    const e = edgeById.get(w.edgeId);
+    if (e === undefined) continue;
+    pushIncidentWire(e.fromNodeId, w);
+    pushIncidentWire(e.toNodeId, w);
+  }
+
+  // S11: Box Volumes & EXT_RING_10MM (38+10 -> 48 / 58 / 68 mm) on merged box claims with effectiveCsaX10
   const solvedBoxes: SolvedBoxSummary[] = [];
   const ringSourceClaimIds: string[] = [];
   let totalRingsAdded = 0;
 
-  for (const bc of boxClaims) {
+  for (const bc of mergedBoxClaims) {
+    const incidentWires = incidentWiresByVertex.get(bc.box_id) ?? [];
+    const conductorCountByCsa = new Map<CsaX10, number>();
+
+    if (bc.conductors.length === 0 && incidentWires.length > 0) {
+      for (const w of incidentWires) {
+        conductorCountByCsa.set(
+          w.effectiveCsaX10,
+          (conductorCountByCsa.get(w.effectiveCsaX10) ?? 0) + 1,
+        );
+      }
+    } else {
+      for (const c of bc.conductors) {
+        conductorCountByCsa.set(
+          c.csa_x10,
+          (conductorCountByCsa.get(c.csa_x10) ?? 0) + c.count,
+        );
+      }
+      for (const w of incidentWires) {
+        if (w.effectiveCsaX10 > w.declaredCsaX10) {
+          const prevDeclCount = conductorCountByCsa.get(w.declaredCsaX10) ?? 0;
+          if (prevDeclCount > 0) {
+            if (prevDeclCount === 1) {
+              conductorCountByCsa.delete(w.declaredCsaX10);
+            } else {
+              conductorCountByCsa.set(w.declaredCsaX10, prevDeclCount - 1);
+            }
+            conductorCountByCsa.set(
+              w.effectiveCsaX10,
+              (conductorCountByCsa.get(w.effectiveCsaX10) ?? 0) + 1,
+            );
+          }
+        }
+      }
+    }
+
+    const effectiveBoxConductors = [...conductorCountByCsa.entries()]
+      .filter(([, cnt]) => cnt > 0)
+      .sort((a, b) => a[0] - b[0])
+      .map(([csa_x10, count]) => ({ csa_x10, count }));
+
     const res = computeBoxVolumeAndRings({
       box_id: bc.box_id,
       gangs: bc.gangs,
@@ -2995,7 +3861,7 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
       modular_insert_mm: bc.modular_insert_mm,
       mechanisms: bc.mechanisms,
       devices: bc.devices,
-      conductors: bc.conductors,
+      conductors: effectiveBoxConductors,
       transit_wago_count: bc.transit_wago_count,
       ...(bc.embedded_smart_module !== undefined
         ? { embedded_smart_module: bc.embedded_smart_module }
@@ -3016,7 +3882,7 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
       );
     } else if (res.rings !== null && res.rings > 0) {
       totalRingsAdded += res.rings;
-      ringSourceClaimIds.push(bc.claim_id);
+      ringSourceClaimIds.push(...bc.source_claim_ids);
       pushAlert(
         'BOX_RING_ADDED',
         'INFO',
@@ -3027,10 +3893,13 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     }
 
     const isolatedWays = [...(waysByNodeId.get(bc.box_id) ?? [])].sort(compareLex);
+    const pNode = nodeById.get(bc.box_id);
     solvedBoxes.push({
       boxId: bc.box_id,
-      claimId: bc.claim_id,
+      claimId: bc.primary_claim_id,
       floorId: bc.floor_id,
+      roomId: pNode?.roomId ?? null,
+      zTopMm: bc.z_top_mm,
       gangs: bc.gangs,
       ringsAdded: res.rings,
       effectiveDepthMm: res.effective_depth_mm,
@@ -3071,6 +3940,14 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
         dc.local_isolator.appliance_node_id,
         `WC fan '${dc.local_isolator.appliance_node_id}' uses WC_FAN_PERM_LIVE_GANG exemption without permanent-live switch gang`,
       );
+    } else if (isoRes.action === 'ENGINEER_REQUIRED') {
+      pushAlert(
+        'DEDICATED_ISOLATOR_ENGINEER_REQUIRED',
+        'ERROR',
+        true,
+        dc.local_isolator.appliance_node_id,
+        `Appliance '${dc.local_isolator.appliance_node_id}' (${String(dc.watts)} W / ${String(dc.local_isolator.ib_ma)} mA) exceeds 45A; dedicated engineer isolator design required`,
+      );
     }
 
     solvedIsolators.push({
@@ -3086,12 +3963,13 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
   // S14: Distribution Boards, Phase Balancing & ENCLOSURE_DIN_CLAIM
   const claimsByWayId = new Map<string, DbCircuitClaim[]>();
   for (const dc of dbCircuitClaims) {
-    if (dc.db_way_id !== null) {
-      const list = claimsByWayId.get(dc.db_way_id);
+    const resolvedWayId = resolvedWayByDbClaimId.get(dc.claim_id);
+    if (resolvedWayId !== undefined) {
+      const list = claimsByWayId.get(resolvedWayId);
       if (list !== undefined) {
         list.push(dc);
       } else {
-        claimsByWayId.set(dc.db_way_id, [dc]);
+        claimsByWayId.set(resolvedWayId, [dc]);
       }
     }
   }
@@ -3174,7 +4052,7 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     }
 
     const usedWays = board.ways.length;
-    const spareWays = divCeilInt(usedWays * SPARE_WAYS_BPS, 10000);
+    const spareWays = divCeilInt(usedWays * thresholds.enclosureSpareBps, 10000);
 
     if (board.nicheConfirmed !== true) {
       pushAlert(
@@ -3310,6 +4188,55 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     }
   }
 
+  const segmentNodesByBusKind = new Map<'DALI' | 'KNX', Map<string, ReadonlySet<string>>>();
+  for (const [, sClaims] of busClaimsByKey.entries()) {
+    const bKind = sClaims[0]!.bus_kind;
+    const sKey = sClaims[0]!.segment_key;
+    let bySeg = segmentNodesByBusKind.get(bKind);
+    if (bySeg === undefined) {
+      bySeg = new Map();
+      segmentNodesByBusKind.set(bKind, bySeg);
+    }
+    bySeg.set(sKey, new Set(sClaims.map((c) => c.node_id)));
+  }
+
+  const computeBusRunEngLengthMm = (r: CableRunClaim, route: readonly string[]): number => {
+    let carrierLen = 0;
+    for (const eId of route) {
+      carrierLen += edgeById.get(eId)!.lengthMm;
+    }
+    const rawMm =
+      carrierLen +
+      tailLengthForEndMm(r.end_kinds.from, rules) +
+      tailLengthForEndMm(r.end_kinds.to, rules) +
+      r.external_tail_mm;
+    return lEngMm(rawMm, rules);
+  };
+
+  const expandBusRunSubEdges = (
+    r: CableRunClaim,
+    route: readonly string[],
+  ): ReadonlyArray<{ readonly id: string; readonly fromId: string; readonly toId: string; readonly engLengthMm: number }> => {
+    const totalEngMm = computeBusRunEngLengthMm(r, route);
+    if (r.via_node_ids.length === 0) {
+      return [{ id: r.run_id, fromId: r.from_node_id, toId: r.to_node_id, engLengthMm: totalEngMm }];
+    }
+    const waypoints = [r.from_node_id, ...r.via_node_ids, r.to_node_id];
+    const legCount = waypoints.length - 1;
+    const baseLegMm = divFloorInt(totalEngMm, legCount);
+    const remMm = totalEngMm - baseLegMm * legCount;
+    const legs: Array<{ readonly id: string; readonly fromId: string; readonly toId: string; readonly engLengthMm: number }> = [];
+    for (let i = 0; i < legCount; i += 1) {
+      legs.push({
+        id: `${r.run_id}__LEG_${String(i)}`,
+        fromId: waypoints[i]!,
+        toId: waypoints[i + 1]!,
+        engLengthMm: baseLegMm + (i < remMm ? 1 : 0),
+      });
+    }
+    return legs;
+  };
+
   const solvedBusSegments: SolvedBusSegmentSummary[] = [];
   for (const [segCompositeKey, segClaims] of [...busClaimsByKey.entries()].sort((a, b) =>
     compareLex(a[0], b[0]),
@@ -3317,33 +4244,97 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     const busKind = segClaims[0]!.bus_kind;
     const segmentKey = segClaims[0]!.segment_key;
     const segNodeIds = new Set<string>(segClaims.map((c) => c.node_id));
+    const siblingMap = segmentNodesByBusKind.get(busKind)!;
+    const exclusiveOtherNodes = new Set<string>();
+    for (const [otherKey, otherSet] of siblingMap.entries()) {
+      if (otherKey === segmentKey) continue;
+      for (const nId of otherSet) {
+        if (!segNodeIds.has(nId)) {
+          exclusiveOtherNodes.add(nId);
+        }
+      }
+    }
 
-    // Find active bus cable runs connecting nodes in this segment
     const expectedCategory: ConduitCategory = busKind === 'DALI' ? 'DALI_BUS' : 'SELV_KNX';
-    const matchingBusRuns = cableRunClaims.filter(
+    const candidateRuns = cableRunClaims.filter(
       (r) =>
         r.cancellation_status === 'ACTIVE' &&
         r.category === expectedCategory &&
-        routeByRunId.has(r.run_id) &&
-        (segNodeIds.has(r.from_node_id) || segNodeIds.has(r.to_node_id)),
+        routeByRunId.has(r.run_id),
     );
+
+    const matchingBusRuns: CableRunClaim[] = [];
+    const explicitlyTagged = candidateRuns.filter((r) => r.bus_segment_key === segmentKey);
+    const untaggedPool = candidateRuns.filter(
+      (r) =>
+        (r.bus_segment_key === undefined || r.bus_segment_key === null) &&
+        !exclusiveOtherNodes.has(r.from_node_id) &&
+        !exclusiveOtherNodes.has(r.to_node_id) &&
+        r.via_node_ids.every((v) => !exclusiveOtherNodes.has(v)),
+    );
+
+    const matchedIds = new Set<string>();
+    const reachableVertices = new Set<string>(segNodeIds);
+    for (const r of explicitlyTagged) {
+      matchingBusRuns.push(r);
+      matchedIds.add(r.run_id);
+      reachableVertices.add(r.from_node_id);
+      reachableVertices.add(r.to_node_id);
+      for (const v of r.via_node_ids) reachableVertices.add(v);
+    }
+
+    // BFS reachability across untagged junction-to-junction bus runs (when bus_segment_key was omitted)
+    // without crossing shared multi-segment PSU anchors unless single-segment or direct member-to-member
+    const sharedSiblingAnchors = new Set<string>();
+    if (siblingMap.size > 1) {
+      for (const [otherKey, otherSet] of siblingMap.entries()) {
+        if (otherKey === segmentKey) continue;
+        for (const nId of otherSet) {
+          if (segNodeIds.has(nId)) sharedSiblingAnchors.add(nId);
+        }
+      }
+    }
+
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const r of untaggedPool) {
+        if (matchedIds.has(r.run_id)) continue;
+        const nodes = [r.from_node_id, ...r.via_node_ids, r.to_node_id];
+        const touchesNonSharedReachable = nodes.some(
+          (n) => reachableVertices.has(n) && !sharedSiblingAnchors.has(n),
+        );
+        const bothInSeg = segNodeIds.has(r.from_node_id) && segNodeIds.has(r.to_node_id);
+        const singleSegmentTouch =
+          siblingMap.size === 1 && nodes.some((n) => reachableVertices.has(n));
+        if (bothInSeg || touchesNonSharedReachable || singleSegmentTouch) {
+          matchingBusRuns.push(r);
+          matchedIds.add(r.run_id);
+          for (const n of nodes) reachableVertices.add(n);
+          grew = true;
+        }
+      }
+    }
 
     const allVerticesSet = new Set<string>(segNodeIds);
     for (const r of matchingBusRuns) {
       allVerticesSet.add(r.from_node_id);
       allVerticesSet.add(r.to_node_id);
+      for (const v of r.via_node_ids) allVerticesSet.add(v);
     }
     const sortedSegVertices = [...allVerticesSet].sort(compareLex);
 
     if (busKind === 'DALI') {
-      const verticesInput: DaliSegmentVertex[] = sortedSegVertices.map((id) => ({ id }));
-      const edgesInput: DaliSegmentEdge[] = matchingBusRuns.map((r) => {
+      const verticesInput: DaliSegmentVertex[] = sortedSegVertices.map((id) => {
+        const rm = nodeById.get(id)?.roomId;
+        return rm !== undefined && rm !== null ? { id, room_id: rm } : { id };
+      });
+      const edgesInput: DaliSegmentEdge[] = [];
+      for (const r of matchingBusRuns) {
         const route = routeByRunId.get(r.run_id)!;
-        let lenMm = 0;
         let sharesLv = false;
         for (const eId of route) {
           const e = edgeById.get(eId)!;
-          lenMm += e.lengthMm;
           if (e.kind === 'CONDUIT' || e.kind === 'DROP') {
             const runsOnE = getRunsOnEdge(eId);
             if (runsOnE.some((or) => or.cable_class === 'LV_POWER')) {
@@ -3353,22 +4344,25 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
         }
         const rawCsa = r.conductors[0]?.csa_x10 ?? 15;
         const daliCsa: DaliCsaX10 = rawCsa === 10 ? 10 : 15;
-        return {
-          id: r.run_id,
-          from_vertex_id: r.from_node_id,
-          to_vertex_id: r.to_node_id,
-          length_mm: lenMm,
-          csa_x10: daliCsa,
-          shares_lv_conduit: sharesLv,
-          insulation_rating_ok: true,
-        };
-      });
+        for (const sub of expandBusRunSubEdges(r, route)) {
+          edgesInput.push({
+            id: sub.id,
+            from_vertex_id: sub.fromId,
+            to_vertex_id: sub.toId,
+            length_mm: sub.engLengthMm,
+            csa_x10: daliCsa,
+            shares_lv_conduit: sharesLv,
+            insulation_rating_ok: true,
+          });
+        }
+      }
       const devicesInput: DaliSegmentDevice[] = segClaims.map((c) => ({
         id: c.device_id,
         vertex_id: c.node_id,
         role: c.device_role,
         bus_current_ma: c.bus_current_ma,
         addresses_used: c.device_role === 'PSU' ? 0 : 1,
+        manual_address: c.manual_address,
       }));
 
       const daliRes = validateDaliSegment({
@@ -3402,19 +4396,18 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     } else {
       // KNX
       const verticesInput: KnxSegmentVertex[] = sortedSegVertices.map((id) => ({ id }));
-      const edgesInput: KnxSegmentEdge[] = matchingBusRuns.map((r) => {
+      const edgesInput: KnxSegmentEdge[] = [];
+      for (const r of matchingBusRuns) {
         const route = routeByRunId.get(r.run_id)!;
-        let lenMm = 0;
-        for (const eId of route) {
-          lenMm += edgeById.get(eId)!.lengthMm;
+        for (const sub of expandBusRunSubEdges(r, route)) {
+          edgesInput.push({
+            id: sub.id,
+            from_vertex_id: sub.fromId,
+            to_vertex_id: sub.toId,
+            length_mm: sub.engLengthMm,
+          });
         }
-        return {
-          id: r.run_id,
-          from_vertex_id: r.from_node_id,
-          to_vertex_id: r.to_node_id,
-          length_mm: lenMm,
-        };
-      });
+      }
       const devicesInput: KnxSegmentDevice[] = segClaims.map((c) => ({
         id: c.device_id,
         vertex_id: c.node_id,
@@ -3558,12 +4551,13 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
       bucket.totalBomMm += bomCabMm;
       bucket.claimIds.add(run.claim_id);
     } else {
-      for (const cond of run.conductors) {
+      run.conductors.forEach((cond, condIdx) => {
         const condCsa = effectiveConductorCsa(cond.role, cond.csa_x10, effCsa);
         const { skuCode: wireSku } = resolveCableSkuForRun(run.category, condCsa);
         const color = bsColorForRole(cond.role);
-        // Group single-core wires by (skuCode, bsColor) before single project-level CEIL to coils (01 §9.1.3)
-        const bKey = `${wireSku}|${color}`;
+        const coilColorKey = resolveWireCoilColorKey(cond.role, cond.tag_code, condIdx);
+        // Group single-core wires by (skuCode, coilColorKey) before single project-level CEIL to coils (01 §9.1.3)
+        const bKey = `${wireSku}|${coilColorKey}`;
         let bucket = cableLengthBucketMm.get(bKey);
         if (bucket === undefined) {
           bucket = { skuCode: wireSku, totalBomMm: 0, claimIds: new Set() };
@@ -3576,7 +4570,7 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
           totalBrownSleeves += 2; // 2 brown identification sleeves (one per termination end)
           sleeveClaimIds.push(run.claim_id);
         }
-      }
+      });
     }
   }
 
@@ -3592,13 +4586,10 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     addBomQty(bucket.skuCode, 'STAGE_3_CABLING', coilQty, [...bucket.claimIds]);
   }
 
-  if (totalBrownSleeves > 0 && (catalogSkuSet.has('SLEEVE_BROWN_PVC_PCS') || catalogSkuSet.size === 0)) {
+  if (totalBrownSleeves > 0) {
     addBomQty('SLEEVE_BROWN_PVC_PCS', 'STAGE_3_CABLING', totalBrownSleeves, sleeveClaimIds);
   }
-  if (
-    activeCablePullRuns > 0 &&
-    (catalogSkuSet.has('LABOR_CABLE_PULL_CIRCUIT') || catalogSkuSet.size === 0)
-  ) {
+  if (activeCablePullRuns > 0) {
     addBomQty(
       'LABOR_CABLE_PULL_CIRCUIT',
       'STAGE_3_CABLING',
@@ -3617,6 +4608,7 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     {
       readonly assembly: SolverContainmentAssemblyRef;
       totalRawMm: number;
+      totalFasteners: number;
       dividerRawMm: number;
       totalBends: number;
       readonly junctionNodes: Set<string>;
@@ -3659,7 +4651,6 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
         effDiam,
         ca,
         declDiam,
-        catalogSkuSet,
       );
       const totalTubeRawMm = edge.lengthMm * effPar;
       const bomCondMm = lBomConduitMm(totalTubeRawMm, rules);
@@ -3674,16 +4665,14 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
 
       const spacingMm = ca?.fastener_spacing_mm ?? 800;
       const fastenerSku = ca?.fittings.fastenerSku ?? 'CONDUIT_CLIP_SADDLE_PCS';
-      if (catalogSkuSet.has(fastenerSku) || catalogSkuSet.size === 0) {
-        addBomQty(
-          fastenerSku,
-          'STAGE_2_CONTAINMENT',
-          divCeilInt(totalTubeRawMm, spacingMm),
-          edgeClaimIds,
-        );
-      }
+      addBomQty(
+        fastenerSku,
+        'STAGE_2_CONTAINMENT',
+        (divCeilInt(edge.lengthMm, spacingMm) + 1) * effPar,
+        edgeClaimIds,
+      );
 
-      const pieceLen = ca?.piece_length_mm ?? 50000;
+      const pieceLen = ca?.piece_length_mm ?? (mat === 'RIGID_PVC' ? 3000 : 50000);
       const couplerSku = ca?.fittings.couplerSku ?? null;
       if (couplerSku !== null && edge.lengthMm > pieceLen) {
         const couplersPerTube = divCeilInt(edge.lengthMm, pieceLen) - 1;
@@ -3700,10 +4689,11 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
         addBomQty(pbSku, 'STAGE_2_CONTAINMENT', effPar, edgeClaimIds);
       }
 
-      const laborSku = ca?.labor_sku_code ?? 'LABOR_CONDUIT_RUN_STEP';
-      if (catalogSkuSet.has(laborSku) || catalogSkuSet.size === 0) {
-        addBomQty(laborSku, 'STAGE_2_CONTAINMENT', effPar, edgeClaimIds);
-      }
+      const laborSku =
+        ca?.labor_sku_code ??
+        (mat === 'RIGID_PVC' ? 'LABOR_CONDUIT_RIGID_PVC_M' : 'LABOR_CONDUIT_RUN_STEP');
+      const laborMetersQty = divCeilInt(bomCondMm, 1000);
+      addBomQty(laborSku, 'STAGE_2_CONTAINMENT', laborMetersQty, edgeClaimIds);
     } else if (edge.kind === 'TRAY' || edge.kind === 'TRUNKING') {
       if (edge.containmentAssemblyCode === null) continue;
       const ca = assemblyByCode.get(edge.containmentAssemblyCode);
@@ -3714,6 +4704,7 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
         tAcc = {
           assembly: ca,
           totalRawMm: 0,
+          totalFasteners: 0,
           dividerRawMm: 0,
           totalBends: 0,
           junctionNodes: new Set(),
@@ -3722,6 +4713,9 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
         trayRawMmByAssembly.set(ca.assembly_code, tAcc);
       }
       tAcc.totalRawMm += edge.lengthMm;
+      if (edge.lengthMm > 0) {
+        tAcc.totalFasteners += divCeilInt(edge.lengthMm, ca.fastener_spacing_mm) + 1;
+      }
       if (dividerRequiredEdges.has(edge.id)) {
         tAcc.dividerRawMm += edge.lengthMm;
       }
@@ -3757,9 +4751,8 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
     if (ca.labor_sku_code !== null) {
       addBomQty(ca.labor_sku_code, 'STAGE_2_CONTAINMENT', pieces, cIds);
     }
-    if (ca.fittings.fastenerSku !== null) {
-      const fastQty = divCeilInt(tAcc.totalRawMm, ca.fastener_spacing_mm);
-      addBomQty(ca.fittings.fastenerSku, 'STAGE_2_CONTAINMENT', fastQty, cIds);
+    if (ca.fittings.fastenerSku !== null && tAcc.totalFasteners > 0) {
+      addBomQty(ca.fittings.fastenerSku, 'STAGE_2_CONTAINMENT', tAcc.totalFasteners, cIds);
     }
     if (ca.fittings.couplerSku !== null && pieces > 1) {
       addBomQty(ca.fittings.couplerSku, 'STAGE_2_CONTAINMENT', pieces - 1, cIds, 'SET');
@@ -3802,26 +4795,19 @@ export function solveProjectGraph(input: SolveInput): GraphSolveResult {
   // S16.3c: Box Extension Rings (EXT_RING_10MM + paired STAGE_1_BOXES labor)
   if (totalRingsAdded > 0) {
     addBomQty('EXT_RING_10MM', 'STAGE_1_BOXES', totalRingsAdded, ringSourceClaimIds);
-    if (catalogSkuSet.has('LABOR_EXT_RING_10MM') || catalogSkuSet.size === 0) {
-      addBomQty('LABOR_EXT_RING_10MM', 'STAGE_1_BOXES', totalRingsAdded, ringSourceClaimIds);
-    }
+    addBomQty('LABOR_EXT_RING_10MM', 'STAGE_1_BOXES', totalRingsAdded, ringSourceClaimIds);
   }
 
   // S16.3d: Auto-added Local Isolators
   for (const iso of solvedIsolators) {
     if (iso.action === 'AUTO_ADDED' && iso.skuCode !== null) {
       addBomQty(iso.skuCode, 'STAGE_5_SECOND_FIX', 1, [iso.claimId]);
-      if (catalogSkuSet.has('LABOR_SECOND_FIX_ACCESSORY') || catalogSkuSet.size === 0) {
-        addBomQty('LABOR_SECOND_FIX_ACCESSORY', 'STAGE_5_SECOND_FIX', 1, [iso.claimId]);
-      }
+      addBomQty('LABOR_SECOND_FIX_ACCESSORY', 'STAGE_5_SECOND_FIX', 1, [iso.claimId]);
     }
   }
 
   // S16.3e: Enclosure DIN Segregation Dividers & Shelly Plus DIN-Rail Brackets
-  if (
-    dinDividerSourceClaims.length > 0 &&
-    (catalogSkuSet.has('DIN_SEGREGATION_DIVIDER') || catalogSkuSet.size === 0)
-  ) {
+  if (dinDividerSourceClaims.length > 0) {
     addBomQty(
       'DIN_SEGREGATION_DIVIDER',
       'STAGE_4_DB_ENCLOSURES',

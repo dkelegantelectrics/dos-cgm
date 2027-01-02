@@ -939,6 +939,7 @@ export const ISOLATOR_SELECTION = Object.freeze({
   FCU_13A_MAX_MA: 13000,
   DP_20A_MAX_MA: 20000,
   DP_32A_MAX_MA: 32000,
+  DP_45A_MAX_MA: 45000,
 } as const);
 
 export const SPARE_WAYS_BPS = 2000 as const;
@@ -1289,49 +1290,52 @@ export interface LocalIsolatorSelectionResult {
     | 'AUTO_ADDED'
     | 'EXISTING_NODE'
     | 'EXEMPT_PERM_LIVE_GANG'
-    | 'MISSING_PERM_LIVE_GANG';
+    | 'MISSING_PERM_LIVE_GANG'
+    | 'ENGINEER_REQUIRED';
   readonly isolator_type: IsolatorType | null;
+  readonly isolatorSku: string | null;
   readonly blocking: boolean;
   readonly alerts: readonly string[];
 }
 
-function classifyIsolatorByWattsAndIb(watts: number, ibMa: number): IsolatorType {
+function defaultSkuForIsolatorType(type: IsolatorType): string {
+  switch (type) {
+    case 'FCU_3A_SW':
+      return 'ISOLATOR_FCU_3A_SW';
+    case 'FCU_13A_SW':
+      return 'ISOLATOR_FCU_13A_SW';
+    case 'DP_20A':
+      return 'ISOLATOR_DP_20A_NEON';
+    case 'DP_32A':
+      return 'ISOLATOR_DP_32A_NEON';
+    case 'DP_45A':
+      return 'ISOLATOR_DP_45A_NEON';
+  }
+}
+
+function classifyIsolatorByWattsAndIb(watts: number, ibMa: number): IsolatorType | null {
   assertSafeInt(watts, 'selectLocalIsolator.watts');
   assertSafeInt(ibMa, 'selectLocalIsolator.ib_ma');
   if (watts < 0 || ibMa < 0) {
     throw new RangeError('NEGATIVE_ISOLATOR_LOAD');
   }
-  if (watts > 0) {
-    if (watts <= ISOLATOR_SELECTION.FCU_3A_MAX_W) {
-      return 'FCU_3A_SW';
-    }
-    if (watts <= ISOLATOR_SELECTION.FCU_13A_MAX_W) {
-      return 'FCU_13A_SW';
-    }
-    const effectiveIbMa = ibMa > 0 ? ibMa : divCeilInt(watts * 1000, 230);
-    if (effectiveIbMa <= ISOLATOR_SELECTION.DP_20A_MAX_MA) {
-      return 'DP_20A';
-    }
-    if (effectiveIbMa <= ISOLATOR_SELECTION.DP_32A_MAX_MA) {
-      return 'DP_32A';
-    }
-    return 'DP_45A';
-  }
-
-  // Fallback when watts === 0 and load is specified via ib_ma only
-  if (ibMa <= ISOLATOR_SELECTION.FCU_3A_MAX_MA) {
+  const effectiveIbMa = Math.max(ibMa, divCeilInt(watts * 1000, 230));
+  if (watts <= ISOLATOR_SELECTION.FCU_3A_MAX_W && effectiveIbMa <= ISOLATOR_SELECTION.FCU_3A_MAX_MA) {
     return 'FCU_3A_SW';
   }
-  if (ibMa <= ISOLATOR_SELECTION.FCU_13A_MAX_MA) {
+  if (watts <= ISOLATOR_SELECTION.FCU_13A_MAX_W && effectiveIbMa <= ISOLATOR_SELECTION.FCU_13A_MAX_MA) {
     return 'FCU_13A_SW';
   }
-  if (ibMa <= ISOLATOR_SELECTION.DP_20A_MAX_MA) {
+  if (effectiveIbMa <= ISOLATOR_SELECTION.DP_20A_MAX_MA) {
     return 'DP_20A';
   }
-  if (ibMa <= ISOLATOR_SELECTION.DP_32A_MAX_MA) {
+  if (effectiveIbMa <= ISOLATOR_SELECTION.DP_32A_MAX_MA) {
     return 'DP_32A';
   }
-  return 'DP_45A';
+  if (effectiveIbMa <= ISOLATOR_SELECTION.DP_45A_MAX_MA) {
+    return 'DP_45A';
+  }
+  return null;
 }
 
 export function selectLocalIsolator(
@@ -1342,6 +1346,7 @@ export function selectLocalIsolator(
     return {
       action: 'NOT_APPLICABLE',
       isolator_type: null,
+      isolatorSku: null,
       blocking: false,
       alerts: [],
     };
@@ -1355,6 +1360,7 @@ export function selectLocalIsolator(
       return {
         action: 'EXEMPT_PERM_LIVE_GANG',
         isolator_type: null,
+        isolatorSku: null,
         blocking: false,
         alerts: [],
       };
@@ -1362,17 +1368,30 @@ export function selectLocalIsolator(
     return {
       action: 'MISSING_PERM_LIVE_GANG',
       isolator_type: null,
+      isolatorSku: null,
       blocking: true,
       alerts: ['LOCAL_ISOLATOR_MISSING'],
     };
   }
 
   const selectedType = classifyIsolatorByWattsAndIb(claim.watts, iso.ib_ma);
+  if (selectedType === null) {
+    return {
+      action: 'ENGINEER_REQUIRED',
+      isolator_type: null,
+      isolatorSku: null,
+      blocking: true,
+      alerts: ['DEDICATED_ISOLATOR_ENGINEER_REQUIRED'],
+    };
+  }
+
+  const selectedSku = defaultSkuForIsolatorType(selectedType);
 
   if (iso.existing_isolator_node_id !== null) {
     return {
       action: 'EXISTING_NODE',
       isolator_type: selectedType,
+      isolatorSku: selectedSku,
       blocking: false,
       alerts: [],
     };
@@ -1381,6 +1400,7 @@ export function selectLocalIsolator(
   return {
     action: 'AUTO_ADDED',
     isolator_type: selectedType,
+    isolatorSku: selectedSku,
     blocking: false,
     alerts: ['LOCAL_ISOLATOR_AUTO_ADDED'],
   };
@@ -1419,6 +1439,7 @@ export interface DaliSegmentDevice {
   readonly role: 'PSU' | 'DEVICE' | 'GATEWAY' | 'DRIVER' | 'ACTUATOR';
   readonly bus_current_ma: number;
   readonly addresses_used?: number | undefined;
+  readonly manual_address?: number | null | undefined;
 }
 
 export interface DaliSegmentInput {
@@ -1641,10 +1662,33 @@ export function validateDaliSegment(input: DaliSegmentInput): DaliValidationResu
 
   let addressesUsed = manualReserve;
   let busCurrentMa = 0;
+  const seenManualAddresses = new Set<number>();
   for (const dev of input.devices) {
     assertSafeInt(dev.bus_current_ma, `daliDevice(${dev.id}).bus_current_ma`);
     if (dev.bus_current_ma < 0) {
       throw new RangeError(`NEGATIVE_BUS_CURRENT:${dev.id}`);
+    }
+    if (dev.manual_address !== undefined && dev.manual_address !== null) {
+      assertSafeInt(dev.manual_address, `daliDevice(${dev.id}).manual_address`);
+      if (dev.manual_address < 0 || dev.manual_address > 63) {
+        pushAlert(
+          'DALI_MANUAL_ADDRESS_OUT_OF_RANGE',
+          'DALI_ADDRESS_LIMIT',
+          'ERROR',
+          true,
+          `DALI device '${dev.id}' has out-of-range manual_address=${String(dev.manual_address)}`,
+        );
+      } else if (seenManualAddresses.has(dev.manual_address)) {
+        pushAlert(
+          'DALI_DUPLICATE_MANUAL_ADDRESS',
+          'DALI_DUPLICATE_MANUAL_ADDRESS',
+          'ERROR',
+          true,
+          `Duplicate manual_address=${String(dev.manual_address)} in DALI segment '${input.segment_key}'`,
+        );
+      } else {
+        seenManualAddresses.add(dev.manual_address);
+      }
     }
     const addr = dev.addresses_used ?? (dev.role === 'PSU' ? 0 : 1);
     assertSafeInt(addr, `daliDevice(${dev.id}).addresses_used`);
@@ -2115,9 +2159,11 @@ export function validateKnxSegment(input: KnxSegmentInput): KnxValidationResult 
       }
     }
 
-    for (const v of graph.sortedVertices) {
+    const deviceVertices = [...new Set(nonPsuDevices.map((d) => d.vertex_id))].sort(compareStrLex);
+    for (const v of deviceVertices) {
       const distMap = bfsDistancesOnTree(v, graph.adj);
-      for (const d of distMap.values()) {
+      for (const otherDevVertex of deviceVertices) {
+        const d = distMap.get(otherDevVertex) ?? 0;
         if (d > maxDeviceToDeviceMm) {
           maxDeviceToDeviceMm = d;
         }
@@ -2258,6 +2304,7 @@ export interface ExplainCalculationCard {
   readonly input_snapshot_hash: string;
   readonly steps: readonly ExplainStep[];
   readonly overall: 'PASS' | 'WARN' | 'FAIL';
+  readonly declared_csa_x10?: CsaX10 | undefined;
   readonly effective_csa_x10?: CsaX10 | undefined;
   readonly upsize_history?: readonly ExplainUpsizeHistoryEntry[] | undefined;
 }
@@ -2297,6 +2344,8 @@ export interface EvaluateAcCircuitInput {
   readonly design_current_ma: number;
   readonly protective_rating_a: number;
   readonly declared_csa_x10: CsaX10;
+  readonly min_effective_csa_x10?: CsaX10 | undefined;
+  readonly upsize_history_seed?: readonly ExplainUpsizeHistoryEntry[] | undefined;
   readonly ref_method: RefMethod;
   readonly thermal_zone?: CyprusThermalZone | undefined;
   readonly ambient_c?: number | undefined;
@@ -2355,18 +2404,23 @@ export function evaluateAcCircuitWithExplain(
   const allowedDropMv = limitMv(NOMINAL_U0_MV, vdLimitBps);
 
   const maxCsa = input.max_csa_x10 ?? 350;
-  const startIdx = CSA_LADDER.indexOf(input.declared_csa_x10);
-  if (startIdx < 0) {
-    throw new RangeError(`UNSUPPORTED_CSA_X10:${String(input.declared_csa_x10)}`);
+  const baseStartCsa =
+    input.min_effective_csa_x10 !== undefined &&
+    input.min_effective_csa_x10 > input.declared_csa_x10
+      ? input.min_effective_csa_x10
+      : input.declared_csa_x10;
+  const startIdx = CSA_LADDER.indexOf(baseStartCsa);
+  if (CSA_LADDER.indexOf(input.declared_csa_x10) < 0 || startIdx < 0) {
+    throw new RangeError(`UNSUPPORTED_CSA_X10:${String(baseStartCsa)}`);
   }
 
-  let currentCsa = input.declared_csa_x10;
-  const upsizeHistory: ExplainUpsizeHistoryEntry[] = [];
+  let currentCsa = baseStartCsa;
+  const upsizeHistory: ExplainUpsizeHistoryEntry[] = [...(input.upsize_history_seed ?? [])];
   const alerts: string[] = [];
 
   if (input.auto_upsize === true && caBps !== null && cgBps !== null) {
     let idx = startIdx;
-    let iteration = 0;
+    let iteration = upsizeHistory.length;
     while (idx < CSA_LADDER.length && iteration < 8) {
       const candidate = CSA_LADDER[idx]!;
       const izRes = checkIz({
@@ -2405,9 +2459,9 @@ export function evaluateAcCircuitWithExplain(
       currentCsa = nextCsa;
       idx += 1;
     }
-    if (upsizeHistory.length > 0) {
-      alerts.push('CSA_UPSIZED');
-    }
+  }
+  if (currentCsa > input.declared_csa_x10) {
+    alerts.push('CSA_UPSIZED');
   }
 
   const cccRow = cccRowForCsa(currentCsa);
@@ -2665,6 +2719,7 @@ export function evaluateAcCircuitWithExplain(
     input_snapshot_hash: inputSnapshotHash,
     steps,
     overall,
+    declared_csa_x10: input.declared_csa_x10,
     effective_csa_x10: currentCsa,
     ...(upsizeHistory.length > 0 ? { upsize_history: upsizeHistory } : {}),
   });
@@ -2735,7 +2790,7 @@ export interface EvaluateDcLedZoneInput {
   readonly feed_points?: number | undefined;
   readonly l_eng_mm?: number | undefined;
   readonly l_raw_mm?: number | undefined;
-  readonly headroom_bps?: number | undefined;
+  readonly headroom_bps: number;
   readonly length_config?: LengthFormulaConfig | RulesParameters | undefined;
 }
 
@@ -2759,12 +2814,14 @@ export function evaluateDcLedZoneWithExplain(
   const vOutMv = input.voltage_dc * 1000;
   const feedPoints = input.feed_points ?? 1;
   assertSafeInt(feedPoints, 'evaluateDcLedZone.feed_points');
+  if (feedPoints <= 0) {
+    throw new RangeError(`INVALID_DC_FEED_POINTS:${String(feedPoints)}`);
+  }
 
-  const headroomBps =
-    input.headroom_bps ??
-    (input.length_config !== undefined && 'headroom_bps' in input.length_config
-      ? input.length_config.headroom_bps
-      : 2500);
+  if (input.headroom_bps === undefined) {
+    throw new Error('RULES_PARAMETER_MISSING: headroom_bps');
+  }
+  const headroomBps = input.headroom_bps;
   assertSafeInt(headroomBps, 'evaluateDcLedZone.headroom_bps');
 
   let computedLEngMm: number;
@@ -2782,7 +2839,8 @@ export function evaluateDcLedZoneWithExplain(
     divCeilBig(BigInt(powerMw) * BigInt(10000 + headroomBps), 10000n),
   );
   const selectedDriverW = selectLedDriverRatingW(powerMw, headroomBps);
-  const currentMa = computeLedStripCurrentMa(powerMw, vOutMv);
+  const totalZoneCurrentMa = computeLedStripCurrentMa(powerMw, vOutMv);
+  const currentMa = feedPoints > 1 ? divCeilInt(totalZoneCurrentMa, feedPoints) : totalZoneCurrentMa;
   const picked = pickDcCsa(vOutMv, currentMa, computedLEngMm);
 
   const feedLimitMm = LED_FEED_LIMIT_MM[input.voltage_dc];

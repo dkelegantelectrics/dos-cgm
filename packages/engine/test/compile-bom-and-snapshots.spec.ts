@@ -1045,6 +1045,7 @@ describe('Domain 6 compileBom, Block A Overrides & [CTR-01..03] Snapshot Emitter
         qty: 4,
         unitPriceCents: 1500n,
         unitMaterialPurchaseCents: 900n,
+        reason: 'Bespoke marine-grade brass glands requested for salt-air pool room',
       },
       {
         manualKey: 'MAN-LAB-ATRIUM-SCAFFOLD',
@@ -1056,6 +1057,7 @@ describe('Domain 6 compileBom, Block A Overrides & [CTR-01..03] Snapshot Emitter
         unitPriceCents: 14000n,
         unitNormMinutesTenths: 900,
         gangsCount: 0,
+        reason: 'Double-height 6.2m atrium rigging from mobile scaffold tower',
       },
       {
         manualKey: 'MAN-ENG-BMS-MODBUS',
@@ -1065,10 +1067,12 @@ describe('Domain 6 compileBom, Block A Overrides & [CTR-01..03] Snapshot Emitter
         stage: null,
         qty: 1,
         unitPriceCents: 22000n,
+        reason: 'Custom Daikin VRV Modbus gateway register schedule requested by MEP',
       },
     ];
 
     const compiledBefore = compileQuoteBomAndSnapshots({
+      organizationId: UUID(999),
       projectId: PROJECT_ID,
       quoteVersionId: QUOTE_V1_ID,
       customerId: CUSTOMER_ID,
@@ -1096,6 +1100,7 @@ describe('Domain 6 compileBom, Block A Overrides & [CTR-01..03] Snapshot Emitter
     expect(solve2.outputHash).not.toBe(solve1.outputHash);
 
     const compiledAfter = compileQuoteBomAndSnapshots({
+      organizationId: UUID(999),
       projectId: PROJECT_ID,
       quoteVersionId: QUOTE_V1_ID,
       customerId: CUSTOMER_ID,
@@ -1147,6 +1152,7 @@ describe('Domain 6 compileBom, Block A Overrides & [CTR-01..03] Snapshot Emitter
 
     // 1. Missing ESTIMATION_FEE_SKU blocks [CTR-01..03]
     const missingFee = compileQuoteBomAndSnapshots({
+      organizationId: UUID(999),
       projectId: PROJECT_ID,
       quoteVersionId: QUOTE_V1_ID,
       customerId: CUSTOMER_ID,
@@ -1169,6 +1175,7 @@ describe('Domain 6 compileBom, Block A Overrides & [CTR-01..03] Snapshot Emitter
     });
     expect(solveBlocked.status).toBe('BLOCKED');
     const blockedCompile = compileQuoteBomAndSnapshots({
+      organizationId: UUID(999),
       projectId: PROJECT_ID,
       quoteVersionId: QUOTE_V1_ID,
       customerId: CUSTOMER_ID,
@@ -1182,6 +1189,7 @@ describe('Domain 6 compileBom, Block A Overrides & [CTR-01..03] Snapshot Emitter
 
     // 3. Uncovered NEGATIVE_LINE_CONTRIBUTION blocks freeze; explicit DIRECTOR override unblocks
     const underpriced = compileQuoteBomAndSnapshots({
+      organizationId: UUID(999),
       projectId: PROJECT_ID,
       quoteVersionId: QUOTE_V1_ID,
       customerId: CUSTOMER_ID,
@@ -1206,6 +1214,7 @@ describe('Domain 6 compileBom, Block A Overrides & [CTR-01..03] Snapshot Emitter
     expect(underpriced.ctr02BudgetAllocation).toBeNull();
 
     const directorApprovedLossLeader = compileQuoteBomAndSnapshots({
+      organizationId: UUID(999),
       projectId: PROJECT_ID,
       quoteVersionId: QUOTE_V1_ID,
       customerId: CUSTOMER_ID,
@@ -1232,6 +1241,7 @@ describe('Domain 6 compileBom, Block A Overrides & [CTR-01..03] Snapshot Emitter
 
     // 4. Attempting to deduct ESTIMATION_FEE_SKU via discount is strictly blocked
     const illegalFeeDiscount = compileQuoteBomAndSnapshots({
+      organizationId: UUID(999),
       projectId: PROJECT_ID,
       quoteVersionId: QUOTE_V1_ID,
       customerId: CUSTOMER_ID,
@@ -1257,6 +1267,7 @@ describe('Domain 6 compileBom, Block A Overrides & [CTR-01..03] Snapshot Emitter
 
     // 5. CLIENT_SUPPLIED zeroes material price & P0 while keeping full installation FIELD_LABOR norm
     const clientSuppliedSockets = compileQuoteBomAndSnapshots({
+      organizationId: UUID(999),
       projectId: PROJECT_ID,
       quoteVersionId: QUOTE_V1_ID,
       customerId: CUSTOMER_ID,

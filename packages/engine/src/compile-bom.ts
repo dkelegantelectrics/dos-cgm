@@ -1,5 +1,7 @@
 // @invariant [INV-01], [INV-03], [INV-04], [INV-06], [INV-07], [INV-08]
 // @contract [CTR-01], [CTR-02], [CTR-03], [CTR-08]
+// @contract-role [CTR-01], [CTR-02], [CTR-03] producer
+// @contract-role [CTR-08] consumer
 import {
   BillingSnapshotEnvelopeSchema,
   BillingSnapshotSchema,
@@ -22,6 +24,7 @@ import {
   type CyVatCode,
   type EmployeeRole,
   type InstallationStage,
+  type NegativeContributionOverride,
   type NormMaturityStatus,
   type ProjectStandDownStatus,
   type RulesParameters,
@@ -31,8 +34,11 @@ import {
 import {
   assertSafeInt,
   divCeilInt,
+  divFloorInt,
   encodeSha256CrockfordBase32_26,
+  lBomConduitMm,
 } from './cy_bs7671.js';
+import { splitByBps } from './math.js';
 import {
   allocateQuoteLineToPockets,
   buildProjectBudgetFromSnapshot,
@@ -40,7 +46,6 @@ import {
   type LinePocketAllocationResult,
   type ProjectBudgetState,
 } from './pockets.js';
-import { milestoneAmounts } from './procurement.js';
 import type {
   CatalogUom,
   CyprusSeedCatalog,
@@ -67,6 +72,7 @@ export interface PlacedPointAssemblyInput {
   readonly zMm?: number | null | undefined;
   readonly enabledConditions?: readonly string[] | undefined;
   readonly cancellationStatus?: CancellationStatus | undefined;
+  readonly acceptedStages?: readonly InstallationStage[] | undefined;
   readonly sourceClaimIds?: readonly string[] | undefined;
 }
 
@@ -80,6 +86,7 @@ export interface PlacedContainmentInput {
   readonly floorId?: string | null | undefined;
   readonly roomId?: string | null | undefined;
   readonly cancellationStatus?: CancellationStatus | undefined;
+  readonly acceptedStages?: readonly InstallationStage[] | undefined;
   readonly sourceClaimIds?: readonly string[] | undefined;
 }
 
@@ -88,7 +95,10 @@ export interface PlacedCatalogItemInput {
   readonly qty: number;
   readonly floorId?: string | null | undefined;
   readonly roomId?: string | null | undefined;
+  readonly zDatum?: 'TOP_OF_BOX_FFL' | 'CENTER_AXIS_FFL' | null | undefined;
+  readonly zMm?: number | null | undefined;
   readonly cancellationStatus?: CancellationStatus | undefined;
+  readonly acceptedStages?: readonly InstallationStage[] | undefined;
   readonly sourceClaimIds?: readonly string[] | undefined;
 }
 
@@ -129,8 +139,11 @@ export interface ManualQuoteLineInput {
   readonly catalogSubGroup?: string | null | undefined;
   readonly floorId?: string | null | undefined;
   readonly roomId?: string | null | undefined;
+  readonly zDatum?: 'TOP_OF_BOX_FFL' | 'CENTER_AXIS_FFL' | null | undefined;
+  readonly zMm?: number | null | undefined;
   readonly cancellationStatus?: CancellationStatus | undefined;
   readonly isRoughinBasket?: boolean | undefined;
+  readonly reason?: string | null | undefined;
 }
 
 export interface CommercialDiscountInput {
@@ -142,7 +155,7 @@ export interface CommercialDiscountInput {
 }
 
 export interface CompileQuoteBomInput {
-  readonly organizationId?: string | undefined;
+  readonly organizationId: string;
   readonly projectId: string;
   readonly quoteVersionId: string;
   readonly customerId: string;
@@ -390,9 +403,44 @@ function lookupDirectorNegativeOverride(
   return undefined;
 }
 
-// ---------------------------------------------------------------------------
-// Main Domain 6 Compiler: compileQuoteBomAndSnapshots (01 §9.1–9.6)
-// ---------------------------------------------------------------------------
+function toValidatedCtr02NegativeOverride(
+  dirOv: DirectorLineOverride | undefined,
+): NegativeContributionOverride | undefined {
+  if (dirOv === undefined) return undefined;
+  if (typeof dirOv.reason !== 'string' || dirOv.reason.trim().length < 3) return undefined;
+  if (dirOv.approvedByDirector === false) return undefined;
+  const role = dirOv.actorRole ?? dirOv.actor_role;
+  if (role !== undefined && role !== 'DIRECTOR') return undefined;
+  if (dirOv.status !== undefined && dirOv.status !== 'APPROVED') return undefined;
+  const rawEmpId = dirOv.approvedByEmployeeId ?? dirOv.approved_by_employee_id;
+  if (rawEmpId !== undefined && rawEmpId.trim().length === 0) return undefined;
+  const isApproved =
+    dirOv.approvedByDirector === true ||
+    (role === 'DIRECTOR' && (dirOv.status === undefined || dirOv.status === 'APPROVED'));
+  if (!isApproved) return undefined;
+  return {
+    approved_by_employee_id:
+      rawEmpId !== undefined ? rawEmpId.trim() : 'DIRECTOR_APPROVED_OVERRIDE',
+    actor_role: 'DIRECTOR',
+    status: 'APPROVED',
+    reason: dirOv.reason.trim(),
+  };
+}
+
+interface FieldTaskCandidate {
+  readonly overrideTargetKey: string;
+  readonly pointAssemblyCode: string | null;
+  readonly skuCode: string;
+  readonly stage: InstallationStage;
+  readonly normMaturityStatus: NormMaturityStatus;
+  readonly cancellationStatus: CancellationStatus;
+  readonly floorId: string | null;
+  readonly roomId: string | null;
+  readonly zDatum: 'TOP_OF_BOX_FFL' | 'CENTER_AXIS_FFL' | null;
+  readonly zMm: number | null;
+  qty: number;
+  readonly claimIds: Set<string>;
+}
 
 interface DraftCandidateLine {
   readonly overrideTargetKey: string;
@@ -434,7 +482,10 @@ export function compileQuoteBomAndSnapshots(
   input: CompileQuoteBomInput,
 ): CompileQuoteBomResult {
   const rules = parseRulesParameters(input.rules);
-  const organizationId = input.organizationId ?? 'org-dos-cgm';
+  if (typeof input.organizationId !== 'string' || input.organizationId.trim().length === 0) {
+    throw new Error('ORGANIZATION_ID_REQUIRED');
+  }
+  const organizationId = input.organizationId.trim();
   const rulesVersionId = input.rulesVersionId ?? input.solveResult.rulesVersionId;
   const createdAt = input.createdAt ?? '2027-01-01T00:00:00.000Z';
   const standDownStatus = input.standDownStatus ?? 'NORMAL_OPS';
@@ -496,6 +547,57 @@ export function compileQuoteBomAndSnapshots(
   }
 
   const candidateMap = new Map<string, DraftCandidateLine>();
+  const fieldTaskMap = new Map<string, FieldTaskCandidate>();
+
+  const upsertFieldTaskCandidate = (params: {
+    readonly overrideTargetKey: string;
+    readonly pointAssemblyCode: string | null;
+    readonly skuCode: string;
+    readonly stage: InstallationStage;
+    readonly normMaturityStatus: NormMaturityStatus;
+    readonly cancellationStatus: CancellationStatus;
+    readonly floorId: string | null;
+    readonly roomId: string | null;
+    readonly zDatum: 'TOP_OF_BOX_FFL' | 'CENTER_AXIS_FFL' | null;
+    readonly zMm: number | null;
+    readonly qty: number;
+    readonly claimIds?: readonly string[] | undefined;
+  }): void => {
+    if (params.cancellationStatus === 'CANCELLED_PRE_START' || params.qty <= 0) return;
+    if (params.zMm !== null) {
+      assertSafeInt(params.zMm, `zMm(${params.skuCode})`);
+    }
+    const fKey = [
+      params.overrideTargetKey,
+      params.cancellationStatus,
+      params.floorId ?? '',
+      params.roomId ?? '',
+      params.zDatum ?? '',
+      params.zMm !== null ? String(params.zMm) : '',
+    ].join('|');
+    const existing = fieldTaskMap.get(fKey);
+    if (existing !== undefined) {
+      existing.qty += params.qty;
+      for (const cid of params.claimIds ?? []) {
+        if (cid.length > 0) existing.claimIds.add(cid);
+      }
+      return;
+    }
+    fieldTaskMap.set(fKey, {
+      overrideTargetKey: params.overrideTargetKey,
+      pointAssemblyCode: params.pointAssemblyCode,
+      skuCode: params.skuCode,
+      stage: params.stage,
+      normMaturityStatus: params.normMaturityStatus,
+      cancellationStatus: params.cancellationStatus,
+      floorId: params.floorId,
+      roomId: params.roomId,
+      zDatum: params.zDatum,
+      zMm: params.zMm,
+      qty: params.qty,
+      claimIds: new Set((params.claimIds ?? []).filter((c) => c.length > 0)),
+    });
+  };
 
   const upsertCatalogBackedCandidate = (params: {
     readonly item: SeedCatalogItem;
@@ -508,17 +610,50 @@ export function compileQuoteBomAndSnapshots(
     readonly claimIds?: readonly string[] | undefined;
     readonly zDatum?: 'TOP_OF_BOX_FFL' | 'CENTER_AXIS_FFL' | null | undefined;
     readonly zMm?: number | null | undefined;
+    readonly skipFieldTask?: boolean | undefined;
   }): void => {
+    assertSafeInt(params.qty, `qty(${params.item.sku_code})`);
+    if (params.zMm !== undefined && params.zMm !== null) {
+      assertSafeInt(params.zMm, `zMm(${params.item.sku_code})`);
+    }
     const cStatus = params.cancellationStatus ?? 'ACTIVE';
     if (cStatus === 'CANCELLED_PRE_START' || params.qty <= 0) return;
-    assertSafeInt(params.qty, `qty(${params.item.sku_code})`);
 
     const item = params.item;
+    if (item.sku_code === 'ESTIMATION_FEE_SKU' && item.cost_class !== 'ENGINEERING_SERVICE') {
+      pushAlert(
+        'ESTIMATION_FEE_INVALID_COST_CLASS',
+        'ERROR',
+        true,
+        item.sku_code,
+        'ESTIMATION_FEE_SKU must strictly carry cost_class === ENGINEERING_SERVICE ([INV-08])',
+      );
+      return;
+    }
+
     const targetKey = computeOverrideTargetKey({
       stage: item.stage,
       costClass: item.cost_class,
       skuCode: item.sku_code,
     });
+
+    if (item.cost_class === 'FIELD_LABOR' && item.stage !== null && params.skipFieldTask !== true) {
+      upsertFieldTaskCandidate({
+        overrideTargetKey: targetKey,
+        pointAssemblyCode: null,
+        skuCode: item.sku_code,
+        stage: item.stage,
+        normMaturityStatus: item.norm_maturity_status,
+        cancellationStatus: cStatus,
+        floorId: params.floorId ?? null,
+        roomId: params.roomId ?? null,
+        zDatum: params.zDatum ?? null,
+        zMm: params.zMm ?? null,
+        qty: params.qty,
+        claimIds: params.claimIds,
+      });
+    }
+
     const mapKey = `${targetKey}|${cStatus}`;
     const existing = candidateMap.get(mapKey);
 
@@ -572,6 +707,7 @@ export function compileQuoteBomAndSnapshots(
 
   // 1. Expand Pass 2 Unified Graph Solver raw BOM items
   for (const rawItem of input.solveResult.outputs.bom) {
+    assertSafeInt(rawItem.qty, `solverBom.qty(${rawItem.sku_code})`);
     const catItem = catalogBySku.get(rawItem.sku_code);
     if (catItem === undefined) {
       pushAlert(
@@ -584,13 +720,102 @@ export function compileQuoteBomAndSnapshots(
       continue;
     }
     const isOpeningDrill = rawItem.sku_code === 'LABOR_DRILL_DK_INHOUSE_LE32';
+    const isExtRingLabor = rawItem.sku_code === 'LABOR_EXT_RING_10MM';
+
     upsertCatalogBackedCandidate({
       item: catItem,
       qty: rawItem.qty,
       sourceKind: 'SOLVER_GRAPH',
       claimIds: rawItem.source_claim_ids,
-      zDatum: isOpeningDrill ? 'CENTER_AXIS_FFL' : null,
+      zDatum: isOpeningDrill ? 'CENTER_AXIS_FFL' : isExtRingLabor ? 'TOP_OF_BOX_FFL' : null,
+      skipFieldTask: isOpeningDrill || isExtRingLabor,
     });
+
+    if (isOpeningDrill && catItem.stage !== null) {
+      const targetKey = computeOverrideTargetKey({
+        stage: catItem.stage,
+        costClass: catItem.cost_class,
+        skuCode: catItem.sku_code,
+      });
+      const inhouseOpenings = input.solveResult.outputs.openings.filter(
+        (op) => op.executedBy === 'DK_INHOUSE',
+      );
+      if (inhouseOpenings.length > 0) {
+        for (const op of inhouseOpenings) {
+          upsertFieldTaskCandidate({
+            overrideTargetKey: targetKey,
+            pointAssemblyCode: null,
+            skuCode: catItem.sku_code,
+            stage: catItem.stage,
+            normMaturityStatus: catItem.norm_maturity_status,
+            cancellationStatus: 'ACTIVE',
+            floorId: op.floorId,
+            roomId: null,
+            zDatum: 'CENTER_AXIS_FFL',
+            zMm: op.zCenterMm,
+            qty: 1,
+            claimIds: [op.claimId],
+          });
+        }
+      } else {
+        upsertFieldTaskCandidate({
+          overrideTargetKey: targetKey,
+          pointAssemblyCode: null,
+          skuCode: catItem.sku_code,
+          stage: catItem.stage,
+          normMaturityStatus: catItem.norm_maturity_status,
+          cancellationStatus: 'ACTIVE',
+          floorId: null,
+          roomId: null,
+          zDatum: 'CENTER_AXIS_FFL',
+          zMm: null,
+          qty: rawItem.qty,
+          claimIds: rawItem.source_claim_ids,
+        });
+      }
+    } else if (isExtRingLabor && catItem.stage !== null) {
+      const targetKey = computeOverrideTargetKey({
+        stage: catItem.stage,
+        costClass: catItem.cost_class,
+        skuCode: catItem.sku_code,
+      });
+      const ringBoxes = input.solveResult.outputs.boxes.filter(
+        (b) => b.ringsAdded !== null && b.ringsAdded > 0,
+      );
+      if (ringBoxes.length > 0) {
+        for (const b of ringBoxes) {
+          upsertFieldTaskCandidate({
+            overrideTargetKey: targetKey,
+            pointAssemblyCode: null,
+            skuCode: catItem.sku_code,
+            stage: catItem.stage,
+            normMaturityStatus: catItem.norm_maturity_status,
+            cancellationStatus: 'ACTIVE',
+            floorId: b.floorId,
+            roomId: b.roomId ?? null,
+            zDatum: 'TOP_OF_BOX_FFL',
+            zMm: b.zTopMm ?? null,
+            qty: b.ringsAdded!,
+            claimIds: [b.claimId],
+          });
+        }
+      } else {
+        upsertFieldTaskCandidate({
+          overrideTargetKey: targetKey,
+          pointAssemblyCode: null,
+          skuCode: catItem.sku_code,
+          stage: catItem.stage,
+          normMaturityStatus: catItem.norm_maturity_status,
+          cancellationStatus: 'ACTIVE',
+          floorId: null,
+          roomId: null,
+          zDatum: 'TOP_OF_BOX_FFL',
+          zMm: null,
+          qty: rawItem.qty,
+          claimIds: rawItem.source_claim_ids,
+        });
+      }
+    }
   }
 
   // 2. Expand placed Point Assemblies (MATERIAL_SUPPLY per component + aggregated FIELD_LABOR per stage & assembly)
@@ -598,11 +823,19 @@ export function compileQuoteBomAndSnapshots(
     compareLex(a.placementId, b.placementId),
   );
   for (const pl of sortedPlacements) {
-    const cStatus = pl.cancellationStatus ?? 'ACTIVE';
-    if (cStatus === 'CANCELLED_PRE_START') continue;
     const plQty = pl.qty ?? 1;
     assertSafeInt(plQty, `placedAssembly.qty(${pl.placementId})`);
+    if (pl.zMm !== undefined && pl.zMm !== null) {
+      assertSafeInt(pl.zMm, `placedAssembly.zMm(${pl.placementId})`);
+    }
+    const cStatus = pl.cancellationStatus ?? 'ACTIVE';
+    if (cStatus === 'CANCELLED_PRE_START') continue;
     if (plQty <= 0) continue;
+
+    const acceptedStageSet =
+      cStatus === 'ABANDONED_IN_PLACE' && pl.acceptedStages !== undefined
+        ? new Set<InstallationStage>(pl.acceptedStages)
+        : null;
 
     const pa = pointAssemblyByCode.get(pl.assemblyCode);
     if (pa === undefined) {
@@ -644,6 +877,14 @@ export function compileQuoteBomAndSnapshots(
         continue;
       }
 
+      if (
+        acceptedStageSet !== null &&
+        catItem.stage !== null &&
+        !acceptedStageSet.has(catItem.stage)
+      ) {
+        continue;
+      }
+
       if (catItem.cost_class === 'MATERIAL_SUPPLY' || catItem.cost_class === 'ENGINEERING_SERVICE') {
         upsertCatalogBackedCandidate({
           item: catItem,
@@ -679,8 +920,26 @@ export function compileQuoteBomAndSnapshots(
     for (const st of INSTALLATION_STAGES) {
       const stAcc = laborByStage.get(st);
       if (stAcc === undefined) continue;
+      if (acceptedStageSet !== null && !acceptedStageSet.has(st)) continue;
+
       const syntheticLaborSku = `${pa.assembly_code}__LABOR__${st}`;
       const targetKey = `PA_LABOR:${st}:${pa.assembly_code}`;
+
+      upsertFieldTaskCandidate({
+        overrideTargetKey: targetKey,
+        pointAssemblyCode: pa.assembly_code,
+        skuCode: syntheticLaborSku,
+        stage: st,
+        normMaturityStatus: pa.norm_maturity_status,
+        cancellationStatus: cStatus,
+        floorId: pl.floorId ?? null,
+        roomId: pl.roomId ?? null,
+        zDatum: pl.zDatum ?? 'TOP_OF_BOX_FFL',
+        zMm: pl.zMm ?? null,
+        qty: plQty,
+        claimIds: pl.sourceClaimIds,
+      });
+
       const mapKey = `${targetKey}|${cStatus}`;
       const existing = candidateMap.get(mapKey);
       if (existing !== undefined) {
@@ -730,9 +989,22 @@ export function compileQuoteBomAndSnapshots(
     compareLex(a.placementId, b.placementId),
   );
   for (const pc of sortedContainments) {
+    assertSafeInt(pc.rawLengthMm, `placedContainment.rawLengthMm(${pc.placementId})`);
+    if (pc.bendsCount !== undefined) {
+      assertSafeInt(pc.bendsCount, `placedContainment.bendsCount(${pc.placementId})`);
+    }
+    if (pc.junctionsCount !== undefined) {
+      assertSafeInt(pc.junctionsCount, `placedContainment.junctionsCount(${pc.placementId})`);
+    }
     const cStatus = pc.cancellationStatus ?? 'ACTIVE';
     if (cStatus === 'CANCELLED_PRE_START' || pc.rawLengthMm <= 0) continue;
-    assertSafeInt(pc.rawLengthMm, `placedContainment.rawLengthMm(${pc.placementId})`);
+    if (
+      cStatus === 'ABANDONED_IN_PLACE' &&
+      pc.acceptedStages !== undefined &&
+      !pc.acceptedStages.includes('STAGE_2_CONTAINMENT')
+    ) {
+      continue;
+    }
 
     const ca = containmentAssemblyByCode.get(pc.assemblyCode);
     if (ca === undefined) {
@@ -765,9 +1037,14 @@ export function compileQuoteBomAndSnapshots(
       });
     };
 
+    const isConduitKind = ca.kind === 'FLEX_CONDUIT' || ca.kind === 'RIGID_CONDUIT';
+    const laborQty = isConduitKind
+      ? divCeilInt(lBomConduitMm(pc.rawLengthMm, rules), 1000)
+      : pieces;
+
     emitSku(ca.carrier_sku_code, pieces);
-    emitSku(ca.labor_sku_code, pieces);
-    emitSku(ca.fittings.fastenerSku, divCeilInt(pc.rawLengthMm, ca.fastener_spacing_mm));
+    emitSku(ca.labor_sku_code, laborQty);
+    emitSku(ca.fittings.fastenerSku, divCeilInt(pc.rawLengthMm, ca.fastener_spacing_mm) + 1);
     if (pieces > 1) emitSku(ca.fittings.couplerSku, pieces - 1);
     if ((pc.bendsCount ?? 0) > 0) emitSku(ca.fittings.bendSku, pc.bendsCount!);
     if ((pc.junctionsCount ?? 0) > 0) emitSku(ca.fittings.teeSku, pc.junctionsCount!);
@@ -783,6 +1060,10 @@ export function compileQuoteBomAndSnapshots(
     compareLex(a.skuCode, b.skuCode),
   );
   for (const ext of sortedExtraItems) {
+    assertSafeInt(ext.qty, `extraCatalogItem.qty(${ext.skuCode})`);
+    if (ext.zMm !== undefined && ext.zMm !== null) {
+      assertSafeInt(ext.zMm, `extraCatalogItem.zMm(${ext.skuCode})`);
+    }
     const catItem = catalogBySku.get(ext.skuCode);
     if (catItem === undefined) {
       pushAlert(
@@ -794,12 +1075,23 @@ export function compileQuoteBomAndSnapshots(
       );
       continue;
     }
+    const extStatus = ext.cancellationStatus ?? 'ACTIVE';
+    if (
+      extStatus === 'ABANDONED_IN_PLACE' &&
+      ext.acceptedStages !== undefined &&
+      catItem.stage !== null &&
+      !ext.acceptedStages.includes(catItem.stage)
+    ) {
+      continue;
+    }
     upsertCatalogBackedCandidate({
       item: catItem,
       qty: ext.qty,
       sourceKind: 'CATALOG_ITEM',
       floorId: ext.floorId ?? null,
       roomId: ext.roomId ?? null,
+      zDatum: ext.zDatum ?? null,
+      zMm: ext.zMm ?? null,
       cancellationStatus: ext.cancellationStatus,
       claimIds: ext.sourceClaimIds,
     });
@@ -851,6 +1143,32 @@ export function compileQuoteBomAndSnapshots(
     const cStatus = man.cancellationStatus ?? 'ACTIVE';
     if (cStatus === 'CANCELLED_PRE_START') continue;
     assertSafeInt(man.qty, `manualLine.qty(${man.manualKey})`);
+    if (man.gangsCount !== undefined) {
+      assertSafeInt(man.gangsCount, `manualLine.gangsCount(${man.manualKey})`);
+    }
+    if (man.zMm !== undefined && man.zMm !== null) {
+      assertSafeInt(man.zMm, `manualLine.zMm(${man.manualKey})`);
+    }
+    if ((man.reason ?? '').trim().length < 3) {
+      pushAlert(
+        'MANUAL_LINE_REASON_REQUIRED',
+        'ERROR',
+        true,
+        man.manualKey,
+        `Manual line '${man.manualKey}' requires a mandatory reason of at least 3 characters ([INV-06])`,
+      );
+      continue;
+    }
+    if (man.skuCode === 'ESTIMATION_FEE_SKU' && man.costClass !== 'ENGINEERING_SERVICE') {
+      pushAlert(
+        'ESTIMATION_FEE_INVALID_COST_CLASS',
+        'ERROR',
+        true,
+        man.manualKey,
+        `Manual line '${man.manualKey}' for ESTIMATION_FEE_SKU must strictly carry costClass === 'ENGINEERING_SERVICE' ([INV-08])`,
+      );
+      continue;
+    }
     if (man.qty <= 0) {
       pushAlert(
         'BOM_COST_CLASS_AMBIGUOUS',
@@ -981,9 +1299,25 @@ export function compileQuoteBomAndSnapshots(
       normMaturityStatus: man.normMaturityStatus ?? 'SHADOW_RUN',
       cancellationStatus: cStatus,
       claimIds: new Set(),
-      zDatum: null,
-      zMm: null,
+      zDatum: man.zDatum ?? null,
+      zMm: man.zMm ?? null,
     });
+
+    if (man.costClass === 'FIELD_LABOR' && man.stage !== null) {
+      upsertFieldTaskCandidate({
+        overrideTargetKey: targetKey,
+        pointAssemblyCode: null,
+        skuCode: man.skuCode,
+        stage: man.stage,
+        normMaturityStatus: man.normMaturityStatus ?? 'SHADOW_RUN',
+        cancellationStatus: cStatus,
+        floorId: man.floorId ?? null,
+        roomId: man.roomId ?? null,
+        zDatum: man.zDatum ?? null,
+        zMm: man.zMm ?? null,
+        qty: man.qty,
+      });
+    }
   }
 
   // 6. Index Compile-Safe Block A Overrides (quoteVersionOverrides + quoteVersionCostOverrides)
@@ -1231,14 +1565,37 @@ export function compileQuoteBomAndSnapshots(
 
   const totalCents = subtotalCents - discountCents;
   const milestoneBase = discountBaseCents >= discountCents ? discountBaseCents - discountCents : 0n;
-  const msAmounts = milestoneAmounts(milestoneBase);
+  const [ms1Bps, ms2Bps, ms3Bps] = rules.billing_milestones_bps;
+  const msParts = splitByBps(milestoneBase, [BigInt(ms1Bps), BigInt(ms2Bps), BigInt(ms3Bps)]);
+  const msAmounts: readonly [bigint, bigint, bigint] = [
+    msParts[0]!,
+    msParts[1]!,
+    msParts[2]!,
+  ];
 
-  // 8. Allocate every compiled line through Node 3 `allocateQuoteLineToPockets` & check NEGATIVE_LINE_CONTRIBUTION
+  // 8. Allocate every compiled line through Node 3 `allocateQuoteLineToPockets` & check NEGATIVE_LINE_CONTRIBUTION + DISCOUNT_EXCEEDS_PROJECT_MARGIN
   const ctr02Lines: BudgetAllocationLine[] = [];
   const linePocketAllocations: LinePocketAllocationResult[] = [];
   const resolvedLineOverridesMap = new Map<string, DirectorLineOverride>();
+  const unitNormByTargetAndStatus = new Map<string, number>();
 
   for (const line of compiledLines) {
+    unitNormByTargetAndStatus.set(
+      `${line.overrideTargetKey}|${line.cancellationStatus}`,
+      line.unitNormMinutesTenths,
+    );
+
+    const dirOv = lookupDirectorNegativeOverride(input.negativeContributionOverrides, [
+      line.lineId,
+      line.overrideTargetKey,
+      `LINE:${line.skuCode}`,
+      line.skuCode,
+    ]);
+    const validatedCtr02Ov = toValidatedCtr02NegativeOverride(dirOv);
+    if (dirOv !== undefined) {
+      resolvedLineOverridesMap.set(line.lineId, dirOv);
+    }
+
     const budgetLine: BudgetAllocationLine = {
       line_id: line.lineId,
       cost_class: line.costClass,
@@ -1251,18 +1608,11 @@ export function compileQuoteBomAndSnapshots(
       seeded_norm_minutes_tenths: line.lineNormMinutesTenths,
       labor_rate_ref: line.costClass === 'FIELD_LABOR' ? 'RULES_STANDARD_HOUR_RATE' : null,
       cancellation_status: line.cancellationStatus,
+      ...(validatedCtr02Ov !== undefined
+        ? { negative_contribution_override: validatedCtr02Ov }
+        : {}),
     };
     ctr02Lines.push(budgetLine);
-
-    const dirOv = lookupDirectorNegativeOverride(input.negativeContributionOverrides, [
-      line.lineId,
-      line.overrideTargetKey,
-      `LINE:${line.skuCode}`,
-      line.skuCode,
-    ]);
-    if (dirOv !== undefined) {
-      resolvedLineOverridesMap.set(line.lineId, dirOv);
-    }
 
     const allocated = allocateQuoteLineToPockets(budgetLine, rules, dirOv);
     linePocketAllocations.push(allocated);
@@ -1274,6 +1624,32 @@ export function compileQuoteBomAndSnapshots(
         true,
         line.lineId,
         `Line '${line.skuCode}' (${line.costClass}) has negative residual contribution (${allocated.pockets.P7_MARGIN.toString()} cents) without DIRECTOR override`,
+      );
+    }
+  }
+
+  // Evaluate full project budget pre-freeze so DISCOUNT_EXCEEDS_PROJECT_MARGIN blocks canFreezeAndApprove & [CTR-01..03] (RT-S1-028b)
+  const precheckBudget = buildProjectBudgetFromSnapshot(
+    {
+      project_id: input.projectId,
+      quote_version_id: input.quoteVersionId,
+      vat_regime: defaultVatCode,
+      graph_expected_roughin_cents: graphExpectedRoughinCents,
+      lines: ctr02Lines,
+      adjustments,
+    },
+    rules,
+    { lineOverrides: resolvedLineOverridesMap },
+  );
+
+  for (const sig of precheckBudget.signals) {
+    if (sig.code === 'DISCOUNT_EXCEEDS_PROJECT_MARGIN') {
+      pushAlert(
+        'DISCOUNT_EXCEEDS_PROJECT_MARGIN',
+        'HARD_BLOCK',
+        true,
+        input.quoteVersionId,
+        sig.detail,
       );
     }
   }
@@ -1293,7 +1669,8 @@ export function compileQuoteBomAndSnapshots(
     return compareLex(a.subject_id, b.subject_id);
   });
 
-  const canFreezeAndApprove = !alerts.some((a) => a.blocking);
+  const canFreezeAndApprove =
+    !alerts.some((a) => a.blocking) && !precheckBudget.blocksQuoteFreeze;
   const warrantyDemarcationClauses = [...warrantyClauseSet].sort(compareLex);
 
   const totals: CompiledQuoteTotals = {
@@ -1358,39 +1735,63 @@ export function compileQuoteBomAndSnapshots(
   }
   const activeStages = INSTALLATION_STAGES.filter((st) => activeStagesSet.has(st));
 
-  const ctr01Tasks: TaskProjectionSnapshot['tasks'] = [];
-  for (const line of compiledLines) {
-    if (line.costClass !== 'FIELD_LABOR' || line.stage === null) continue;
-    const isOpeningDrill = line.skuCode === 'LABOR_DRILL_DK_INHOUSE_LE32';
-    const isPointBoxOrAccessory = line.pointAssemblyCode !== null;
+  const sortedFieldTasks = [...fieldTaskMap.values()].sort((a, b) => {
+    const stDiff = stageRank(a.stage) - stageRank(b.stage);
+    if (stDiff !== 0) return stDiff;
+    const skuCmp = compareLex(a.skuCode, b.skuCode);
+    if (skuCmp !== 0) return skuCmp;
+    const flCmp = compareLex(a.floorId ?? '', b.floorId ?? '');
+    if (flCmp !== 0) return flCmp;
+    const rmCmp = compareLex(a.roomId ?? '', b.roomId ?? '');
+    if (rmCmp !== 0) return rmCmp;
+    const zdCmp = compareLex(a.zDatum ?? '', b.zDatum ?? '');
+    if (zdCmp !== 0) return zdCmp;
+    const zmA = a.zMm ?? -1;
+    const zmB = b.zMm ?? -1;
+    if (zmA !== zmB) return zmA - zmB;
+    return compareLex(a.cancellationStatus, b.cancellationStatus);
+  });
 
-    ctr01Tasks.push({
-      task_key: `TSK-${line.lineNo}-${line.skuCode}`,
-      stage: line.stage,
-      task_origin_kind: 'BASE_CONTRACT',
-      norm_maturity_status: line.normMaturityStatus,
-      room_id: line.roomId,
-      floor_id: line.floorId,
-      catalog_ref:
-        line.pointAssemblyCode !== null
-          ? { sku_code: line.skuCode, assembly_id: line.pointAssemblyCode }
-          : { sku_code: line.skuCode, assembly_id: null },
-      qty: line.qty,
-      seeded_norm_minutes_tenths: line.lineNormMinutesTenths,
-      required_grade: requiredGradeForStage(line.stage),
-      cancellation_status: line.cancellationStatus,
-      z_datum: isOpeningDrill
+  const ctr01Tasks: TaskProjectionSnapshot['tasks'] = sortedFieldTasks.map((ft, ftIdx) => {
+    const unitNorm =
+      unitNormByTargetAndStatus.get(`${ft.overrideTargetKey}|${ft.cancellationStatus}`) ?? 0;
+    const sortedClaims = [...ft.claimIds].sort(compareLex);
+    const isOpeningDrill = ft.skuCode === 'LABOR_DRILL_DK_INHOUSE_LE32';
+    const isPointBoxOrAccessory = ft.pointAssemblyCode !== null;
+    const resolvedZDatum =
+      ft.zDatum ??
+      (isOpeningDrill
         ? 'CENTER_AXIS_FFL'
         : isPointBoxOrAccessory
           ? 'TOP_OF_BOX_FFL'
-          : null,
-      z_m_mm: null,
-      dod_template_key: `DOD_${line.stage}`,
-      milestone_template_key: milestoneTemplateForStage(line.stage),
-      conduit_pull_refs: line.stage === 'STAGE_3_CABLING' ? activePullRefs : [],
-      source_ref: line.sourceClaimIds[0] ?? null,
-    });
-  }
+          : null);
+
+    return {
+      task_key: `TSK-${String(ftIdx + 1)}-${ft.skuCode}`,
+      stage: ft.stage,
+      task_origin_kind: 'BASE_CONTRACT',
+      norm_maturity_status: ft.normMaturityStatus,
+      room_id: ft.roomId,
+      floor_id: ft.floorId,
+      catalog_ref:
+        ft.pointAssemblyCode !== null
+          ? { sku_code: ft.skuCode, assembly_id: ft.pointAssemblyCode }
+          : { sku_code: ft.skuCode, assembly_id: null },
+      qty: ft.qty,
+      seeded_norm_minutes_tenths: unitNorm * ft.qty,
+      required_grade: requiredGradeForStage(ft.stage),
+      cancellation_status: ft.cancellationStatus,
+      z_datum: resolvedZDatum,
+      z_m_mm: ft.zMm,
+      dod_template_key: `DOD_${ft.stage}`,
+      milestone_template_key: milestoneTemplateForStage(ft.stage),
+      conduit_pull_refs:
+        ft.stage === 'STAGE_3_CABLING' && ft.cancellationStatus === 'ACTIVE'
+          ? activePullRefs
+          : [],
+      source_ref: sortedClaims[0] ?? null,
+    };
+  });
 
   const builderWorkItems: TaskProjectionSnapshot['builder_work_items'] = input.solveResult.outputs.openings
     .filter((op) => op.executedBy === 'BUILDER_BWIC')
@@ -1442,11 +1843,11 @@ export function compileQuoteBomAndSnapshots(
     }),
   ) as SnapshotEnvelope<'CTR-02', BudgetAllocationSnapshot>;
 
-  const projectBudget = buildProjectBudgetFromSnapshot(ctr02Payload, rules, {
-    lineOverrides: resolvedLineOverridesMap,
-  });
+  const projectBudget = buildProjectBudgetFromSnapshot(ctr02Payload, rules);
 
-  // [CTR-03] BillingSnapshot (40/40/20 milestones + dedicated estimation_fee_line)
+  // [CTR-03] BillingSnapshot (dynamic rules.billing_milestones_bps + dedicated estimation_fee_line)
+  const formatMilestoneLabel = (bps: number): string =>
+    bps % 100 === 0 ? String(divFloorInt(bps, 100)) : `${String(bps)}bps`;
   const defaultVatBps = rules.vat_regimes[defaultVatCode];
   const invoiceLines: BillingSnapshot['invoice_lines'] = compiledLines
     .filter((l) => l.skuCode !== 'ESTIMATION_FEE_SKU')
@@ -1478,9 +1879,21 @@ export function compileQuoteBomAndSnapshots(
     project_id: input.projectId,
     customer_id: input.customerId,
     milestones: [
-      { label: '40', bps: 4000, trigger: 'CONTRACT_SIGNED_START_CONFIRMED' },
-      { label: '40', bps: 4000, trigger: 'STAGES_1_TO_3_ACCEPTED' },
-      { label: '20', bps: 2000, trigger: 'ALL_STAGES_ACCEPTED_EAC' },
+      {
+        label: formatMilestoneLabel(ms1Bps),
+        bps: ms1Bps,
+        trigger: 'CONTRACT_SIGNED_START_CONFIRMED',
+      },
+      {
+        label: formatMilestoneLabel(ms2Bps),
+        bps: ms2Bps,
+        trigger: 'STAGES_1_TO_3_ACCEPTED',
+      },
+      {
+        label: formatMilestoneLabel(ms3Bps),
+        bps: ms3Bps,
+        trigger: 'ALL_STAGES_ACCEPTED_EAC',
+      },
     ],
     invoice_lines: invoiceLines,
     estimation_fee_line:
@@ -1524,8 +1937,19 @@ export function compileQuoteBomAndSnapshots(
   };
 }
 
+function isCommercialOnlyAlertKey(alertKey: string): boolean {
+  return (
+    alertKey === 'NEGATIVE_LINE_CONTRIBUTION' ||
+    alertKey === 'DISCOUNT_EXCEEDS_PROJECT_MARGIN' ||
+    alertKey === 'DISCOUNT_REASON_MISSING' ||
+    alertKey === 'ADJUSTMENT_ON_FEE_FORBIDDEN' ||
+    alertKey.startsWith('COMMERCIAL_ADJUSTMENT_') ||
+    alertKey.startsWith('ESTIMATION_FEE_')
+  );
+}
+
 /**
- * Strips 100% of `*_cents`, `*Cents`, pocket vectors, and commercial discount fields
+ * Strips 100% of `*_cents`, `*Cents`, pocket vectors, commercial alerts, and commercial discount fields
  * for `ENGINEERING_VIEW` (`EE`, `ESTIMATOR` engineering sheets, `ETEK/EAC` exports, `[INV-04]`).
  */
 // @contract [CTR-01]
@@ -1564,13 +1988,15 @@ export function stripCompiledQuoteForEngineering(
       sourceClaimIds: l.sourceClaimIds,
     })),
     warrantyDemarcationClauses: compiled.warrantyDemarcationClauses,
-    alerts: compiled.alerts.map((a) => ({
-      alert_key: a.alert_key,
-      severity: a.severity,
-      blocking: a.blocking,
-      subject_id: a.subject_id,
-      detail: a.detail.replace(/-?\d+\s*cents/gi, '[REDACTED_AMOUNT]'),
-    })),
+    alerts: compiled.alerts
+      .filter((a) => !isCommercialOnlyAlertKey(a.alert_key))
+      .map((a) => ({
+        alert_key: a.alert_key,
+        severity: a.severity,
+        blocking: a.blocking,
+        subject_id: a.subject_id,
+        detail: a.detail.replace(/-?\d+\s*cents/gi, '[REDACTED_AMOUNT]'),
+      })),
     ctr01TaskProjection: compiled.ctr01TaskProjection,
   };
 

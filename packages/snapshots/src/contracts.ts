@@ -1,5 +1,6 @@
-// @invariant [INV-01], [INV-03], [INV-04], [INV-08]
+// @invariant [INV-01], [INV-03], [INV-04], [INV-06], [INV-08]
 // @contract [CTR-01], [CTR-02], [CTR-03], [CTR-04], [CTR-05], [CTR-06], [CTR-07], [CTR-08]
+// @contract-role [CTR-01], [CTR-02], [CTR-03], [CTR-04], [CTR-05], [CTR-06], [CTR-07], [CTR-08] schema
 import { z } from 'zod';
 import {
   computeSnapshotPayloadHash,
@@ -177,6 +178,15 @@ export const TaskProjectionSnapshotEnvelopeSchema = createSnapshotEnvelopeSchema
 // [CTR-02] Node 1 -> Node 3: budget_allocation_snapshot ([INV-01], [INV-08])
 // ---------------------------------------------------------------------------
 
+// @invariant [INV-06]
+export const NegativeContributionOverrideSchema = z.object({
+  approved_by_employee_id: NonEmptyStringSchema,
+  actor_role: z.literal('DIRECTOR'),
+  status: z.literal('APPROVED'),
+  reason: z.string().trim().min(3),
+});
+export type NegativeContributionOverride = z.infer<typeof NegativeContributionOverrideSchema>;
+
 export const BudgetAllocationLineSchema = z.object({
   line_id: NonEmptyStringSchema,
   cost_class: CostClassSchema,
@@ -189,6 +199,7 @@ export const BudgetAllocationLineSchema = z.object({
   seeded_norm_minutes_tenths: SafeIntSchema.min(0),
   labor_rate_ref: z.string().min(1).nullable(),
   cancellation_status: CancellationStatusSchema.optional(),
+  negative_contribution_override: NegativeContributionOverrideSchema.nullable().optional(),
 });
 export type BudgetAllocationLine = z.infer<typeof BudgetAllocationLineSchema>;
 

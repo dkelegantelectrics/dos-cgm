@@ -309,6 +309,7 @@ describe('cy_bs7671 physical normative module & Explain Calculation ([INV-01], [
       watts_per_meter_x10: 144,
       voltage_dc: 24,
       l_eng_mm: 18000,
+      headroom_bps: rules.headroom_bps,
       length_config: rules,
     });
 
@@ -351,6 +352,7 @@ describe('cy_bs7671 physical normative module & Explain Calculation ([INV-01], [
       voltage_dc: 24,
       feed_points: 1,
       l_eng_mm: 35000,
+      headroom_bps: rules.headroom_bps,
       length_config: rules,
     });
     expect(failRes.overall).toBe('FAIL');

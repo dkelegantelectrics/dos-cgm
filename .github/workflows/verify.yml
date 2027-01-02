@@ -32,7 +32,7 @@ jobs:
       - name: Gate 1 — Typecheck
         run: npm run typecheck
 
-      - name: Gate 2 — Lint Deterministic
+      - name: Gate 2 — Lint Deterministic (TypeScript AST)
         run: npm run lint:deterministic
 
       - name: Gate 3 — Unit & Property Tests (@dos-cgm/engine)
@@ -44,5 +44,5 @@ jobs:
       - name: Gate 5 — Static Gates (Zero-Legacy, Doc-Schema, SQL-Static, Arch-Lint)
         run: npm run verify:static
 
-      - name: Gate 6 — PGlite SQL / RLS / Freeze Suite
+      - name: Gate 6 — PGlite SQL / RLS / Freeze Suite (< 15s Budget)
         run: npm run test:sql

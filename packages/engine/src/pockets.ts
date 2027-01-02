@@ -1,5 +1,6 @@
 // @invariant [INV-01], [INV-03], [INV-06], [INV-08]
 // @contract [CTR-02], [CTR-06], [CTR-08]
+// @contract-role [CTR-02], [CTR-06], [CTR-08] consumer
 import {
   INSTALLATION_STAGES,
   type ApprovalStatus,
@@ -52,7 +53,12 @@ export interface EngineSignal {
 }
 
 export interface DirectorLineOverride {
-  readonly approvedByDirector: boolean;
+  readonly approvedByDirector?: boolean | undefined;
+  readonly approvedByEmployeeId?: string | undefined;
+  readonly approved_by_employee_id?: string | undefined;
+  readonly actorRole?: EmployeeRole | undefined;
+  readonly actor_role?: EmployeeRole | undefined;
+  readonly status?: ApprovalStatus | undefined;
   readonly reason: string;
 }
 
@@ -184,11 +190,46 @@ function normalizeLineInput(line: QuoteLinePocketInput): NormalizedQuoteLine {
 }
 
 function isValidDirectorOverride(override?: DirectorLineOverride): override is DirectorLineOverride {
-  return Boolean(
-    override !== undefined &&
-      override.approvedByDirector === true &&
-      override.reason.trim().length >= 3,
+  if (override === undefined) {
+    return false;
+  }
+  if (typeof override.reason !== 'string' || override.reason.trim().length < 3) {
+    return false;
+  }
+  if (override.approvedByDirector === false) {
+    return false;
+  }
+  const role = override.actorRole ?? override.actor_role;
+  if (role !== undefined && role !== 'DIRECTOR') {
+    return false;
+  }
+  if (override.status !== undefined && override.status !== 'APPROVED') {
+    return false;
+  }
+  const empId = override.approvedByEmployeeId ?? override.approved_by_employee_id;
+  if (empId !== undefined && empId.trim().length === 0) {
+    return false;
+  }
+  return (
+    override.approvedByDirector === true ||
+    (role === 'DIRECTOR' && (override.status === undefined || override.status === 'APPROVED'))
   );
+}
+
+function extractEmbeddedLineOverride(rawLine: QuoteLinePocketInput): DirectorLineOverride | undefined {
+  if ('line_id' in rawLine) {
+    const emb = rawLine.negative_contribution_override;
+    if (emb !== undefined && emb !== null) {
+      return {
+        approvedByDirector: emb.actor_role === 'DIRECTOR' && emb.status === 'APPROVED',
+        approvedByEmployeeId: emb.approved_by_employee_id,
+        actorRole: emb.actor_role,
+        status: emb.status,
+        reason: emb.reason,
+      };
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -203,6 +244,7 @@ export function allocateQuoteLineToPockets(
   directorOverride?: DirectorLineOverride,
 ): LinePocketAllocationResult {
   const line = normalizeLineInput(rawLine);
+  const effectiveDirectorOverride = directorOverride ?? extractEmbeddedLineOverride(rawLine);
 
   if (line.clientPriceCents < 0n) {
     throw new RangeError(`NEGATIVE_CLIENT_PRICE:${line.lineId}`);
@@ -301,9 +343,9 @@ export function allocateQuoteLineToPockets(
   if (rest < 0n) {
     P6 = 0n;
     P7 = rest;
-    if (isValidDirectorOverride(directorOverride)) {
+    if (isValidDirectorOverride(effectiveDirectorOverride)) {
       blocksQuoteFreeze = false;
-      directorOverrideReason = directorOverride.reason.trim();
+      directorOverrideReason = effectiveDirectorOverride.reason.trim();
     } else {
       blocksQuoteFreeze = true;
       signals.push({
@@ -353,20 +395,37 @@ export interface BuildProjectBudgetOptions {
     | ReadonlyMap<string, DirectorLineOverride>
     | Readonly<Record<string, DirectorLineOverride>>
     | undefined;
+  readonly negativeContributionOverrides?:
+    | ReadonlyMap<string, DirectorLineOverride>
+    | Readonly<Record<string, DirectorLineOverride>>
+    | undefined;
+}
+
+function lookupOverrideSource(
+  source:
+    | ReadonlyMap<string, DirectorLineOverride>
+    | Readonly<Record<string, DirectorLineOverride>>
+    | undefined,
+  lineId: string,
+): DirectorLineOverride | undefined {
+  if (source === undefined) {
+    return undefined;
+  }
+  if (source instanceof Map) {
+    return source.get(lineId);
+  }
+  const rec = source as Readonly<Record<string, DirectorLineOverride>>;
+  return rec[lineId];
 }
 
 function lookupLineOverride(
   opts: BuildProjectBudgetOptions | undefined,
   lineId: string,
 ): DirectorLineOverride | undefined {
-  if (opts?.lineOverrides === undefined) {
-    return undefined;
-  }
-  if (opts.lineOverrides instanceof Map) {
-    return opts.lineOverrides.get(lineId);
-  }
-  const rec = opts.lineOverrides as Readonly<Record<string, DirectorLineOverride>>;
-  return rec[lineId];
+  return (
+    lookupOverrideSource(opts?.lineOverrides, lineId) ??
+    lookupOverrideSource(opts?.negativeContributionOverrides, lineId)
+  );
 }
 
 export function assertProjectBudgetBalanced(state: ProjectBudgetState): void {
